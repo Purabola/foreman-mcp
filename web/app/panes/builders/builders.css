@@ -1,0 +1,463 @@
+/* Builders pane: the list and one builder's detail. Classes are scoped to
+   .builders-* and .bd-* so the shared app.css primitives stay untouched.
+   Every colour, radius, size and font comes from tokens.css. */
+
+/* ── list ── */
+
+.builders-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+}
+
+.builders-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: 24px;
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  cursor: pointer;
+  transition:
+    background-color var(--motion),
+    border-color var(--motion),
+    color var(--motion);
+}
+
+.filter-chip:hover {
+  background: var(--panel-2);
+  border-color: var(--muted);
+}
+
+.filter-chip[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.filter-chip-count {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.filter-chip[aria-pressed="true"] .filter-chip-count {
+  color: var(--accent);
+}
+
+.builders-search {
+  display: flex;
+  flex: 1 1 220px;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-1);
+  min-width: 0;
+  color: var(--muted);
+}
+
+.builders-search-icon {
+  flex: none;
+  color: var(--muted);
+}
+
+.builders-search-input {
+  flex: 0 1 280px;
+  width: 280px;
+  max-width: 100%;
+}
+
+/* ── detail: header ── */
+
+.builder-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.bd-head {
+  min-width: 0;
+  padding: var(--sp-3);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+}
+
+.bd-back {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin-bottom: var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.bd-back:hover {
+  color: var(--accent);
+}
+
+.bd-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.bd-id {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+
+/* The builder title is this pane's title, so it gets the pane title face. */
+.bd-title {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-family: var(--font-title);
+  font-size: var(--fs-xl);
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bd-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--sp-2) var(--sp-4);
+  margin: var(--sp-3) 0 0;
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border);
+}
+
+.bd-fact {
+  min-width: 0;
+}
+
+.bd-fact dt {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.bd-fact dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+/* ── detail: action bar ── */
+
+.bd-actionbar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: var(--sp-3);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+}
+
+.bd-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.bd-buttons .btn > svg {
+  flex: none;
+}
+
+.bd-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-btn);
+}
+
+.bd-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+
+.bd-message {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--border);
+}
+
+.bd-message-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.bd-message-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.bd-message-row .bd-message-input {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 52px;
+  padding: var(--sp-2);
+  resize: vertical;
+  font-family: var(--font-ui);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+}
+
+.bd-result {
+  margin: 0;
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+
+.bd-result.is-ok {
+  color: var(--ok);
+}
+
+.bd-result.is-error {
+  color: var(--err);
+}
+
+/* ── detail: two columns ── */
+
+.bd-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-3);
+  align-items: start;
+  min-width: 0;
+}
+
+@media (min-width: 1280px) {
+  .bd-columns {
+    grid-template-columns: minmax(0, 1.4fr) minmax(320px, 1fr);
+  }
+}
+
+.bd-side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+/* ── detail: timeline ── */
+
+.bd-timeline {
+  position: relative;
+  min-width: 0;
+}
+
+.bd-timeline-scroll {
+  max-height: 72vh;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.bd-timeline-scroll .action-row {
+  padding: var(--sp-2) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.bd-timeline-scroll .action-row:last-child {
+  border-bottom: none;
+}
+
+.bd-timeline .bd-jump {
+  position: absolute;
+  right: 0;
+  bottom: var(--sp-2);
+  left: 0;
+  width: max-content;
+  margin-inline: auto;
+  background: var(--panel-2);
+  border-color: var(--border-strong);
+}
+
+/* ── detail: spec ── */
+
+.bd-spec {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.bd-spec-pre {
+  width: 100%;
+  margin: 0;
+  padding: var(--sp-2);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+}
+
+.bd-spec-more {
+  margin: 0;
+}
+
+/* ── detail: questions ── */
+
+.bd-questions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.bd-answered {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+  padding: var(--sp-2);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+}
+
+.bd-answered-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.bd-answered-time {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.bd-q-text {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.bd-a-text {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.bd-a-by {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ok);
+}
+
+/* ── detail: files and result ── */
+
+.bd-files {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bd-file {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.bd-result-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.bd-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.bd-block-label {
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.bd-block-text {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bd-block-text.is-muted {
+  color: var(--muted);
+}
+
+.bd-artifacts {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bd-artifact {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}

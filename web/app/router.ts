@@ -29,7 +29,13 @@ function decode(value: string): string {
 /** Parse a location.hash (with or without the leading #). Never throws. */
 export function parseHash(hash: string): Route {
   const raw = hash.startsWith("#") ? hash.slice(1) : hash;
-  const parts = raw.split("/").filter((part) => part.length > 0);
+  // A pane link can carry a query in the hash, e.g.
+  // #/p/<key>/diffs?task=<id>. The whole fragment is the hash, so drop any
+  // query before splitting. A pane reads the query from window.location.hash.
+  const parts = raw
+    .split("/")
+    .map((part) => part.split("?")[0])
+    .filter((part) => part.length > 0);
 
   if (parts.length === 1 && parts[0] === "gallery") return { kind: "gallery" };
 
