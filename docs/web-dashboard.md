@@ -66,6 +66,26 @@ restarts after a crash (not after a clean "already running" exit). The plist
 gets `HOME`, `PORT` and a `PATH` that includes node's directory, Homebrew and
 `~/.local/bin` (where `claude` lives). All output goes to `~/.foreman/web.log`.
 
+`<node>` is the stable node, not the versioned one this command happens to run
+under: `/opt/homebrew/bin/node` or `/usr/local/bin/node` when that exists and
+runs, else `command -v node` from the login shell, else `process.execPath`. A
+`brew upgrade node` therefore does not break the login item (the Cellar path it
+would otherwise name is deleted by the upgrade).
+
+The server listens before it reads project data, and every git call has a
+timeout that kills it: macOS privacy protection can make a child process hang
+forever inside `~/Documents`, `~/Desktop` or `~/Downloads` until the folder is
+allowed. A project in one of those folders shows with `branch` null and does not
+hold up the dashboard; one line per folder goes to `~/.foreman/web.log`:
+
+```
+foreman web: macOS blocked access to <path>. Allow it in System Settings >
+Privacy & Security > Files and Folders (or Full Disk Access) for <node path>.
+```
+
+`--login-item-status` prints that line when the server does not answer. The
+snapshot has no field for it, so it stays in the log.
+
 Because the login item starts the server with `--no-open`, `npm run web` finds
 it already running and only opens the browser. The server starts the OpenCode
 service when it is needed, and stops it after the idle time only if the server

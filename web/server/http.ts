@@ -64,6 +64,7 @@ export interface ServerOptions {
   services?: ServiceProvider;
   watch?: boolean;
   dist?: string; // the built app; default web/dist (tests point it elsewhere)
+  gitTimeoutMs?: number; // deadline for one git read; tests shorten it
 }
 
 export interface ServerHandle {
@@ -318,7 +319,17 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
       projectRoot: (project) => storeRef?.snapshot().projects.find((p) => p.key === project)?.root ?? null,
     });
   const services: ServiceProvider = options.services ?? createServiceManager();
-  const store = createStore({ home: options.home, opus, services, watch: options.watch });
+  // The store exists but reads no project data yet: server.listen comes first,
+  // so nothing on the disk can keep the dashboard from answering (a git child
+  // inside ~/Documents stayed hung forever on a real launchd run).
+  const store = createStore({
+    home: options.home,
+    opus,
+    services,
+    watch: options.watch,
+    gitTimeoutMs: options.gitTimeoutMs,
+    start: false,
+  });
   storeRef = store;
   const projects = createProjects({ home: options.home });
   const uploads = createUploads({ home: options.home });
@@ -568,7 +579,7 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
         return;
       }
       if (method === "GET" && action === "diff" && parts.length === 4) {
-        const diff = store.taskDiff(id);
+        const diff = await store.taskDiff(id);
         if (!diff) throw new HttpError(404, `unknown task ${id}`);
         sendJson(res, 200, diff);
         return;
@@ -697,6 +708,10 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
 
   const address = server.address();
   if (address && typeof address === "object") port = (address as AddressInfo).port;
+
+  // Listening first, project data second: a refresh can take as long as one git
+  // read, but the page and the API answer from the start.
+  store.start();
 
   // Only now that the dashboard is listening: starting the OpenCode service can
   // take a moment and must not run for a port that was rejected above.

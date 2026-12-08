@@ -39,6 +39,8 @@ npm run web -- --uninstall-login-item   # stop it and delete the plist
 
 The login item runs the server with `--no-open`, so login starts the server but opens no tab; `npm run web` still opens the browser, since the server is already running. Output goes to `~/.foreman/web.log`. The server starts the OpenCode service when it is needed, and stops it after the idle time only if the server started it.
 
+Projects under `~/Documents`, `~/Desktop` or `~/Downloads` need macOS's permission for background processes. When it is refused, the server still starts: the project shows without a branch and one line lands in `~/.foreman/web.log`, `foreman web: macOS blocked access to …`. `npm run web -- --login-item-status` prints that line; allow the node binary in System Settings › Privacy & Security › Files and Folders (or Full Disk Access) to end it.
+
 Panes, one line each:
 
 - **Dashboard** — what needs you now: builder questions, Opus permission cards, the plan, the builder cards.
