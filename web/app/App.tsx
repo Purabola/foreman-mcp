@@ -1,20 +1,12 @@
 import { useEffect } from "react";
-import type { ComponentType, ReactNode } from "react";
+import type { ReactNode } from "react";
 import { buildHash, useRoute } from "./router.ts";
 import type { Pane, Route } from "./router.ts";
 import { useStore } from "./store.ts";
-import type { IconProps } from "./ui/icons.tsx";
-import {
-  IconBuilders,
-  IconDashboard,
-  IconDiff,
-  IconOpus,
-  IconTalk,
-  IconUsage,
-} from "./ui/icons.tsx";
 import { Panel } from "./ui/Panel.tsx";
 import { EmptyState } from "./ui/EmptyState.tsx";
 import { StatusDot } from "./ui/StatusDot.tsx";
+import { Sidebar } from "./ui/Sidebar.tsx";
 import { DashboardPane } from "./panes/dashboard/index.tsx";
 import { OpusPane } from "./panes/opus/index.tsx";
 import { BuildersPane } from "./panes/builders/index.tsx";
@@ -22,15 +14,7 @@ import { TalkPane } from "./panes/talk/index.tsx";
 import { DiffsPane } from "./panes/diffs/index.tsx";
 import { UsagePane } from "./panes/usage/index.tsx";
 import { Gallery } from "./dev/Gallery.tsx";
-import type { ActionStatus, Project } from "../shared/types.ts";
-
-interface NavItem {
-  pane: Pane;
-  label: string;
-  Icon: ComponentType<IconProps>;
-  count?: number;
-  needsYou?: boolean;
-}
+import type { ActionStatus, OpencodeGoUsage, Project } from "../shared/types.ts";
 
 const CONNECTION_STATUS: Record<"connecting" | "live" | "down", ActionStatus> = {
   connecting: "waiting",
@@ -56,6 +40,28 @@ function newestProject(projects: Project[]): Project | undefined {
     }
   }
   return newest;
+}
+
+/** OpenCode Go windows in the status bar. Hidden when the service is off. */
+export function GoStatus({ usage }: { usage: OpencodeGoUsage | null }) {
+  if (usage === null) return null;
+  const { rolling, weekly } = usage;
+  const tone =
+    rolling.limited || weekly.limited ? "is-err" : rolling.percent >= 80 || weekly.percent >= 80 ? "is-warn" : "";
+  const rollingText = rolling.limited ? "Go limited" : `Go ${Math.round(rolling.percent)}%`;
+  const weeklyText = weekly.limited ? "wk limited" : `wk ${Math.round(weekly.percent)}%`;
+  return (
+    <>
+      <span className="status-sep" aria-hidden="true">
+        ·
+      </span>
+      <span className={`status-item${tone.length > 0 ? ` ${tone}` : ""}`}>{rollingText} · 5h</span>
+      <span className="status-sep" aria-hidden="true">
+        ·
+      </span>
+      <span className={`status-item${tone.length > 0 ? ` ${tone}` : ""}`}>{weeklyText}</span>
+    </>
+  );
 }
 
 function renderRoute(route: Route): ReactNode {
@@ -100,10 +106,6 @@ export function App() {
 
   const routedKey = route.kind === "pane" || route.kind === "builder" ? route.project : null;
   const newest = newestProject(projects);
-  const activeProject =
-    (routedKey === null ? undefined : projects.find((project) => project.key === routedKey)) ??
-    newest;
-  const activeKey = activeProject?.key ?? null;
 
   const currentPane: Pane =
     route.kind === "pane" ? route.pane : route.kind === "builder" ? "builders" : "dashboard";
@@ -126,94 +128,17 @@ export function App() {
     document.title = needsYouTotal > 0 ? `(${needsYouTotal}) Foreman` : "Foreman";
   }, [needsYouTotal]);
 
-  const runningForProject = builders.filter(
-    (builder) => builder.project === activeKey && builder.state === "running",
-  ).length;
-  const needsYouForProject =
-    questions.filter((question) => question.project === activeKey).length +
-    permissions.filter((permission) => permission.project === activeKey).length;
   const runningTotal = builders.filter((builder) => builder.state === "running").length;
-
-  const nav: NavItem[] = [
-    {
-      pane: "dashboard",
-      label: "Dashboard",
-      Icon: IconDashboard,
-      count: needsYouForProject,
-      needsYou: true,
-    },
-    { pane: "opus", label: "Opus", Icon: IconOpus },
-    { pane: "builders", label: "Builders", Icon: IconBuilders, count: runningForProject },
-    { pane: "talk", label: "Talk", Icon: IconTalk },
-    { pane: "diffs", label: "Diffs", Icon: IconDiff },
-    { pane: "usage", label: "Usage", Icon: IconUsage },
-  ];
-
-  const onProjectChange = (key: string) => {
-    window.location.hash = buildHash({ kind: "pane", project: key, pane: currentPane });
-  };
 
   return (
     <div className="app">
-      <aside className="sidebar">
-        <div className="brand">
-          <span className="brand-name">Foreman</span>
-          <span className="brand-mode">mission control</span>
-        </div>
-
-        <div className="switcher">
-          <label className="field-label" htmlFor="project-switcher">
-            Project
-          </label>
-          <select
-            id="project-switcher"
-            className="project-select"
-            value={activeKey ?? ""}
-            onChange={(event) => onProjectChange(event.target.value)}
-            disabled={projects.length === 0}
-          >
-            {projects.length === 0 && <option value="">No projects</option>}
-            {projects.map((project) => (
-              <option key={project.key} value={project.key}>
-                {project.name}
-              </option>
-            ))}
-          </select>
-          {activeProject !== undefined && (
-            <span className="project-branch" title={activeProject.root}>
-              {activeProject.branch ?? "detached"}
-            </span>
-          )}
-        </div>
-
-        <nav className="nav" aria-label="Panes">
-          {nav.map((item) => {
-            const active = route.kind !== "gallery" && currentPane === item.pane;
-            const hasCount = item.count !== undefined && item.count > 0;
-            return (
-              <a
-                key={item.pane}
-                className="nav-link"
-                href={
-                  activeKey === null
-                    ? "#/"
-                    : buildHash({ kind: "pane", project: activeKey, pane: item.pane })
-                }
-                aria-current={active ? "page" : undefined}
-              >
-                <item.Icon className="nav-icon" size={16} />
-                <span className="nav-label">{item.label}</span>
-                {hasCount &&
-                  (item.needsYou === true ? (
-                    <span className="nav-badge">{item.count}</span>
-                  ) : (
-                    <span className="nav-count">{item.count}</span>
-                  ))}
-              </a>
-            );
-          })}
-        </nav>
-      </aside>
+      <Sidebar
+        projects={projects}
+        builders={builders}
+        questions={questions}
+        permissions={permissions}
+        route={route}
+      />
 
       <main className="main">
         <div className="pane">{renderRoute(route)}</div>
@@ -244,6 +169,7 @@ export function App() {
         <span className="status-item">
           {snapshot === null ? "— today" : `${formatCost(snapshot.usage.builders.today.costUsd)} today`}
         </span>
+        <GoStatus usage={snapshot?.usage.opencodeGo ?? null} />
       </footer>
     </div>
   );
