@@ -114,28 +114,35 @@ export function makeRunId(arm, { dryRun = false, now = Date.now(), suffix } = {}
 }
 
 // ── redaction for anything printed or logged ──
+//
+// Only env blocks can hold a secret in this config: the process env, the env
+// block of settings.json and the env of each MCP server. A settings key that
+// merely spells "auth" (skillOverrides["plugin-authoring"]) is not a secret and
+// stays readable.
 const SECRET_KEY = /KEY|TOKEN|SECRET|PASSWORD|AUTH/i;
-
-export function redactValue(value) {
-  if (Array.isArray(value)) return value.map(redactValue);
-  if (value && typeof value === "object") {
-    const out = {};
-    for (const [key, inner] of Object.entries(value)) {
-      if (SECRET_KEY.test(key) && typeof inner !== "object") out[key] = inner === "" ? "" : "<redacted>";
-      else out[key] = redactValue(inner);
-    }
-    return out;
-  }
-  return value;
-}
 
 export function redactEnv(env) {
   const out = {};
-  for (const key of Object.keys(env).sort()) {
+  for (const key of Object.keys(env ?? {}).sort()) {
     const value = env[key];
     out[key] = SECRET_KEY.test(key) && value !== "" ? "<redacted>" : value;
   }
   return out;
+}
+
+export function redactSettings(settings) {
+  if (!isRec(settings)) return settings;
+  if (!isRec(settings.env)) return settings;
+  return { ...settings, env: redactEnv(settings.env) };
+}
+
+export function redactMcp(mcp) {
+  if (!isRec(mcp) || !isRec(mcp.mcpServers)) return mcp;
+  const servers = {};
+  for (const [name, server] of Object.entries(mcp.mcpServers)) {
+    servers[name] = isRec(server) && isRec(server.env) ? { ...server, env: redactEnv(server.env) } : server;
+  }
+  return { ...mcp, mcpServers: servers };
 }
 
 // ── the deny rules: the hidden suite and the other half of the bench ──
@@ -147,7 +154,12 @@ function readRule(absolute) {
 
 export function denyRules({ otherRunDirs, benchDir, hiddenRoot, foremanTasks }) {
   const rules = [readRule(hiddenRoot), readRule(benchDir), readRule(foremanTasks)];
-  for (const dir of otherRunDirs) rules.push(readRule(dir));
+  for (const dir of otherRunDirs) {
+    // A dry run never holds model work, so it needs no deny rule. Smoke and
+    // real runs do: they hold another arm's attempt at the same job.
+    if (path.basename(dir).startsWith("dry-")) continue;
+    rules.push(readRule(dir));
+  }
   return rules;
 }
 
@@ -174,8 +186,9 @@ export function armEnv(arm, source = process.env) {
 
 // ── the launch ──
 // The argv order is fixed by the spec; only the two tool lists depend on the arm.
-export function commandFor({ arm, mcpConfig, settings, appendSystemPrompt }) {
-  return [
+// A smoke call also gets --max-turns 1, so one prompt is one short turn.
+export function commandFor({ arm, mcpConfig, settings, appendSystemPrompt, maxTurns = null }) {
+  const args = [
     "-p",
     "--input-format",
     "stream-json",
@@ -201,6 +214,8 @@ export function commandFor({ arm, mcpConfig, settings, appendSystemPrompt }) {
     "--disallowedTools",
     DISALLOWED[arm].join(","),
   ];
+  if (maxTurns !== null) args.push("--max-turns", String(maxTurns));
+  return args;
 }
 
 // ── run config on disk ──

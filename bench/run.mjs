@@ -6,12 +6,16 @@
 //   node bench/run.mjs <F|C> [--stretch] [--dry-run] [--pilot] [--smoke <prompt>]
 //                      [--cap-min 35] [--root <dir>] [--ignore-headroom]
 //                      [--claude-bin <path>]
+//
+// --smoke is a launch check, not a benchmark: a bare workspace holding one
+// README, the given prompt, --max-turns 1, and a report on what the CLI said at
+// startup. It probes no limits, runs no tests and never nudges.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { StreamFilter, AgentTracker } from "./lib/stream.mjs";
-import { makeWorkspace, taskDirFromEnv, stretchFileFromEnv } from "./lib/workspace.mjs";
+import { makeWorkspace, makeSmokeWorkspace, taskDirFromEnv, stretchFileFromEnv } from "./lib/workspace.mjs";
 import * as A from "./lib/arms.mjs";
 import { skillsFromEnv } from "../web/server/opus.ts";
 import { readLimits, fiveHourPct, describeReset, windowsFromEvent, HEADROOM_PCT } from "./lib/limits.mjs";
@@ -116,16 +120,16 @@ function formatDuration(ms) {
 // ── dry run ──
 
 function printDryRun({ run, prompt, bin, args, config, root }) {
-  console.log(`bench: dry run ${run.id} (arm ${run.arm}${run.stretch ? ", stretch" : ""})`);
+  console.log(`bench: dry run ${run.id} (arm ${run.arm}${run.stretch ? ", stretch" : ""}${run.smoke ? ", smoke" : ""})`);
   console.log(`bench: root ${root}`);
   heading("command");
   console.log(A.commandLine(bin, args, run.command.cwd));
   heading("env");
   for (const [key, value] of Object.entries(A.redactEnv(config.env))) console.log(`${key}=${value}`);
   heading(`settings.json (${config.settings})`);
-  console.log(JSON.stringify(A.redactValue(config.settingsJson), null, 2));
+  console.log(JSON.stringify(A.redactSettings(config.settingsJson), null, 2));
   heading(`mcp.json (${config.mcpConfig})`);
-  console.log(JSON.stringify(A.redactValue(config.mcp), null, 2));
+  console.log(JSON.stringify(A.redactMcp(config.mcp), null, 2));
   heading("prompt");
   console.log(prompt);
   heading("append system prompt");
@@ -333,13 +337,22 @@ async function main() {
   const rawDir = path.join(runDir, "raw");
   fs.mkdirSync(rawDir, { recursive: true });
 
-  makeWorkspace({ ws, taskDir: taskDirFromEnv(), stretch: opts.stretch, stretchFile: stretchFileFromEnv() });
+  // A smoke call checks the launch, not the job: a bare repo with one README
+  // keeps the model from starting work on a task it was never given.
+  if (smoke) makeSmokeWorkspace(ws);
+  else makeWorkspace({ ws, taskDir: taskDirFromEnv(), stretch: opts.stretch, stretchFile: stretchFileFromEnv() });
 
   const config = A.writeRunConfig({ runDir, arm: opts.arm, otherRunDirs: otherRunDirs(root, runDir) });
 
   const prompt = smoke ? opts.smoke : A.promptFor(opts.arm, opts.stretch);
   const appendSystemPrompt = A.appendSystemPromptFor(id);
-  const args = A.commandFor({ arm: opts.arm, mcpConfig: config.mcpConfig, settings: config.settings, appendSystemPrompt });
+  const args = A.commandFor({
+    arm: opts.arm,
+    mcpConfig: config.mcpConfig,
+    settings: config.settings,
+    appendSystemPrompt,
+    maxTurns: smoke ? 1 : null,
+  });
   const capMs = Math.round(opts.capMin * 60_000);
 
   const run = {

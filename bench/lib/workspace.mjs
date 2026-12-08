@@ -69,7 +69,18 @@ export function makeWorkspace({ ws, taskDir, stretch, stretchFile }) {
     fs.copyFileSync(stretchFile, path.join(ws, "GAME-stretch.md"));
   }
   cloneTree(ensureDeps(taskDir), path.join(ws, "node_modules"));
+  commitStart(ws);
+}
 
+// A launch check must not invite work: the smoke workspace holds one README
+// and nothing else, so a model turn can only answer the prompt.
+export function makeSmokeWorkspace(ws) {
+  fs.mkdirSync(ws, { recursive: true });
+  fs.writeFileSync(path.join(ws, "README.md"), "# Launch check\n\nLaunch check. Nothing to build.\n");
+  commitStart(ws);
+}
+
+function commitStart(ws) {
   run("git", ["init", "-q", "-b", "main"], { cwd: ws });
   run("git", ["config", "user.name", "bench"], { cwd: ws });
   run("git", ["config", "user.email", "bench@localhost"], { cwd: ws });
