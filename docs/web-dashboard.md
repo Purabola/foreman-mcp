@@ -49,6 +49,28 @@ source, so server edits need no build. `web/public` is copied by the build, so
 after editing the manifest, the icons or `sw.js`, run `cd web && npm run build`
 once (or delete `web/dist`).
 
+## Start at login
+
+On macOS, `src/web.js` can install a launch agent so the server is up after
+every login:
+
+```
+npm run web -- --install-login-item     # write the plist and bootstrap it
+npm run web -- --login-item-status      # plist present? job loaded? server answering?
+npm run web -- --uninstall-login-item   # bootout and delete the plist
+```
+
+Install writes `~/Library/LaunchAgents/com.foreman.web.plist`: it runs
+`<node> <src/web.js> --no-open` from the repo root, starts at login, and
+restarts after a crash (not after a clean "already running" exit). The plist
+gets `HOME`, `PORT` and a `PATH` that includes node's directory, Homebrew and
+`~/.local/bin` (where `claude` lives). All output goes to `~/.foreman/web.log`.
+
+Because the login item starts the server with `--no-open`, `npm run web` finds
+it already running and only opens the browser. The server starts the OpenCode
+service when it is needed, and stops it after the idle time only if the server
+started it.
+
 Dev mode, two terminals:
 
 ```
