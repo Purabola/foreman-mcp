@@ -282,7 +282,7 @@ interface BuildState {
 }
 
 function emptyParse(): OpencodeParse {
-  return { actions: [], tokens: zeroTokens(), costUsd: 0, modelMs: 0, outputSamples: [], steps: [], lastAt: null };
+  return { actions: [], tokens: zeroTokens(), costUsd: 0, genMs: 0, genOutput: 0, outputSamples: [], steps: [], lastAt: null };
 }
 
 function addBucket(target: UsageBucket, tokens: Tokens, costUsd: number): void {
@@ -586,15 +586,18 @@ export function createStore(options: StoreOptions = {}): Store {
 
     // Usage. "Today" and "month" count each step on the day it finished, not
     // the day the task was created, so a task that runs past midnight splits
-    // correctly. byProject stays all-time.
+    // correctly. byProject stays all-time. Speeds are generation speeds: the
+    // tokens a step generated over the time the model spent generating them
+    // (see speedOf in parse/opencode.ts); a step with no measurable generation
+    // time adds neither.
     const day = new Date(now).toISOString().slice(0, 10);
     const month = day.slice(0, 7);
     const today = zeroUsageBucket();
     const thisMonth = zeroUsageBucket();
     const byProject: Record<ProjectKey, UsageBucket> = {};
     for (const project of projects) byProject[project.key] = zeroUsageBucket();
-    let todayOutput = 0;
-    let todayModelMs = 0;
+    let todayGenerated = 0;
+    let todayGenMs = 0;
     for (const [id] of metas) {
       const parsed = parses.get(id) ?? emptyParse();
       const key = projectOf.get(id) ?? "";
@@ -602,19 +605,17 @@ export function createStore(options: StoreOptions = {}): Store {
         byProject[key] ??= zeroUsageBucket();
         addBucket(byProject[key], parsed.tokens, parsed.costUsd);
       }
-      let steppedToday = false;
       for (const step of parsed.steps) {
         const stepDay = new Date(step.at).toISOString().slice(0, 10);
         if (stepDay === day) {
           addBucket(today, step.tokens, step.costUsd);
-          todayOutput += step.tokens.output;
-          steppedToday = true;
+          if (step.genMs > 0) {
+            todayGenerated += step.tokens.output + step.tokens.reasoning;
+            todayGenMs += step.genMs;
+          }
         }
         if (stepDay.slice(0, 7) === month) addBucket(thisMonth, step.tokens, step.costUsd);
       }
-      // Model time belongs to a whole task, not a step, so a task adds its
-      // model time to today when it finished at least one step today.
-      if (steppedToday) todayModelMs += parsed.modelMs;
     }
     let aggregateTokPerSec = 0;
     for (const builder of builders) {
@@ -648,7 +649,7 @@ export function createStore(options: StoreOptions = {}): Store {
         month: thisMonth,
         byProject,
         aggregateTokPerSec,
-        avgTokPerSec: todayModelMs >= 1000 ? todayOutput / (todayModelMs / 1000) : null,
+        avgTokPerSec: todayGenMs >= 1000 ? todayGenerated / (todayGenMs / 1000) : null,
       },
       opus: opusUsage,
     };

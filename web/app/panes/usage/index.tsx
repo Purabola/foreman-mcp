@@ -51,9 +51,9 @@ const COLUMNS: readonly Column[] = [
   { key: "output", label: "output", numeric: true },
   { key: "cacheRead", label: "cache read", numeric: true },
   { key: "cost", label: "cost", numeric: true },
-  { key: "avg", label: "avg tok/s", numeric: true },
-  { key: "recent", label: "recent tok/s", numeric: true },
-  { key: "modelTime", label: "model time", numeric: true },
+  { key: "avg", label: "avg gen tok/s", numeric: true },
+  { key: "recent", label: "recent gen tok/s", numeric: true },
+  { key: "modelTime", label: "elapsed", numeric: true },
 ];
 
 const STATE_TONES: Record<string, TagTone> = {
@@ -365,12 +365,16 @@ export function UsagePane() {
           <Stat
             label="Aggregate speed now"
             value={
-              <span title={`${usage.builders.aggregateTokPerSec.toFixed(2)} tok/s`}>
+              <span
+                title={`${usage.builders.aggregateTokPerSec.toFixed(
+                  2,
+                )} tok/s combined generation speed of running builders`}
+              >
                 {formatRate(usage.builders.aggregateTokPerSec)}
               </span>
             }
             unit="tok/s"
-            sub="all running builders"
+            sub="combined generation speed of running builders"
           />
           <Stat
             label="Builder avg speed today"
@@ -380,13 +384,13 @@ export function UsagePane() {
                   usage.builders.avgTokPerSec === null
                     ? "-"
                     : usage.builders.avgTokPerSec.toFixed(2)
-                } tok/s`}
+                } tok/s generation speed of today's builder calls (excludes prompt reading, tool time and waits)`}
               >
                 {formatRate(usage.builders.avgTokPerSec)}
               </span>
             }
             unit="tok/s"
-            sub="output over model time"
+            sub="output over generation time"
           />
           <Stat
             label="Opus tokens today"
@@ -407,13 +411,13 @@ export function UsagePane() {
               <span
                 title={`${
                   usage.opus.avgTokPerSec === null ? "-" : usage.opus.avgTokPerSec.toFixed(2)
-                } tok/s`}
+                } tok/s generation speed of Opus calls (excludes prompt reading, tool time and waits)`}
               >
                 {formatRate(usage.opus.avgTokPerSec)}
               </span>
             }
             unit="tok/s"
-            sub="output over model time"
+            sub="output over generation time"
           />
         </div>
       </Panel>
@@ -553,13 +557,21 @@ export function UsagePane() {
                   <td className="is-num" title={fullUsd(totals.costUsd)}>
                     {formatUsd(totals.costUsd)}
                   </td>
-                  <td className="is-num" title={`${formatRate(totals.avgTokPerSec)} tok/s`}>
+                  <td
+                    className="is-num"
+                    title={`${formatRate(totals.avgTokPerSec)} tok/s generation speed (excludes prompt reading, tool time and waits)`}
+                  >
                     {formatRate(totals.avgTokPerSec)}
                   </td>
-                  <td className="is-num" title={`${formatRate(totals.recentTokPerSec)} tok/s`}>
+                  <td
+                    className="is-num"
+                    title={`${formatRate(
+                      totals.recentTokPerSec,
+                    )} tok/s generation speed, calls finished in the last minute (excludes prompt reading, tool time and waits)`}
+                  >
                     {formatRate(totals.recentTokPerSec)}
                   </td>
-                  <td className="is-num" title={`${totals.modelTimeMs} ms`}>
+                  <td className="is-num" title={`${totals.modelTimeMs} ms from start to last activity`}>
                     {formatDuration(totals.modelTimeMs)}
                   </td>
                 </tr>
@@ -658,13 +670,23 @@ function BuilderTableRow({ row }: { row: BuilderRow }) {
       <td className="is-num" title={fullUsd(row.costUsd)}>
         {formatUsd(row.costUsd)}
       </td>
-      <td className="is-num" title={`${formatRate(row.avgTokPerSec)} tok/s average`}>
+      <td
+        className="is-num"
+        title={`${formatRate(
+          row.avgTokPerSec,
+        )} tok/s generation speed (excludes prompt reading, tool time and waits)`}
+      >
         {formatRate(row.avgTokPerSec)}
       </td>
-      <td className="is-num" title={`${formatRate(row.recentTokPerSec)} tok/s in the last minute`}>
+      <td
+        className="is-num"
+        title={`${formatRate(
+          row.recentTokPerSec,
+        )} tok/s generation speed, calls finished in the last minute`}
+      >
         {formatRate(row.recentTokPerSec)}
       </td>
-      <td className="is-num" title={`${row.modelTimeMs} ms of model time`}>
+      <td className="is-num" title={`${row.modelTimeMs} ms from start to last activity`}>
         {formatDuration(row.modelTimeMs)}
       </td>
     </tr>

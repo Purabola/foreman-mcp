@@ -327,11 +327,15 @@ export function BuilderDetail({ taskId }: BuilderDetailProps) {
           </div>
           <div className="bd-fact">
             <dt>avg speed</dt>
-            <dd>{formatRate(builder.speed.avgTokPerSec)}</dd>
+            <dd title="generation speed (excludes prompt reading, tool time and waits)">
+              {formatRate(builder.speed.avgTokPerSec)}
+            </dd>
           </div>
           <div className="bd-fact">
             <dt>recent speed</dt>
-            <dd>{formatRate(builder.speed.recentTokPerSec)}</dd>
+            <dd title="generation speed of the calls finished in the last minute (excludes prompt reading, tool time and waits)">
+              {formatRate(builder.speed.recentTokPerSec)}
+            </dd>
           </div>
           <div className="bd-fact">
             <dt>plan step</dt>

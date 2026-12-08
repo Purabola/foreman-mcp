@@ -3,7 +3,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Action } from "../../shared/types.ts";
-import { phaseAfterTurn, phaseFor, parseClaude, streamEventInfo } from "./claude.ts";
+import { phaseAfterTurn, phaseFor, parseClaude, speedOf, streamEventInfo } from "./claude.ts";
+import type { ClaudeParse } from "./claude.ts";
 
 const ctx = { project: "p1", session: "s1" };
 
@@ -318,10 +319,50 @@ test("each turn counts once: a complete message, otherwise its result line", () 
   assert.equal(p.contextTokens, 2 + 10, "the last complete call is turn two");
 });
 
-test("generation time comes from the tStart the manager stamps", () => {
-  const stamped = { ...assistant, tStart: 1500 };
+test("generation time comes from the tFirst the manager stamps", () => {
+  // tFirst is the first streamed delta of the message, t the finished message:
+  // the time the model spent emitting, not the time the request took.
+  const stamped = { ...assistant, t: 2000, tStart: 1500, tFirst: 1800 };
   const p = parse([init, stamped]);
-  assert.equal(p.modelMs, 500);
+  assert.equal(p.genMs, 200);
+  assert.equal(p.genOutput, 12);
+  assert.equal(p.samples.length, 1);
+  assert.equal(p.samples[0].genMs, 200);
+});
+
+test("a line without tFirst is left out of the speed, not measured from tStart", () => {
+  // An older transcript has tStart (message_start) but no tFirst. Counting
+  // tStart -> t as generation would include prompt reading, so it is skipped.
+  const old = { ...assistant, tStart: 1500 };
+  const p = parse([init, old]);
+  assert.equal(p.genMs, 0);
+  assert.equal(p.genOutput, 0);
+  assert.equal(p.samples.length, 1, "the tokens are still counted");
+  assert.equal(p.samples[0].genMs, null);
+  assert.deepEqual(speedOf(p, 3000), { avgTokPerSec: null, recentTokPerSec: null });
+});
+
+test("speedOf is the generated tokens over the generation time, recent too", () => {
+  const now = 1_000_000;
+  const call = (at: number, output: number, genMs: number | null) => ({
+    at,
+    tokens: { input: 5, output, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    genMs,
+  });
+  const p: ClaudeParse = {
+    ...parse([init]),
+    genMs: 4000,
+    genOutput: 400,
+    samples: [
+      call(now - 90_000, 300, 3000), // outside the last minute
+      call(now - 20_000, 100, 1000),
+      call(now - 5_000, 50, null), // no tFirst: no time, so no rate
+    ],
+  };
+  const speed = speedOf(p, now);
+  assert.equal(speed.avgTokPerSec, 100);
+  assert.equal(speed.recentTokPerSec, 100, "100 tokens in 1 s of generation");
+  assert.deepEqual(speedOf(parse([init]), now), { avgTokPerSec: null, recentTokPerSec: null });
 });
 
 test("the rate-limit windows convert resetsAt from seconds to milliseconds", () => {
@@ -420,9 +461,14 @@ test("streamEventInfo finds text deltas and message edges", () => {
     }),
     { kind: "delta", text: "probe ok" },
   );
-  assert.equal(
+  // Any content delta marks the start of generation, text or not.
+  assert.deepEqual(
     streamEventInfo({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "input_json_delta" } } }),
-    null,
+    { kind: "delta" },
+  );
+  assert.deepEqual(
+    streamEventInfo({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta" } } }),
+    { kind: "delta" },
   );
   assert.equal(streamEventInfo({ type: "assistant" }), null);
   assert.equal(streamEventInfo(null), null);
