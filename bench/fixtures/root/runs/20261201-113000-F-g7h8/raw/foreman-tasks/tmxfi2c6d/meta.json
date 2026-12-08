@@ -1,0 +1,22 @@
+{
+  "id": "tmxfi2c6d",
+  "title": "render: court and shuttle",
+  "mode": "build",
+  "files": [
+    "src/render.ts"
+  ],
+  "test_cmd": "npm test",
+  "project": "/Users/bench/runs/20261201-113000-F-g7h8/ws",
+  "cwd": "/Users/bench/runs/20261201-113000-F-g7h8/ws/.foreman/wt/tmxfi2c6d",
+  "branch": "foreman/tmxfi2c6d",
+  "base": "0000000000000000000000000000000000000000",
+  "session": "ses_bench_tmxfi2c6d",
+  "agent": "builder",
+  "created": "2026-12-01T11:32:55.000Z",
+  "state": "merged",
+  "pid": 40000,
+  "exitReported": true,
+  "progress": "done",
+  "exitCode": "0",
+  "autoRetries": 1
+}
