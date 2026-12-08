@@ -160,7 +160,10 @@ export function App() {
         <span className="status-sep" aria-hidden="true">
           ·
         </span>
-        <span className="status-item">
+        <span
+          className="status-item"
+          title="combined generation speed of running builders (excludes prompt reading, tool time and waits)"
+        >
           {snapshot === null ? "— tok/s" : formatRate(snapshot.usage.builders.aggregateTokPerSec)}
         </span>
         <span className="status-sep" aria-hidden="true">

@@ -127,7 +127,15 @@ export function BuilderCard({ builder, onOpen }: BuilderCardProps) {
         <span aria-hidden="true">·</span>
         <span>${builder.costUsd.toFixed(3)}</span>
         <span aria-hidden="true">·</span>
-        <span>{speed === null ? "— tok/s" : `${speed.toFixed(1)} tok/s`}</span>
+        <span
+          title={
+            speed === null
+              ? "generation speed (excludes prompt reading, tool time and waits)"
+              : `${speed.toFixed(1)} tok/s generation speed (excludes prompt reading, tool time and waits)`
+          }
+        >
+          {speed === null ? "— tok/s" : `${speed.toFixed(1)} tok/s`}
+        </span>
         <span aria-hidden="true">·</span>
         <span>
           {builder.files.length} {builder.files.length === 1 ? "file" : "files"}

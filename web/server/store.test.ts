@@ -312,6 +312,98 @@ test("usage counts each step on the day it finished, not the day the task was cr
   }
 });
 
+test("speeds are generation speed: the tool time and the waits are not model time", () => {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-speed-"));
+  const taskDir = (id: string): string => {
+    const dir = path.join(other, "tasks", id);
+    fs.mkdirSync(dir, { recursive: true });
+    writeJson(path.join(dir, "meta.json"), {
+      id,
+      title: `Task ${id}`,
+      mode: "build",
+      files: [],
+      project: root,
+      depends_on: [],
+      created: new Date().toISOString(),
+      state: "running",
+      cwd: root,
+      branch: null,
+      base: null,
+    });
+    return dir;
+  };
+
+  const now = Date.now();
+  // One call: 2 s of generation with 200 tokens, then a 30 s shell command.
+  const line = (event: unknown): string => JSON.stringify(event) + "\n";
+  const fast = taskDir("tfast");
+  fs.writeFileSync(
+    path.join(fast, "events.jsonl"),
+    line({ type: "step_start", timestamp: now - 40_000, part: { id: "s1" } }) +
+      line({
+        type: "text",
+        timestamp: now - 38_000,
+        part: { id: "p1", text: "hello", time: { start: now - 40_000, end: now - 38_000 } },
+      }) +
+      line({
+        type: "tool_use",
+        timestamp: now - 8_000,
+        part: {
+          id: "c1",
+          tool: "shell",
+          state: {
+            status: "completed",
+            input: { command: "npm test" },
+            time: { start: now - 38_000, end: now - 8_000 },
+          },
+        },
+      }) +
+      line({
+        type: "step_finish",
+        timestamp: now - 8_000,
+        part: { cost: 0, tokens: { input: 10, output: 150, reasoning: 50 } },
+      }),
+  );
+  // A second running builder that generated 100 tokens in 4 s, so the last
+  // minute has both.
+  const slow = taskDir("tslow");
+  fs.writeFileSync(
+    path.join(slow, "events.jsonl"),
+    line({ type: "step_start", timestamp: now - 14_000, part: { id: "s1" } }) +
+      line({
+        type: "text",
+        timestamp: now - 10_000,
+        part: { id: "p1", text: "there", time: { start: now - 14_000, end: now - 10_000 } },
+      }) +
+      line({
+        type: "step_finish",
+        timestamp: now - 10_000,
+        part: { cost: 0, tokens: { input: 10, output: 100, reasoning: 0 } },
+      }),
+  );
+
+  const tempStore = createStore({ home: other, watch: false });
+  try {
+    const snapshot = tempStore.snapshot();
+    const usage = snapshot.usage.builders;
+    // tfast: 200 tokens in 2 s. tslow: 100 tokens in 4 s.
+    assert.equal(
+      Math.round(usage.avgTokPerSec ?? 0),
+      50,
+      "300 tokens over 6 s of generation, not over the 40 s the steps took",
+    );
+    const fastBuilder = snapshot.builders.find((builder) => builder.id === "tfast");
+    assert.equal(fastBuilder?.speed.recentTokPerSec, 100);
+    const slowBuilder = snapshot.builders.find((builder) => builder.id === "tslow");
+    assert.equal(slowBuilder?.speed.recentTokPerSec, 25);
+    // Both are running, so the aggregate is the combined rate of both.
+    assert.equal(usage.aggregateTokPerSec, 125);
+  } finally {
+    tempStore.close();
+    fs.rmSync(other, { recursive: true, force: true });
+  }
+});
+
 // A throwaway repo for the diff of a merged task: one commit on a task branch
 // merged with --no-ff, then unrelated work on the main line.
 function diffRepo(): { repo: string; base: string; mergeCommit: string } {

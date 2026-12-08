@@ -100,7 +100,14 @@ export function OpusStrip({ opus, onOpen }: OpusStripProps) {
               ? "0 in / 0 out"
               : `${formatCount(opus.tokens.input)} in / ${formatCount(opus.tokens.output)} out`}
           </span>
-          <span className="opus-meta-item">
+          <span
+            className="opus-meta-item"
+            title={
+              speed === null
+                ? "generation speed (excludes prompt reading, tool time and waits)"
+                : `${speed.toFixed(1)} tok/s generation speed (excludes prompt reading, tool time and waits)`
+            }
+          >
             {speed === null ? "— tok/s" : `${speed.toFixed(1)} tok/s`}
           </span>
           {context !== null && (

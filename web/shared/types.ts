@@ -112,8 +112,12 @@ export interface Question {
 }
 
 export interface Speed {
-  avgTokPerSec: number | null;     // output tokens / model time, whole task
-  recentTokPerSec: number | null;  // output tokens in the last 60 s / 60
+  // True generation speed: output tokens (reasoning included) over the time the
+  // model was emitting them. Prompt reading, tool runs and the waits between
+  // calls are not in the time. Null rather than a guess when no call had a
+  // measurable generation time.
+  avgTokPerSec: number | null;     // whole task (builder) or all calls (Opus, aggregates)
+  recentTokPerSec: number | null;  // the same ratio over calls that finished in the last 60 s
 }
 
 export interface Builder {
@@ -295,14 +299,14 @@ export interface Usage {
     today: UsageBucket;
     month: UsageBucket;
     byProject: Record<ProjectKey, UsageBucket>;
-    aggregateTokPerSec: number;   // all running builders, last 60 s
-    avgTokPerSec: number | null;  // across all builder model time today
+    aggregateTokPerSec: number;   // combined generation speed of the builders running now
+    avgTokPerSec: number | null;  // generation speed across today's builder calls
   };
   opus: {
     today: UsageBucket;
     month: UsageBucket;
     byProject: Record<ProjectKey, UsageBucket>;
-    avgTokPerSec: number | null;
+    avgTokPerSec: number | null;  // generation speed across all Opus calls that recorded one
   };
 }
 

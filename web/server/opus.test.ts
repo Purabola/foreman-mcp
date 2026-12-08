@@ -347,6 +347,26 @@ test("tokens, speed and the rate limit are filled after a turn", async () => {
   }
 });
 
+test("the session file records tFirst, the first delta of each message", async () => {
+  const f = fixture();
+  try {
+    await f.manager.send(KEY, "hello");
+    await until(() => phaseOf(f.manager) === "idle", "the turn to end");
+
+    const lines = readJsonLines(path.join(f.home, "opus", `${KEY}.fake-session-1.jsonl`));
+    const assistants = lines.filter((line) => line.type === "assistant");
+    assert.ok(assistants.length > 0, "the turn wrote its assistant messages");
+    for (const line of assistants) {
+      assert.equal(typeof line.tFirst, "number", "tFirst is stamped on every assistant line");
+      // message_start before the first delta, the finished message after it.
+      assert.ok((line.tFirst as number) <= (line.t as number));
+      assert.ok((line.tStart as number) <= (line.tFirst as number));
+    }
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("a turn that ends with a question leaves Opus asking you, and notifies", async () => {
   const f = fixture();
   try {

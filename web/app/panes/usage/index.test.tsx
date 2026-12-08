@@ -50,7 +50,7 @@ describe("UsagePane builders table", () => {
     const cells = Array.from(totals?.querySelectorAll("th, td") ?? []).map(
       (cell) => cell.textContent,
     );
-    expect(cells).toEqual(["Totals", "491.2k", "75.8k", "2.54M", "$0.091", "5.1", "116.1", "4h 9m"]);
+    expect(cells).toEqual(["Totals", "491.2k", "75.8k", "2.54M", "$0.091", "48.5", "116.1", "4h 9m"]);
   });
 
   it("adds every project when All projects is pressed", () => {

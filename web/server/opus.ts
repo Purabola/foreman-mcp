@@ -31,7 +31,7 @@ import type {
 } from "../shared/types.ts";
 import { OPUS_EFFORTS, OPUS_MODELS } from "../shared/types.ts";
 import { notify as defaultNotify } from "./notify.ts";
-import { phaseAfterTurn, phaseFor, parseClaude, streamEventInfo } from "./parse/claude.ts";
+import { phaseAfterTurn, phaseFor, parseClaude, speedOf as claudeSpeedOf, streamEventInfo } from "./parse/claude.ts";
 import type { ClaudeParse, RateWindows } from "./parse/claude.ts";
 import { zeroOpusUsage, zeroTokens, zeroUsageBucket } from "./opus-stub.ts";
 import type { OpusProvider, OpusSettings } from "./opus-stub.ts";
@@ -228,7 +228,8 @@ interface Runtime {
   lastState: string;
   stdoutBuf: string;
   stderr: string;
-  messageStart: number | null;
+  messageStart: number | null;           // message_start of the current message
+  messageFirst: number | null;           // its first content delta: when generation began
   initWaiters: InitWaiter[];
   pending: Map<string, PermissionRequest>;
   idleTimer: NodeJS.Timeout | null;
@@ -273,7 +274,8 @@ function emptyParse(): ClaudeParse {
     samples: [],
     costs: [],
     costUsd: 0,
-    modelMs: 0,
+    genMs: 0,
+    genOutput: 0,
     contextTokens: null,
     context: {
       used: null,
@@ -585,6 +587,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       stdoutBuf: "",
       stderr: "",
       messageStart: null,
+      messageFirst: null,
       initWaiters: [],
       pending: new Map(),
       idleTimer: null,
@@ -676,11 +679,6 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
   function stateOf(rt: Runtime, now: number): OpusState {
     const parse = rt.current ? rt.parse : emptyParse();
     const tokens = parse.tokens;
-    const avgTokPerSec = parse.modelMs >= 1000 ? tokens.output / (parse.modelMs / 1000) : null;
-    const recent = parse.samples.filter((sample) => sample.at > now - 60_000);
-    const recentTokPerSec = recent.length
-      ? recent.reduce((n, sample) => n + sample.tokens.output, 0) / 60
-      : null;
     const state: OpusState = {
       project: rt.project,
       sessionId: rt.current,
@@ -689,7 +687,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       model: rt.child !== null ? rt.model ?? rt.settings.model : rt.settings.model,
       tokens: { ...tokens },
       apiEquivCostUsd: parse.costUsd,
-      speed: { avgTokPerSec, recentTokPerSec },
+      speed: claudeSpeedOf(parse, now),
       contextTokens: parse.contextTokens,
       processAlive: rt.child !== null,
       effort: rt.settings.effort,
@@ -810,6 +808,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     if (rt.child !== child) return; // a newer process replaced this one
     rt.child = null;
     rt.messageStart = null;
+    rt.messageFirst = null;
     clearIdle(rt);
     clearPending(rt);
     if (reason === "interrupt") {
@@ -962,12 +961,16 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       if (!info) return;
       if (info.kind === "start") {
         rt.messageStart = receivedAt;
+        rt.messageFirst = null;
         return;
       }
       if (info.kind === "stop") {
         rt.messageStart = null;
         return;
       }
+      // The first content delta of the message (text, thinking or tool input)
+      // is when the model started emitting tokens: the generation clock.
+      if (rt.messageFirst === null) rt.messageFirst = receivedAt;
       if (info.text) {
         emit({ type: "opus_text", project: rt.project, text: info.text });
         if (rt.phase !== "needs_permission" && rt.phase !== "thinking") setPhase(rt, "thinking");
@@ -1060,6 +1063,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     if (type === "assistant") {
       const record: Rec = { ...parsed, t: receivedAt };
       if (rt.messageStart !== null) record.tStart = rt.messageStart;
+      if (rt.messageFirst !== null) record.tFirst = rt.messageFirst;
       appendLine(rt, record);
       syncActions(rt);
       const message = isRec(parsed.message) ? parsed.message : {};
@@ -1091,6 +1095,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       appendLine(rt, { ...parsed, t: receivedAt });
       syncActions(rt);
       rt.messageStart = null;
+      rt.messageFirst = null;
       if (rt.parse.failed && rt.parse.lastError) rt.lastError = rt.parse.lastError;
       else rt.lastError = undefined;
       const phase = rt.parse.failed ? "error" : phaseAfterTurn(rt.parse.lastText);
@@ -1266,6 +1271,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     rt.parse = emptyParse();
     rt.emitted.clear();
     rt.messageStart = null;
+    rt.messageFirst = null;
     rt.lastError = undefined;
     rt.activity = undefined;
     rt.restartAfterTurn = false;
@@ -1332,8 +1338,8 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     const byProject: Record<ProjectKey, UsageBucket> = {};
     const day = dayOf(clock());
     const month = day.slice(0, 7);
-    let totalOutput = 0;
-    let totalModelMs = 0;
+    let totalGenOutput = 0;
+    let totalGenMs = 0;
 
     let names: string[];
     try {
@@ -1364,12 +1370,14 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
         if (costDay === day) result.today.costUsd += cost.costUsd;
         if (costDay.slice(0, 7) === month) result.month.costUsd += cost.costUsd;
       }
-      totalOutput += parsed.tokens.output;
-      totalModelMs += parsed.modelMs;
+      totalGenOutput += parsed.genOutput;
+      totalGenMs += parsed.genMs;
     }
 
     result.byProject = byProject;
-    result.avgTokPerSec = totalModelMs >= 1000 ? totalOutput / (totalModelMs / 1000) : null;
+    // Generation speed of every Opus call that recorded one, all-time: output
+    // tokens over the time the model spent emitting them.
+    result.avgTokPerSec = totalGenMs >= 1000 ? totalGenOutput / (totalGenMs / 1000) : null;
     return result;
   }
 

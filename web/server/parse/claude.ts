@@ -8,14 +8,19 @@
 // `rate_limit_event` and `result`.
 //
 // A session file is the raw stream lines, each stamped with `t` (epoch ms) by
-// the manager, plus an `assistant` line's `tStart` (when its message_start
-// arrived) so generation time survives a restart.
+// the manager, plus the times that make generation speed possible: an
+// `assistant` line's `tStart` (when its message_start arrived) and its `tFirst`
+// (when the first content_block_delta of that message arrived). Generation time
+// is tFirst -> t; tStart is kept because a file from before tFirst existed
+// still shows it. A line without tFirst is left out of the speed: with only
+// tStart it would mean something else (prompt reading included).
 import type {
   Action,
   ActionKind,
   OpusPhase,
   ProjectKey,
   RateWindow,
+  Speed,
   Tokens,
 } from "../../shared/types.ts";
 
@@ -50,10 +55,14 @@ export interface ClaudeContextParse {
 export interface ClaudeParse {
   actions: Action[];            // oldest first
   tokens: Tokens;               // summed over complete assistant messages (or a turn's result line)
-  samples: { at: number; tokens: Tokens }[]; // one per complete model call
+  // One per complete model call: when it finished, its tokens, and its
+  // generation time (first streamed delta to completion, null when the line
+  // predates tFirst).
+  samples: { at: number; tokens: Tokens; genMs: number | null }[];
   costs: { at: number; costUsd: number }[];  // one per result line
   costUsd: number;              // sum of result.total_cost_usd (an estimate)
-  modelMs: number;              // assistant generation time, from tStart to t
+  genMs: number;                // summed generation time of the calls above that have one
+  genOutput: number;            // output tokens of exactly those calls
   contextTokens: number | null; // input size of the last model call
   context: ClaudeContextParse;  // context window diagnostics, see above
   lastText: string;             // text of the last assistant message
@@ -74,6 +83,9 @@ const TITLE_MAX = 160;
 const TOOL_TITLE_MAX = 120;
 const OUTPUT_TAIL_LINES = 40; // tool output, per the Action contract
 const FIRST_MESSAGE_MAX = 80;
+// A guard for a call whose completion line never arrived in this file: one
+// model call cannot run longer than this.
+const GEN_MAX_MS = 120_000;
 
 const FOREMAN_PREFIX = /^mcp__foreman__/i;
 
@@ -270,11 +282,12 @@ export function phaseFor(toolName: string): ToolPhase {
 
 export interface StreamEventInfo {
   kind: "start" | "stop" | "delta";
-  text?: string;
+  text?: string; // present for a text delta
 }
 
 // A `stream_event` line, reduced to what streaming needs: when the model
-// starts a message, a text delta, and the end of the message.
+// starts a message, any content delta (text, thinking or tool input: the first
+// of them is when generation began), and the end of the message.
 export function streamEventInfo(line: unknown): StreamEventInfo | null {
   if (!isRec(line) || line.type !== "stream_event") return null;
   const event = isRec(line.event) ? line.event : null;
@@ -286,9 +299,10 @@ export function streamEventInfo(line: unknown): StreamEventInfo | null {
       return { kind: "stop" };
     case "content_block_delta": {
       const delta = isRec(event.delta) ? event.delta : null;
-      if (!delta || delta.type !== "text_delta") return null;
+      if (!delta) return null;
+      if (delta.type !== "text_delta") return { kind: "delta" };
       const text = str(delta.text);
-      return text ? { kind: "delta", text } : null;
+      return text ? { kind: "delta", text } : { kind: "delta" };
     }
     default:
       return null;
@@ -312,7 +326,7 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
   const prefix = `opus:${options.session}:`;
 
   const tokens: Tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
-  const samples: { at: number; tokens: Tokens }[] = [];
+  const samples: ClaudeParse["samples"] = [];
   const costs: { at: number; costUsd: number }[] = [];
   const byId = new Map<string, Action>();
   const order: string[] = [];
@@ -320,7 +334,8 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
   const counted = new Set<string>();             // assistant message ids already in tokens
 
   let costUsd = 0;
-  let modelMs = 0;
+  let genMs = 0;
+  let genOutput = 0;
   let contextTokens: number | null = null;
   let lastText = "";
   let failed = false;
@@ -331,7 +346,6 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
   let userMessages = 0;
   let rateLimit: RateWindows | null = null;
   let lastAt: number | null = null;
-  let messageStart: number | null = null;
   // Whether the turn so far produced a complete assistant message. With
   // --include-partial-messages the stream also carries partial assistant
   // messages whose usage is the message_start placeholder (input N, output 1);
@@ -421,19 +435,32 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
       const cacheWrite = num(usage.cache_creation_input_tokens);
       const complete = str(message.stop_reason) !== "";
       if (complete) completeInTurn = true;
-      if (complete && !counted.has(messageId)) {
+      // Generation time of this call: its first streamed delta to the line that
+      // carries the finished message. A line without tFirst (an older run) adds
+      // nothing, because tStart would count prompt reading as generation.
+      const first = toMs(parsed.tFirst);
+      const countedNow = complete && !counted.has(messageId);
+      const generation =
+        countedNow && first !== null && at > first ? Math.min(at - first, GEN_MAX_MS) : null;
+      if (countedNow) {
         counted.add(messageId);
         tokens.input += usageIn;
         tokens.output += usageOut;
         tokens.cacheRead += cacheRead;
         tokens.cacheWrite += cacheWrite;
-        samples.push({ at, tokens: { input: usageIn, output: usageOut, reasoning: 0, cacheRead, cacheWrite } });
+        samples.push({
+          at,
+          tokens: { input: usageIn, output: usageOut, reasoning: 0, cacheRead, cacheWrite },
+          genMs: generation,
+        });
+        if (generation !== null) {
+          genMs += generation;
+          genOutput += usageOut;
+        }
         contextTokens = usageIn + cacheRead + cacheWrite;
         measure(contextTokens);
       }
       if (str(message.model)) model = str(message.model);
-      const start = toMs(parsed.tStart) ?? messageStart;
-      if (start !== null && at > start) modelMs += Math.min(at - start, 120_000);
 
       const content = Array.isArray(message.content) ? message.content : [];
       const texts: string[] = [];
@@ -555,9 +582,8 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
     }
 
     if (type === "stream_event") {
-      const info = streamEventInfo(parsed);
-      if (info?.kind === "start") messageStart = at;
-      if (info?.kind === "stop") messageStart = null;
+      // The deltas themselves are already in the turn's assistant line; only
+      // the manager uses them live (it stamps tFirst from them).
       continue;
     }
 
@@ -605,7 +631,7 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
           tokens.reasoning += turn.reasoning;
           tokens.cacheRead += turn.cacheRead;
           tokens.cacheWrite += turn.cacheWrite;
-          samples.push({ at, tokens: turn });
+          samples.push({ at, tokens: turn, genMs: null });
           contextTokens = turn.input + turn.cacheRead + turn.cacheWrite;
           measure(contextTokens);
         }
@@ -674,7 +700,8 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
     samples,
     costs,
     costUsd,
-    modelMs,
+    genMs,
+    genOutput,
     contextTokens,
     context,
     lastText,
@@ -694,4 +721,27 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
 // asking you something.
 export function phaseAfterTurn(lastText: string): OpusPhase {
   return lastText.trim().endsWith("?") ? "asking_you" : "idle";
+}
+
+// True generation speed for one Opus session, the same meaning as for the
+// builders: output tokens over the time the model was emitting them.
+//
+// A call's generation time is tFirst (its first streamed delta) to the line
+// that carries the finished message, so prompt reading, tool runs and the
+// waits between calls are outside it. Only calls that recorded tFirst count;
+// an older session file has none and reports null instead of a number that
+// would mean something else. The average needs at least a second of generation
+// time to be worth showing; the recent rate is the same ratio over the calls
+// that finished in the last minute.
+export function speedOf(parse: ClaudeParse, now: number): Speed {
+  const avgTokPerSec = parse.genMs >= 1000 ? parse.genOutput / (parse.genMs / 1000) : null;
+  const recent = parse.samples.filter(
+    (sample) => sample.at > now - 60_000 && sample.genMs !== null && sample.genMs > 0,
+  );
+  const recentMs = recent.reduce((n, sample) => n + (sample.genMs ?? 0), 0);
+  const recentTokPerSec =
+    recent.length && recentMs > 0
+      ? recent.reduce((n, sample) => n + sample.tokens.output, 0) / (recentMs / 1000)
+      : null;
+  return { avgTokPerSec, recentTokPerSec };
 }
