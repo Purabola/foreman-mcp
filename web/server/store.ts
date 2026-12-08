@@ -5,6 +5,7 @@
 // src/core.js (never a copy of its logic), caches every parse by file size and
 // mtime so an unchanged refresh is almost free, and compares each new
 // snapshot with the previous one to emit only what changed.
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import * as C from "../../src/core.js";
@@ -37,6 +38,8 @@ import type { OpusProvider } from "./opus-stub.ts";
 
 const BRANCH_TTL_MS = 10_000;
 const DIFF_MAX = 2 * 1024 * 1024;
+const DEV_NULL = "/dev/null";
+const GIT_MAX = 64 << 20;
 const TERMINAL_STATES = new Set<TaskState>(["done", "merged", "discarded", "stopped", "failed"]);
 const TASK_STATES = new Set<string>(["queued", "starting", "running", "done", "merged", "discarded", "stopped", "failed"]);
 const STEP_STATUSES = new Set<string>(["todo", "doing", "done", "blocked", "dropped"]);
@@ -98,6 +101,14 @@ function isRec(value: unknown): value is Rec {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isDirectory(dir: string): boolean {
+  try {
+    return fs.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function str(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
@@ -125,6 +136,27 @@ function parseJson(text: string): unknown {
 
 function taskState(raw: string | undefined): TaskState {
   return raw && TASK_STATES.has(raw) ? (raw as TaskState) : "queued";
+}
+
+// Git for reading only. GIT_OPTIONAL_LOCKS=0 stops `git diff` from refreshing
+// and locking the index, so a refresh of the Diffs pane never writes inside a
+// builder's worktree. Status is returned instead of thrown because
+// `git diff --no-index` exits 1 when the files differ, which is success here.
+function gitRead(cwd: string, args: string[]): { status: number; out: string } {
+  try {
+    const out = execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: GIT_MAX,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+    });
+    return { status: 0, out: out.trim() };
+  } catch (error) {
+    const failed = error as { status?: number; stdout?: string | Buffer };
+    const stdout = failed.stdout;
+    return { status: typeof failed.status === "number" ? failed.status : -1, out: stdout ? String(stdout).trim() : "" };
+  }
 }
 
 // Same rule as src/snapshot.js: a running builder is stalled once its last
@@ -736,8 +768,9 @@ export function createStore(options: StoreOptions = {}): Store {
       const branch = str(meta.branch);
       const base = str(meta.base);
       const mergeCommit = str(meta.mergeCommit);
-      const finish = (raw: string): TaskDiff => {
-        let truncated = false;
+      const state = taskState(meta.state);
+      const finish = (raw: string, forcedTruncated = false): TaskDiff => {
+        let truncated = forcedTruncated;
         let text = raw;
         if (text.length > DIFF_MAX) {
           truncated = true;
@@ -749,32 +782,53 @@ export function createStore(options: StoreOptions = {}): Store {
       // A merged task has no branch left to diff; its merge commit is the task.
       // ^1 is the first parent, so both a --no-ff merge and a squash merge give
       // exactly the task's change.
-      if (project && taskState(meta.state) === "merged" && mergeCommit) {
-        try {
-          return finish(String(C.git(project, "diff", `${mergeCommit}^1..${mergeCommit}`)));
-        } catch {
-          /* the commit is gone; fall back to the branch diff below */
+      if (project && state === "merged" && mergeCommit) {
+        const merged = gitRead(project, ["diff", `${mergeCommit}^1..${mergeCommit}`]);
+        if (merged.status === 0) return finish(merged.out);
+        /* the commit is gone; fall back to the worktree or branch diff below */
+      }
+      // A live worktree is the task: its tracked changes against the base
+      // commit (committed or not) plus every untracked, not-ignored file. This
+      // path only reads, so a refresh of the Diffs pane cannot commit for a
+      // running builder or touch its index. A scout runs in the project itself
+      // and has no branch, so it keeps the empty diff it had before.
+      const worktree = str(meta.cwd);
+      const ownWorktree = worktree !== "" && (project === "" || path.resolve(worktree) !== path.resolve(project));
+      if (base && branch && ownWorktree && state !== "merged" && state !== "discarded" && isDirectory(worktree)) {
+        const tracked = gitRead(worktree, ["diff", base]);
+        if (tracked.status === 0) {
+          const parts = tracked.out ? [tracked.out] : [];
+          let size = tracked.out.length;
+          let truncated = false;
+          const listed = gitRead(worktree, ["ls-files", "--others", "--exclude-standard", "-z"]);
+          const untracked = listed.status === 0 ? listed.out.split("\0").filter(Boolean) : [];
+          for (const file of untracked) {
+            if (size >= DIFF_MAX) {
+              truncated = true;
+              break;
+            }
+            // --no-index exits 1 when the files differ, which is the normal
+            // case; anything else is a file too big to read.
+            const one = gitRead(worktree, ["diff", "--no-index", "--", DEV_NULL, file]);
+            if (one.status !== 0 && one.status !== 1) {
+              truncated = true;
+              continue;
+            }
+            if (one.out) {
+              parts.push(one.out);
+              size += one.out.length + 1;
+            }
+          }
+          return finish(parts.join("\n"), truncated);
         }
       }
       if (!project || !branch || !base) return empty;
-      if (sameHome) {
-        try {
-          C.commitWorktree(taskId);
-        } catch {
-          /* nothing to commit, or no worktree left: diff what is there */
-        }
-      }
-      let raw = "";
-      try {
-        raw = String(C.git(project, "diff", `${base}..${branch}`));
-      } catch {
-        try {
-          raw = String(C.git(project, "diff", `${base}...HEAD`));
-        } catch {
-          return empty;
-        }
-      }
-      return finish(raw);
+      // No worktree left (a merged or removed one): the branch still holds the
+      // committed work. base...HEAD is the old fallback for a deleted branch.
+      const committed = gitRead(project, ["diff", `${base}..${branch}`]);
+      if (committed.status === 0) return finish(committed.out);
+      const reached = gitRead(project, ["diff", `${base}...HEAD`]);
+      return reached.status === 0 ? finish(reached.out) : empty;
     },
 
     refresh,

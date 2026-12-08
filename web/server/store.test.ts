@@ -345,6 +345,144 @@ function diffRepo(): { repo: string; base: string; mergeCommit: string } {
   return { repo, base, mergeCommit };
 }
 
+// A throwaway repo with a foreman-style worktree: one change committed on the
+// task branch, one change only in the working tree, and one untracked file.
+function worktreeRepo(): { repo: string; worktree: string; base: string } {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-wt-"));
+  const run = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@localhost", ...args], {
+      cwd,
+      encoding: "utf8",
+    }).trim();
+  fs.writeFileSync(path.join(repo, "app.txt"), "one\n");
+  fs.writeFileSync(path.join(repo, "keep.txt"), "keep\n");
+  run(repo, "init", "-q");
+  run(repo, "add", "-A");
+  run(repo, "commit", "-qm", "base");
+  const base = run(repo, "rev-parse", "HEAD");
+
+  const worktree = path.join(repo, ".foreman", "wt", "tdirty");
+  run(repo, "worktree", "add", "-q", "-b", "foreman/tdirty", worktree, base);
+
+  // Committed on the task branch.
+  fs.writeFileSync(path.join(worktree, "committed.txt"), "done\n");
+  run(worktree, "add", "committed.txt");
+  run(worktree, "commit", "-qm", "the task's first step");
+  // Only in the worktree's working tree.
+  fs.writeFileSync(path.join(worktree, "app.txt"), "one\ntwo\n");
+  // Never added to git at all: text, empty, and binary.
+  fs.writeFileSync(path.join(worktree, "scratch.txt"), "draft\n");
+  fs.writeFileSync(path.join(worktree, "empty.txt"), "");
+  fs.writeFileSync(path.join(worktree, "logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]));
+  return { repo, worktree, base };
+}
+
+function addDiffTask(id: string, fields: { project: string; cwd: string; branch: string; base: string; state: string }): void {
+  const dir = path.join(home, "tasks", id);
+  fs.mkdirSync(dir, { recursive: true });
+  writeJson(path.join(dir, "meta.json"), {
+    id,
+    title: `Task ${id}`,
+    mode: "build",
+    files: [],
+    depends_on: [],
+    created: new Date().toISOString(),
+    ...fields,
+  });
+}
+
+test("a task with a live worktree diffs committed, uncommitted and untracked work, and changes no git state", () => {
+  const { repo, worktree, base } = worktreeRepo();
+  const id = "tdirty";
+  addDiffTask(id, { project: repo, cwd: worktree, branch: "foreman/tdirty", base, state: "running" });
+
+  const read = (...args: string[]): string =>
+    execFileSync("git", args, { cwd: worktree, encoding: "utf8" });
+  const before = {
+    head: read("rev-parse", "HEAD"),
+    count: read("rev-list", "--count", "HEAD"),
+    status: read("status", "--porcelain"),
+    staged: read("diff", "--cached"),
+  };
+
+  try {
+    // Two calls: the Diffs pane refreshes every 10 s while a task runs.
+    const diff = store.taskDiff(id);
+    assert.ok(diff);
+    const again = store.taskDiff(id);
+    assert.ok(again);
+
+    for (const got of [diff, again]) {
+      assert.deepEqual(
+        got.files.map((file) => file.path).sort(),
+        ["app.txt", "committed.txt", "empty.txt", "logo.png", "scratch.txt"],
+        "committed, uncommitted and untracked work all show",
+      );
+      const byPath = new Map(got.files.map((file) => [file.path, file]));
+      const committed = byPath.get("committed.txt");
+      assert.equal(committed?.status, "added");
+      assert.equal(committed?.additions, 1);
+      const uncommitted = byPath.get("app.txt");
+      assert.equal(uncommitted?.status, "modified");
+      assert.equal(uncommitted?.additions, 1);
+      assert.equal(uncommitted?.deletions, 0);
+      const untracked = byPath.get("scratch.txt");
+      assert.equal(untracked?.status, "added");
+      assert.equal(untracked?.additions, 1);
+      const empty = byPath.get("empty.txt");
+      assert.equal(empty?.status, "added");
+      assert.equal(empty?.additions, 0);
+      const binary = byPath.get("logo.png");
+      assert.equal(binary?.status, "added");
+      assert.equal(binary?.binary, true);
+      assert.equal(got.truncated, false);
+    }
+
+    // The dashboard is read-only: no commit, no staged change, no index entry
+    // from the diff itself.
+    assert.equal(read("rev-parse", "HEAD"), before.head, "HEAD did not move");
+    assert.equal(read("rev-list", "--count", "HEAD"), before.count, "no commit was made");
+    assert.equal(read("status", "--porcelain"), before.status, "the working tree is untouched");
+    assert.equal(read("diff", "--cached"), before.staged, "nothing was staged");
+  } finally {
+    fs.rmSync(path.join(home, "tasks", id), { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("a scout that runs in the project itself has no diff", () => {
+  const { repo, base } = worktreeRepo();
+  const id = "tscout";
+  addDiffTask(id, { project: repo, cwd: repo, branch: "", base, state: "running" });
+  // The architect's own checkout is dirty; it is not the task's work.
+  fs.writeFileSync(path.join(repo, "app.txt"), "one\nnot the scout's change\n");
+
+  try {
+    const diff = store.taskDiff(id);
+    assert.ok(diff);
+    assert.deepEqual(diff.files, []);
+  } finally {
+    fs.rmSync(path.join(home, "tasks", id), { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("a task whose worktree is gone still diffs its branch", () => {
+  const { repo, worktree, base } = worktreeRepo();
+  const id = "tnowt";
+  addDiffTask(id, { project: repo, cwd: worktree, branch: "foreman/tdirty", base, state: "done" });
+  fs.rmSync(worktree, { recursive: true, force: true });
+
+  try {
+    const diff = store.taskDiff(id);
+    assert.ok(diff);
+    assert.deepEqual(diff.files.map((file) => file.path), ["committed.txt"], "the committed work survives");
+  } finally {
+    fs.rmSync(path.join(home, "tasks", id), { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("a merged task diffs its merge commit, after the branch is gone", () => {
   const { repo, base, mergeCommit } = diffRepo();
   const id = "tmerged";
