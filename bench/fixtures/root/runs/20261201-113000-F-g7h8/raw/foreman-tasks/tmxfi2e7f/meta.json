@@ -1,0 +1,21 @@
+{
+  "id": "tmxfi2e7f",
+  "title": "play: input, AI, sound",
+  "mode": "build",
+  "files": [
+    "src/play.ts"
+  ],
+  "test_cmd": "npm test",
+  "project": "/Users/bench/runs/20261201-113000-F-g7h8/ws",
+  "cwd": "/Users/bench/runs/20261201-113000-F-g7h8/ws/.foreman/wt/tmxfi2e7f",
+  "branch": "foreman/tmxfi2e7f",
+  "base": "0000000000000000000000000000000000000000",
+  "session": "ses_bench_tmxfi2e7f",
+  "agent": "builder",
+  "created": "2026-12-01T11:36:55.000Z",
+  "state": "merged",
+  "pid": 40000,
+  "exitReported": true,
+  "progress": "done",
+  "exitCode": "0"
+}

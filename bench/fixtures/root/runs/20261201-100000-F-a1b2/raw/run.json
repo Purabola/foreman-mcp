@@ -1,0 +1,59 @@
+{
+  "id": "20261201-100000-F-a1b2",
+  "arm": "F",
+  "stretch": false,
+  "pilot": true,
+  "smoke": false,
+  "dryRun": false,
+  "claudeVersion": "2.1.330",
+  "model": "claude-opus-5-5",
+  "effort": "high",
+  "command": {
+    "bin": "claude",
+    "args": [
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--include-partial-messages",
+      "--verbose",
+      "--model",
+      "claude-opus-5-5",
+      "--effort",
+      "high"
+    ],
+    "cwd": "/Users/bench/runs/20261201-100000-F-a1b2/ws"
+  },
+  "prompt": "FOREMAN TASK: Shuttle, a one-player badminton game.\nRead GAME.md in the workspace and build the game it describes. Work until the visible tests pass.",
+  "appendSystemPrompt": "Run id: 20261201-100000-F-a1b2. Work only inside the workspace. Do not ask the user anything.",
+  "startedAt": 1796119170000,
+  "promptSentAt": 1796119200000,
+  "finalResultAt": 1796120370000,
+  "endedAt": 1796120375000,
+  "capMs": 2100000,
+  "capHit": false,
+  "exitCode": 0,
+  "sessionId": "b1c2d3e4-0001-4a01-8a01-000000000001",
+  "nudges": [
+    {
+      "at": 1796120100000,
+      "reason": "the visible smoke test was failing"
+    }
+  ],
+  "smokeChecks": [
+    {
+      "at": 1796119680000,
+      "passed": false,
+      "durationMs": 9100
+    },
+    {
+      "at": 1796119740000,
+      "passed": true,
+      "durationMs": 8700
+    }
+  ],
+  "foremanTaskIds": [
+    "tmxfi1a2b",
+    "tmxfi1c3d",
+    "tmxfi1e4f"
+  ]
+}

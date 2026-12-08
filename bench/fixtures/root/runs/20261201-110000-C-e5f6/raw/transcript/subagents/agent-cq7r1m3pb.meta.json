@@ -1,0 +1,9 @@
+{
+  "agentType": "general-purpose",
+  "isBuiltIn": true,
+  "description": "engine",
+  "toolUseId": "toolu_01BenchC008",
+  "spawnDepth": 1,
+  "model": "claude-opus-5-5",
+  "finished": true
+}

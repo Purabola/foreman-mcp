@@ -1,0 +1,39 @@
+{
+  "id": "20261201-110000-C-e5f6",
+  "arm": "C",
+  "stretch": false,
+  "pilot": false,
+  "smoke": false,
+  "dryRun": false,
+  "claudeVersion": "2.1.330",
+  "model": "claude-opus-5-5",
+  "effort": "high",
+  "command": {
+    "bin": "claude",
+    "args": [
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--include-partial-messages",
+      "--verbose",
+      "--model",
+      "claude-opus-5-5",
+      "--effort",
+      "high"
+    ],
+    "cwd": "/Users/bench/runs/20261201-110000-C-e5f6/ws"
+  },
+  "prompt": "FOREMAN TASK: Shuttle, a one-player badminton game.\nRead GAME.md in the workspace and build the game it describes. Work until the visible tests pass.",
+  "appendSystemPrompt": "Run id: 20261201-110000-C-e5f6. Work only inside the workspace. Do not ask the user anything.",
+  "startedAt": 1796122770000,
+  "promptSentAt": 1796122800000,
+  "finalResultAt": null,
+  "endedAt": 1796124900000,
+  "capMs": 2100000,
+  "capHit": true,
+  "exitCode": null,
+  "sessionId": "b1c2d3e4-0003-4a03-8a03-000000000003",
+  "nudges": [],
+  "smokeChecks": [],
+  "foremanTaskIds": []
+}

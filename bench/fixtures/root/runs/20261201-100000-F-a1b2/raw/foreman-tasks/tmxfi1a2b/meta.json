@@ -1,0 +1,21 @@
+{
+  "id": "tmxfi1a2b",
+  "title": "engine: physics and rules",
+  "mode": "build",
+  "files": [
+    "src/engine.ts"
+  ],
+  "test_cmd": "npm test",
+  "project": "/Users/bench/runs/20261201-100000-F-a1b2/ws",
+  "cwd": "/Users/bench/runs/20261201-100000-F-a1b2/ws/.foreman/wt/tmxfi1a2b",
+  "branch": "foreman/tmxfi1a2b",
+  "base": "0000000000000000000000000000000000000000",
+  "session": "ses_bench_tmxfi1a2b",
+  "agent": "builder",
+  "created": "2026-12-01T10:01:55.000Z",
+  "state": "merged",
+  "pid": 40000,
+  "exitReported": true,
+  "progress": "done",
+  "exitCode": "0"
+}
