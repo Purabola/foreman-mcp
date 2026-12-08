@@ -257,6 +257,35 @@ test("live phases follow a thinking block and a tool call, then clear", async ()
   }
 });
 
+test("a split assistant message still times its thought, live", async () => {
+  const f = fixture();
+  try {
+    await f.manager.send(KEY, "split this turn into blocks please");
+    await until(() => phaseOf(f.manager) === "idle", "the turn to end");
+
+    // The CLI writes one block per assistant line with the same message id and
+    // the timing on the later line: the row was first sent without a duration
+    // and then sent again with it.
+    const thoughts = actionsOf(f.events).filter((action) => action.kind === "thinking");
+    assert.ok(thoughts.length >= 2, `thinking actions: ${thoughts.length}`);
+    assert.equal(thoughts[0].durationMs, undefined, "the first send has no timing yet");
+    assert.equal(thoughts[0].output, "Fake thinking summary.");
+    const timed = thoughts.filter((action) => action.durationMs !== undefined);
+    assert.ok(timed.length > 0, "a thought with a duration");
+    const last = timed[timed.length - 1];
+    assert.ok((last.durationMs ?? 0) >= 20, `duration ${String(last.durationMs)}`);
+    assert.equal(last.output, "Fake thinking summary.");
+    assert.equal(last.kind, "thinking");
+
+    // The state the pane reads after the turn keeps the duration.
+    const final = f.manager.actions({ project: KEY, kind: "thinking" });
+    assert.equal(final.length, 1);
+    assert.ok((final[0].durationMs ?? 0) >= 20, `duration ${String(final[0].durationMs)}`);
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("a permission request round trip allows the tool with its own input", async () => {
   const f = fixture();
   try {

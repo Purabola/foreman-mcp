@@ -130,6 +130,109 @@ test("thinking times on the assistant line give the thought its duration", () =>
   assert.equal(thinking.output, "The project is small.");
 });
 
+// claude 2.1.330 writes one API message as several assistant lines with the
+// same message id, one content block per line and stop_reason null on each.
+// The thinking times usually arrive on a later line than the thinking block.
+const splitId = "msg_011Chq4WWUCDGVNXRMZuTfqh";
+
+const splitThinking = {
+  type: "assistant",
+  t: 1796769536034,
+  tStart: 1796769532500,
+  tFirst: 1796769533000,
+  message: {
+    id: splitId,
+    model: "claude-opus-5-5",
+    type: "message",
+    role: "assistant",
+    content: [{ type: "thinking", thinking: "I'm weighing whether a quick shell count is fine here.", signature: "sig" }],
+    stop_reason: null,
+    usage: { input_tokens: 2, output_tokens: 90, cache_read_input_tokens: 5785, cache_creation_input_tokens: 13322 },
+  },
+  thinking_duration_ms: 2254,
+};
+
+const splitTool = {
+  type: "assistant",
+  t: 1796769536515,
+  message: {
+    id: splitId,
+    model: "claude-opus-5-5",
+    type: "message",
+    role: "assistant",
+    content: [
+      { type: "tool_use", id: "toolu_017", name: "Bash", input: { command: "find . -maxdepth 1 -type f | wc -l" } },
+    ],
+    stop_reason: null,
+    usage: { input_tokens: 2, output_tokens: 120, cache_read_input_tokens: 5785, cache_creation_input_tokens: 13322 },
+  },
+  thinkingTimes: [{ index: 0, start: 1796769533778, end: 1796769536035 }],
+};
+
+test("a split assistant message times its thought from the later line", () => {
+  const p = parse([init, splitThinking, splitTool]);
+  const thinking = find(p.actions, "thinking");
+  // The block index is its position in the whole message, not on its line.
+  assert.equal(thinking.id, `opus:s1:${splitId}:0`);
+  assert.equal(thinking.durationMs, 2257);
+  assert.equal(thinking.output, "I'm weighing whether a quick shell count is fine here.");
+  assert.equal(thinking.at, 1796769536034);
+  // The tool block is the second block of the message.
+  const command = find(p.actions, "command");
+  assert.equal(command.id, "opus:s1:toolu_017");
+  assert.equal(command.title, "find . -maxdepth 1 -type f | wc -l");
+});
+
+test("a thought gains its duration when the timing line arrives", () => {
+  // The thinking line alone has no timing: the row shows without a duration,
+  // and the later line of the same message fills it in.
+  const alone = parse([init, splitThinking]);
+  const first = find(alone.actions, "thinking");
+  assert.equal(first.durationMs, undefined);
+  assert.equal(first.output, "I'm weighing whether a quick shell count is fine here.");
+
+  const later = find(parse([init, splitThinking, splitTool]).actions, "thinking");
+  assert.equal(later.durationMs, 2257);
+});
+
+test("a thought with no text appears when its timing arrives late", () => {
+  const empty = {
+    ...splitThinking,
+    message: { ...splitThinking.message, content: [{ type: "thinking", thinking: "", signature: "sig" }] },
+  };
+  assert.equal(parse([init, empty]).actions.length, 0);
+  const p = parse([init, empty, splitTool]);
+  const thinking = find(p.actions, "thinking");
+  assert.equal(thinking.durationMs, 2257);
+  assert.equal(thinking.title, "thinking");
+  assert.equal(thinking.output, undefined);
+});
+
+test("split lines keep the block order of the whole message", () => {
+  // thinking, text, tool_use in three lines: the text is block 1 of the
+  // message, and a timing of index 1 belongs to the text, not the thought.
+  const textLine = {
+    type: "assistant",
+    t: 1796769536200,
+    message: {
+      id: splitId,
+      content: [{ type: "text", text: "One file, the hidden `.gitignore`." }],
+      stop_reason: null,
+      usage: { input_tokens: 2, output_tokens: 8 },
+    },
+  };
+  const wrongIndex = { ...splitTool, thinkingTimes: [{ index: 1, start: 1796769533778, end: 1796769536035 }] };
+  const p = parse([init, splitThinking, textLine, wrongIndex]);
+  const thinking = find(p.actions, "thinking");
+  assert.equal(thinking.durationMs, undefined, "index 1 is the text block");
+  const message = p.actions.find((a) => a.kind === "message" && a.actor === "opus");
+  assert.ok(message);
+  assert.equal(message.id, `opus:s1:${splitId}:1`);
+
+  const right = find(parse([init, splitThinking, textLine, splitTool]).actions, "thinking");
+  assert.equal(right.durationMs, 2257);
+});
+
 test("an empty thinking block is kept only when it has a duration", () => {
   const empty = {
     ...assistant,

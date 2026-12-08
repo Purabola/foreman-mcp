@@ -18,6 +18,14 @@
 // An `assistant` line may also carry `thinkingTimes: [{index,start,end}]`: the
 // manager's receive times for each thinking block's stream edges, which become
 // the `durationMs` of the "Thought for 7s" rows.
+//
+// One API message can be written as several `assistant` lines with the same
+// message id, one content block per line (claude 2.1.330 does this, with
+// stop_reason null on each). A block's index is then its position in the whole
+// message: the blocks of the earlier lines of that id come first. The thinking
+// times are grouped per message id too, and they usually arrive on a later line
+// than the thinking block, so a thought may gain its duration after its row was
+// first written.
 import type {
   Action,
   ActionKind,
@@ -135,6 +143,45 @@ function toMs(v: unknown): number | null {
 function clip(s: string, max: number): string {
   const flat = s.replace(/\s+$/, "");
   return flat.length > max ? flat.slice(0, Math.max(0, max - 1)) + "…" : flat;
+}
+
+// The manager's receive times for one thinking block: content_block_start to
+// content_block_stop, in epoch ms.
+interface ThoughtSpan {
+  start: number;
+  end: number;
+}
+
+// A thinking block kept per message id and block index, so a timing that
+// arrives on a later line of the same message can fill in its row.
+interface ThoughtBlock {
+  id: string;   // Action id
+  at: number;   // the line that carried the block
+  text: string; // the summary, which may be empty
+}
+
+// What identifies a content block within its message when the same block can
+// appear on more than one line: a tool call has its id, a text or thinking
+// block only its type, because its body grows while it streams.
+function blockKey(block: Rec): string {
+  const type = str(block.type);
+  const id = str(block.id);
+  return id ? `${type}:${id}` : type;
+}
+
+// Merge a `thinkingTimes` array into the times already known for its message.
+function mergeSpans(value: unknown, into: Map<number, ThoughtSpan>): void {
+  if (!Array.isArray(value)) return;
+  for (const entry of value) {
+    if (!isRec(entry)) continue;
+    const index = entry.index;
+    const start = entry.start;
+    const end = entry.end;
+    if (typeof index !== "number" || typeof start !== "number" || typeof end !== "number") continue;
+    if (!Number.isFinite(index) || !Number.isFinite(start) || !Number.isFinite(end)) continue;
+    if (end < start) continue;
+    into.set(index, { start, end });
+  }
 }
 
 // Action.title is one line by contract.
@@ -346,6 +393,37 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
   const order: string[] = [];
   const toolActions = new Map<string, string>(); // tool_use id -> Action id
   const counted = new Set<string>();             // assistant message ids already in tokens
+  // Split assistant lines: one message written as several lines, one content
+  // block per line. Per message id: its blocks in order, its thinking times by
+  // block index, and its thinking blocks waiting for a timing.
+  const messageBlocks = new Map<string, string[]>();
+  const messageSpans = new Map<string, Map<number, ThoughtSpan>>();
+  const messageThoughts = new Map<string, Map<number, ThoughtBlock>>();
+
+  const blocksOf = (id: string): string[] => {
+    let blocks = messageBlocks.get(id);
+    if (!blocks) {
+      blocks = [];
+      messageBlocks.set(id, blocks);
+    }
+    return blocks;
+  };
+  const spansOf = (id: string): Map<number, ThoughtSpan> => {
+    let spans = messageSpans.get(id);
+    if (!spans) {
+      spans = new Map();
+      messageSpans.set(id, spans);
+    }
+    return spans;
+  };
+  const thoughtsOf = (id: string): Map<number, ThoughtBlock> => {
+    let thoughts = messageThoughts.get(id);
+    if (!thoughts) {
+      thoughts = new Map();
+      messageThoughts.set(id, thoughts);
+    }
+    return thoughts;
+  };
 
   let costUsd = 0;
   let genMs = 0;
@@ -477,27 +555,24 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
       if (str(message.model)) model = str(message.model);
 
       const content = Array.isArray(message.content) ? message.content : [];
-      // Thinking block timings the manager recorded on this line, by block
-      // index: content_block_start -> content_block_stop, in milliseconds.
-      const thinkingSpans = new Map<number, { start: number; end: number }>();
-      if (Array.isArray(parsed.thinkingTimes)) {
-        for (const entry of parsed.thinkingTimes) {
-          if (!isRec(entry)) continue;
-          const index = entry.index;
-          const start = entry.start;
-          const end = entry.end;
-          if (typeof index !== "number" || typeof start !== "number" || typeof end !== "number") continue;
-          if (!Number.isFinite(index) || !Number.isFinite(start) || !Number.isFinite(end)) continue;
-          if (end < start) continue;
-          thinkingSpans.set(index, { start, end });
-        }
-      }
+      // The blocks of this line come after those the earlier lines of the same
+      // message already wrote, unless the line repeats a block it wrote before
+      // (a replay, or a growing snapshot). The thinking times are collected per
+      // message id, because they may arrive on a line of their own.
+      const seen = blocksOf(messageId);
+      const spans = spansOf(messageId);
+      const thoughts = thoughtsOf(messageId);
+      mergeSpans(parsed.thinkingTimes, spans);
       const texts: string[] = [];
       for (let blockIndex = 0; blockIndex < content.length; blockIndex++) {
         const block = content[blockIndex];
         if (!isRec(block)) continue;
         const blockType = str(block.type);
-        const blockId = str(block.id) || `${messageId}:${blockIndex}`;
+        const key = blockKey(block);
+        const repeat = blockIndex < seen.length && seen[blockIndex] === key;
+        const position = repeat ? blockIndex : seen.length;
+        if (!repeat) seen.push(key);
+        const blockId = str(block.id) || `${messageId}:${position}`;
         const id = `${prefix}${blockId}`;
 
         if (blockType === "text") {
@@ -521,8 +596,11 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
 
         if (blockType === "thinking") {
           const text = str(block.thinking) || str(block.text);
-          const span = thinkingSpans.get(blockIndex);
+          const span = spans.get(position);
           const duration = span === undefined ? undefined : Math.max(0, span.end - span.start);
+          // Remembered so a timing written on a later line still lands on this
+          // row, and can create the row when the block had no text either.
+          thoughts.set(position, { id, at, text });
           // An old line has neither text nor a timing: nothing to show.
           if (!text.trim() && duration === undefined) continue;
           const action: Action = {
@@ -562,6 +640,32 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
           if (toolUseId) toolActions.set(toolUseId, id);
           put(action);
         }
+      }
+      // A timing on this line may belong to a thought written on an earlier
+      // line of the same message: that row gets its duration now, live.
+      for (const [position, span] of spans) {
+        const thought = thoughts.get(position);
+        if (!thought) continue;
+        const duration = Math.max(0, span.end - span.start);
+        const prev = byId.get(thought.id);
+        if (prev) {
+          if (prev.durationMs !== duration) byId.set(thought.id, { ...prev, durationMs: duration });
+          continue;
+        }
+        // The block had neither text nor a timing when it arrived; with the
+        // timing known it earns its row.
+        const action: Action = {
+          id: thought.id,
+          at: thought.at,
+          project: options.project,
+          actor: "opus",
+          kind: "thinking",
+          title: firstLine(thought.text) || "thinking",
+          status: "ok",
+          durationMs: duration,
+        };
+        if (thought.text.trim()) action.output = thought.text;
+        put(action);
       }
       // The last assistant message of a turn is what the turn ends with.
       lastText = texts.join("\n\n");

@@ -8,6 +8,10 @@
 // watch it from outside:
 //   FAKE_CLAUDE_ARGS  file that gets one JSON object per spawn: argv, cwd, env
 //   FAKE_CLAUDE_LOG   file that gets every stdin line as it arrives
+//
+// A prompt with the word "split" makes it write the answer as claude 2.1.330
+// does: one assistant line per content block, same message id, stop_reason
+// null, and the thinking timing only on the line after the thinking block.
 import fs from "node:fs";
 import readline from "node:readline";
 
@@ -83,11 +87,11 @@ function messageStop() {
   send({ type: "stream_event", event: { type: "message_stop" } });
 }
 
-function assistant(id, content, tokens) {
+function assistant(id, content, tokens, stopReason = "tool_use") {
   send({
     type: "assistant",
     session_id: sessionId,
-    message: { id, model: "claude-opus-5-5", role: "assistant", content, usage: tokens, stop_reason: "tool_use" },
+    message: { id, model: "claude-opus-5-5", role: "assistant", content, usage: tokens, stop_reason: stopReason },
   });
 }
 
@@ -125,6 +129,11 @@ async function runTurn(text, images) {
 
   const heard = images > 0 ? `${text} (+${images} image${images === 1 ? "" : "s"})` : text;
   const reply = `Fake Opus heard you: ${heard}`;
+  // 2.1.330 writes one API message as several assistant lines with the same
+  // message id, one content block per line. The line for a block arrives
+  // before that block's stop, so a thinking block's timing lands on the line
+  // that follows it, never on its own.
+  const split = /\bsplit\b/.test(text);
   messageStart(`msg_${turn}_1`);
   // A thinking block, as --thinking-display summarized streams it: the summary
   // text arrives as thinking_delta, and the block edges give the duration.
@@ -140,11 +149,25 @@ async function runTurn(text, images) {
       delta: { type: "thinking_delta", thinking: "Fake thinking summary." },
     },
   });
-  await sleep(30);
-  send({ type: "stream_event", event: { type: "content_block_stop", index: 0 } });
-  delta("Fake Opus ");
-  delta(`heard you: ${heard}`);
-  assistant(`msg_${turn}_1`, [thinkingBlock("Fake thinking summary."), textBlock(reply)], usage(100, 12, 1000, 40));
+  if (split) {
+    assistant(`msg_${turn}_1`, [thinkingBlock("Fake thinking summary.")], usage(100, 6, 1000, 40), null);
+    await sleep(30);
+    send({ type: "stream_event", event: { type: "content_block_stop", index: 0 } });
+    send({
+      type: "stream_event",
+      event: { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+    });
+    delta("Fake Opus ");
+    delta(`heard you: ${heard}`);
+    assistant(`msg_${turn}_1`, [textBlock(reply)], usage(100, 12, 1000, 40), null);
+    send({ type: "stream_event", event: { type: "content_block_stop", index: 1 } });
+  } else {
+    await sleep(30);
+    send({ type: "stream_event", event: { type: "content_block_stop", index: 0 } });
+    delta("Fake Opus ");
+    delta(`heard you: ${heard}`);
+    assistant(`msg_${turn}_1`, [thinkingBlock("Fake thinking summary."), textBlock(reply)], usage(100, 12, 1000, 40));
+  }
   messageStop();
 
   let finalText = "Done.";
