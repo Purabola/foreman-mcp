@@ -27,6 +27,9 @@ const MIN = 60_000;
 // 2026-12-08 17:20 UTC, a plausible morning in California.
 const T0 = Date.UTC(2026, 11, 8, 17, 20, 0);
 const at = (minutes: number, seconds = 0): number => T0 + minutes * MIN + seconds * 1000;
+// Live statuses count from the real clock, so the sample never shows a
+// counter that started two hours before the page opened.
+const LIVE_T0 = Date.now();
 
 const ZERO_TOKENS: Tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
 
@@ -458,6 +461,17 @@ export const sampleActions: Action[] = [
     title: "Primitives done. Writing store tests.",
   }),
   act({
+    id: "a-045",
+    at: at(47, 40),
+    actor: "builder:tm1",
+    task: "tm1",
+    kind: "thinking",
+    title: "The pattern needs to be case-insensitive and bounded by word edges.",
+    output:
+      "The pattern needs to be case-insensitive and bounded by word edges, otherwise `study` matches `studio`. The existing find call already passes the path, so only the pattern changes.",
+    durationMs: 7_000,
+  }),
+  act({
     id: "a-042",
     at: at(48, 15),
     actor: "builder:tm5",
@@ -577,6 +591,7 @@ export const sampleBuilders: Builder[] = [
     costUsd: 0.0412,
     speed: { avgTokPerSec: 52.4, recentTokPerSec: 61.8 },
     recent: [pick("a-010"), pick("a-012"), pick("a-041")],
+    live: { phase: "tool", tool: "shell", title: "npm test", since: LIVE_T0 - 12_000 },
     context: {
       used: 402_600,
       limit: 1_050_000,
@@ -613,6 +628,7 @@ export const sampleBuilders: Builder[] = [
     costUsd: 0.0187,
     speed: { avgTokPerSec: 48.1, recentTokPerSec: 54.3 },
     recent: [pick("a-037"), pick("a-038"), pick("a-043")],
+    live: null,
     context: {
       used: 912_400,
       limit: 1_050_000,
@@ -646,6 +662,7 @@ export const sampleBuilders: Builder[] = [
     costUsd: 0,
     speed: { avgTokPerSec: null, recentTokPerSec: null },
     recent: [],
+    live: null,
     artifacts: [],
   },
   {
@@ -670,6 +687,7 @@ export const sampleBuilders: Builder[] = [
     recent: [pick("a-019"), pick("a-020"), pick("a-021")],
     summary: "Snapshot and SSE are live. 12 tests pass.",
     risks: "SSE through the Vite dev proxy was buffering until accept-encoding: identity.",
+    live: null,
     artifacts: ["/Users/purabola/code/foreman-mcp/.foreman/wt/tm4/report.md"],
   },
   {
@@ -694,6 +712,7 @@ export const sampleBuilders: Builder[] = [
     recent: [pick("a-029"), pick("a-031"), pick("a-033")],
     summary: "Parser still crashes on an empty <item>.",
     risks: "Stopped before the empty-item fix landed.",
+    live: null,
     artifacts: [],
   },
 ];

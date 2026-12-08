@@ -478,6 +478,7 @@ export function createStore(options: StoreOptions = {}): Store {
           recentTokPerSec: current === "running" ? speed.recentTokPerSec : null,
         },
         recent: own.slice(-3),
+        live: null,
         artifacts: doneArtifacts.map((p) => path.resolve(str(meta.cwd) || home, p)),
       };
 
@@ -485,8 +486,17 @@ export function createStore(options: StoreOptions = {}): Store {
       if (waiting) builder.waitingReason = waiting;
       if (str(meta.plan_step)) builder.planStep = str(meta.plan_step);
       const session = str(meta.session);
-      serviceBuilders.push(session ? { session, state: current } : { state: current });
+      const worktree = str(meta.cwd) || undefined;
+      serviceBuilders.push(session ? { session, state: current, cwd: worktree } : { state: current });
       if (session) {
+        if (current === "running") {
+          try {
+            const live = services.live(session);
+            if (live) builder.live = live;
+          } catch {
+            /* a service hiccup must not hide the builder */
+          }
+        }
         try {
           const context = services.context(session);
           if (context) builder.context = context;

@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ServerEvent, ServicesState } from "../shared/types.ts";
+import type { BuilderLive, ServerEvent, ServicesState } from "../shared/types.ts";
 import { createOpusStub } from "./opus-stub.ts";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-test-"));
@@ -692,6 +692,7 @@ test("registered projects show without tasks, a live Opus process makes a projec
     state: () => serviceState,
     usage: () => go,
     context: (session: string) => (session === "ses_ctx" ? context : undefined),
+    live: () => null,
     notifyBuilders: () => {},
     subscribe: () => () => {},
     start: async () => {},
@@ -737,5 +738,64 @@ test("registered projects show without tasks, a live Opus process makes a projec
     fs.rmSync(other, { recursive: true, force: true });
     fs.rmSync(registeredRoot, { recursive: true, force: true });
     fs.rmSync(taskRoot, { recursive: true, force: true });
+  }
+});
+
+test("a running builder carries the service live status; a stopped one does not", () => {
+  const liveHome = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-live-"));
+  const addLiveTask = (id: string, session: string, state: string): void => {
+    const dir = path.join(liveHome, "tasks", id);
+    fs.mkdirSync(dir, { recursive: true });
+    writeJson(path.join(dir, "meta.json"), {
+      id,
+      title: `Task ${id}`,
+      mode: "build",
+      files: [],
+      project: root,
+      depends_on: [],
+      session,
+      agent: "builder",
+      created: createdAt,
+      state,
+      cwd: path.join(root, ".foreman", "wt", id),
+      branch: `foreman/${id}`,
+      base: null,
+    });
+    fs.writeFileSync(path.join(dir, "spec.md"), `Spec for ${id}\n`);
+    fs.copyFileSync(eventsFixture, path.join(dir, "events.jsonl"));
+  };
+  addLiveTask("tlive", "ses_live", "running");
+  addLiveTask("tstop", "ses_stop", "done");
+
+  const lives: Record<string, BuilderLive> = {
+    ses_live: { phase: "tool", tool: "shell", title: "npm test", since: 1234 },
+    ses_stop: { phase: "thinking", since: 999 },
+  };
+  const services = {
+    state: (): ServicesState => ({
+      opencode: { state: "running", startedByForeman: true, idleSince: null, stopsAt: null },
+      idleMinutes: 60,
+    }),
+    usage: () => null,
+    context: () => undefined,
+    live: (session: string): BuilderLive | null => lives[session] ?? null,
+    notifyBuilders: () => {},
+    subscribe: () => () => {},
+    start: async () => {},
+    close: () => {},
+  };
+
+  const liveStore = createStore({ home: liveHome, opus: createOpusStub(), services, watch: false });
+  try {
+    const snapshot = liveStore.snapshot();
+    const running = snapshot.builders.find((builder) => builder.id === "tlive");
+    assert.ok(running);
+    assert.deepEqual(running.live, lives.ses_live);
+    const stopped = snapshot.builders.find((builder) => builder.id === "tstop");
+    assert.ok(stopped);
+    assert.equal(stopped.live, null, "only running builders ask the service for live status");
+  } finally {
+    liveStore.close();
+    fs.rmSync(liveHome, { recursive: true, force: true });
   }
 });

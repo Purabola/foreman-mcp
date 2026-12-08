@@ -128,6 +128,11 @@ test("a builder starts the OpenCode service before run when it is stopped", asyn
   assert.deepEqual(calls.slice(0, 3), ["service status", "service start", "service status"]);
   assert.ok(calls.includes("run"), "the builder run happened after the service was up");
   assert.match(fs.readFileSync(path.join(dir, "exit.argv"), "utf8"), /--session ses_tservice/);
+  assert.match(
+    fs.readFileSync(path.join(dir, "exit.argv"), "utf8"),
+    /--thinking/,
+    "reasoning parts reach events.jsonl only with --thinking",
+  );
   delete process.env.FOREMAN_TEST_UP;
   delete process.env.FOREMAN_TEST_LOG;
 });

@@ -308,6 +308,37 @@ test("text and reasoning parts become text and thinking rows", () => {
   assert.equal(actions[3].kind, "thinking");
 });
 
+test("a finished reasoning part carries its duration and full text", () => {
+  const raw = jsonl(
+    { type: "step_start", timestamp: 1000, part: { id: "s1" } },
+    {
+      type: "reasoning",
+      timestamp: 8000,
+      part: { id: "r1", text: "First line\nSecond line", time: { start: 1000, end: 8000 } },
+    },
+  );
+
+  const [a] = parseOpencode(raw, CTX).actions;
+  assert.equal(a.kind, "thinking");
+  assert.equal(a.title, "First line");
+  assert.equal(a.output, "First line\nSecond line", "the whole thought, not only the rest");
+  assert.equal(a.durationMs, 7000);
+});
+
+test("an empty reasoning part keeps its duration with no output", () => {
+  const raw = jsonl({
+    type: "reasoning",
+    timestamp: 8000,
+    part: { id: "r1", text: "", time: { start: 1000, end: 8000 } },
+  });
+
+  const [a] = parseOpencode(raw, CTX).actions;
+  assert.equal(a.kind, "thinking");
+  assert.equal(a.title, "Thought");
+  assert.equal(a.output, undefined, "nothing to expand");
+  assert.equal(a.durationMs, 7000);
+});
+
 test("error events become error rows", () => {
   const raw = jsonl({ type: "error", timestamp: 1000, error: { message: "rate limited\ntry later" } });
   const [a] = parseOpencode(raw, CTX).actions;

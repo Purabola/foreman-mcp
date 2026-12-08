@@ -387,12 +387,40 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
 
     if (type === "text" || type === "reasoning") {
       const text = str(part.text);
-      if (!text) continue;
       const time = isRec(part.time) ? part.time : null;
+      // `opencode run --format json --thinking` writes start/end; the service's
+      // own parts use created/completed. Accept both.
+      const start = time ? toMs(time.start) ?? toMs(time.created) : null;
+      const end = time ? toMs(time.end) ?? toMs(time.completed) : null;
       const id = str(part.id) || str(part.partID) || `text:${index}`;
-      keepPart(id, time ? toMs(time.start) : null, time ? toMs(time.end) : null, false);
+      keepPart(id, start, end, false);
       const thinking = type === "reasoning" || str(part.type) === "reasoning";
-      put(textAction(id, at, ctx, actor, thinking ? "thinking" : "text", text));
+
+      if (thinking) {
+        // An empty reasoning part is still real: the model reports thinking
+        // time with nothing to show. Keep a row with no output, so the UI
+        // shows "Thought for Xs" without an expander.
+        if (!text && start === null && end === null) continue;
+        const action: Action = {
+          id,
+          at,
+          project: ctx.project,
+          actor,
+          task: ctx.task,
+          kind: "thinking",
+          title: firstLine(text) || "Thought",
+          status: "ok",
+        };
+        // The whole reasoning text: the row shows the duration and reveals
+        // this text when expanded, so the first line must not be cut off.
+        if (text) action.output = text;
+        if (start !== null && end !== null && end >= start) action.durationMs = end - start;
+        put(action);
+        continue;
+      }
+
+      if (!text) continue;
+      put(textAction(id, at, ctx, actor, "text", text));
       continue;
     }
 

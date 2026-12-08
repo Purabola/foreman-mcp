@@ -3,7 +3,7 @@
 // ever started or stopped here.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createServiceManager, parseContext, parseUsage } from "./services.ts";
+import { createServiceManager, parseContext, parseLive, parseUsage } from "./services.ts";
 import type { CommandResult } from "./services.ts";
 
 const start = 1_700_000_000_000;
@@ -89,6 +89,69 @@ test("builder context is null without a measured window", () => {
   assert.equal(parseContext(null, start), null);
   assert.equal(parseContext({ data: { window: { limit: 10 } } }, start), null);
   assert.equal(parseContext({ data: { window: { measured: 10 } } }, start), null);
+});
+
+function liveMessage(parts: unknown[], extra: Record<string, unknown> = {}): unknown {
+  return {
+    data: [{ type: "assistant", time: { created: start - 5000 }, content: parts, ...extra }],
+  };
+}
+
+test("live status is thinking while a reasoning part is still open", () => {
+  const raw = liveMessage([{ type: "reasoning", text: "", time: { created: start - 4000 } }]);
+  assert.deepEqual(parseLive(raw, true, {}, start), { phase: "thinking", since: start - 4000 });
+});
+
+test("live status maps a running tool and trims the worktree cd prefix", () => {
+  const cwd = "/repo/.foreman/wt/t1";
+  const raw = liveMessage([
+    { type: "reasoning", text: "plan", time: { created: start - 9000, completed: start - 6000 } },
+    {
+      type: "tool",
+      name: "shell",
+      state: { status: "running", input: { command: `cd ${cwd} && npm test` } },
+      time: { created: start - 5000, ran: start - 4800 },
+    },
+  ]);
+  assert.deepEqual(parseLive(raw, true, { cwd }, start), {
+    phase: "tool",
+    tool: "shell",
+    title: "npm test",
+    since: start - 4800,
+  });
+});
+
+test("live status goes thinking -> waiting for output -> thinking", () => {
+  const cwd = "/repo/.foreman/wt/t1";
+  const thinking = liveMessage([{ type: "reasoning", text: "", time: { created: start - 3000 } }]);
+  const tool = liveMessage([
+    {
+      type: "tool",
+      name: "shell",
+      state: { status: "running", input: { command: "npm test" } },
+      time: { created: start - 1000, ran: start - 900 },
+    },
+  ]);
+  const again = liveMessage([{ type: "reasoning", text: "", time: { created: start - 200 } }]);
+
+  assert.equal(parseLive(thinking, true, { cwd }, start)?.phase, "thinking");
+  assert.equal(parseLive(tool, true, { cwd }, start)?.phase, "tool");
+  assert.equal(parseLive(again, true, { cwd }, start)?.phase, "thinking");
+});
+
+test("live status is null for an idle session or a finished step", () => {
+  const finished = liveMessage(
+    [{ type: "reasoning", text: "done", time: { created: start - 5000, completed: start - 4000 } }],
+    { finish: "stop" },
+  );
+  assert.equal(parseLive(finished, false, {}, start), null, "the session is not running");
+  assert.equal(parseLive(finished, true, {}, start), null, "the step has no open part");
+  assert.equal(parseLive(null, true, {}, start), null);
+});
+
+test("a user message with no answer yet reads as thinking", () => {
+  const raw = { data: [{ type: "user", time: { created: start - 1000 }, content: [] }] };
+  assert.deepEqual(parseLive(raw, true, {}, start), { phase: "thinking", since: start - 1000 });
 });
 
 interface FakeService {
@@ -268,6 +331,85 @@ test("the usage poll maps the service answer and falls back to the CLI", async (
   await fallback.tick(true);
   assert.equal(fallback.usage()?.monthly.percent, 40, "the CLI filled the gap");
   fallback.close();
+});
+
+test("live status polls only running builders and clears when they stop", async () => {
+  const service = fakeService("running");
+  const calls: string[] = [];
+  const manager = createServiceManager({
+    timers: false,
+    now: () => start,
+    command: service.command,
+    appRunning: () => false,
+    http: async (apiPath) => {
+      calls.push(apiPath);
+      if (apiPath.includes("/usage/limits")) return usageRaw;
+      if (apiPath.includes("/context/usage")) return contextRaw;
+      if (apiPath === "/api/session/active") return { data: { ses_1: { type: "running" } } };
+      if (apiPath.includes("/api/session/ses_1/message")) {
+        return liveMessage([
+          {
+            type: "tool",
+            name: "shell",
+            state: { status: "running", input: { command: "npm test" } },
+            time: { created: start - 3000, ran: start - 2000 },
+          },
+        ]);
+      }
+      throw new Error("unexpected path");
+    },
+  });
+  await manager.start();
+  manager.notifyBuilders([{ session: "ses_1", state: "running", cwd: "/repo/wt/t1" }]);
+  await manager.tick(true);
+  assert.deepEqual(manager.live("ses_1"), {
+    phase: "tool",
+    tool: "shell",
+    title: "npm test",
+    since: start - 2000,
+  });
+
+  calls.length = 0;
+  manager.notifyBuilders([{ session: "ses_1", state: "done" }]);
+  await manager.tick(true);
+  assert.equal(manager.live("ses_1"), null, "a stopped builder has no live status");
+  assert.ok(!calls.some((apiPath) => apiPath.includes("/message")), "no live poll after the builder stops");
+  manager.close();
+});
+
+test("a repeated live poll keeps the same since and does not notify", async () => {
+  const service = fakeService("running");
+  let notified = 0;
+  const manager = createServiceManager({
+    timers: false,
+    now: () => start,
+    command: service.command,
+    appRunning: () => false,
+    http: async (apiPath) => {
+      if (apiPath === "/api/session/active") return { data: { ses_1: { type: "running" } } };
+      if (apiPath.includes("/message")) {
+        return liveMessage([
+          { type: "reasoning", text: "", time: { created: start - 4000 } },
+        ]);
+      }
+      if (apiPath.includes("/usage/limits")) return usageRaw;
+      if (apiPath.includes("/context/usage")) return contextRaw;
+      throw new Error("unexpected path");
+    },
+  });
+  manager.subscribe(() => {
+    notified += 1;
+  });
+  await manager.start();
+  manager.notifyBuilders([{ session: "ses_1", state: "running" }]);
+  notified = 0;
+  await manager.tick(true);
+  assert.equal(notified, 1, "the first live answer is a change");
+  const first = manager.live("ses_1");
+  await manager.tick(true);
+  assert.equal(notified, 1, "the same phase polled again is not a change");
+  assert.deepEqual(manager.live("ses_1"), first);
+  manager.close();
 });
 
 test("context is polled for running builders and kept after they stop", async () => {

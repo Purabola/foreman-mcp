@@ -1,6 +1,6 @@
 import type { Builder, TaskState } from "../../shared/types.ts";
 import { buildHash } from "../router.ts";
-import { ActionRow } from "./ActionRow.tsx";
+import { ActionRow, LiveStatusLine, useLiveNow } from "./ActionRow.tsx";
 import { Tag } from "./Tag.tsx";
 import type { TagTone } from "./Tag.tsx";
 import { StatusDot } from "./StatusDot.tsx";
@@ -82,6 +82,7 @@ export function BuilderCard({ builder, onOpen }: BuilderCardProps) {
     context === undefined ? null : Math.round(contextRatio(context.used, context.limit) * 100);
   const contextToneClass =
     context === undefined ? null : contextTone(contextRatio(context.used, context.limit));
+  const liveNow = useLiveNow(builder.live !== null);
 
   return (
     <article className="builder-card">
@@ -120,6 +121,10 @@ export function BuilderCard({ builder, onOpen }: BuilderCardProps) {
             <ActionRow key={action.id} action={action} maxLines={2} />
           ))}
         </div>
+      )}
+
+      {builder.live !== null && (
+        <LiveStatusLine live={builder.live} now={liveNow} className="builder-live" />
       )}
 
       <footer className="builder-footer">
