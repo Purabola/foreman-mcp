@@ -15,6 +15,8 @@
 //   FOREMAN_FAKE_SEVEN_DAY       0..1, default 0.24
 //   FOREMAN_FAKE_API_KEY_SOURCE  apiKeySource in the init line, default "none"
 //   FOREMAN_FAKE_SKILLS          comma list of loaded skills
+//   FOREMAN_FAKE_DROP_TOOL       comma list of tools to leave out of the init tools list
+//   FOREMAN_FAKE_ADD_TOOL        comma list of tools to force into the init tools list
 //   FOREMAN_FAKE_SESSION         session id
 //   FOREMAN_FAKE_ARGS            file that gets one JSON object per spawn
 //   FOREMAN_FAKE_LOG             file that gets every stdin line
@@ -92,9 +94,10 @@ function mcpServers() {
 
 function toolNames() {
   const denied = new Set(splitList(flags["--disallowedTools"] ?? flags["--disallowed-tools"]));
+  const drop = new Set(splitList(process.env.FOREMAN_FAKE_DROP_TOOL));
   const names = [];
   for (const name of splitList(flags["--allowedTools"] ?? flags["--allowed-tools"])) {
-    if (denied.has(name)) continue;
+    if (denied.has(name) || drop.has(name)) continue;
     if (name.endsWith("__*")) {
       const base = name.slice(0, -1); // keeps the trailing "__"
       names.push(`${base}wait_any`);
@@ -102,6 +105,8 @@ function toolNames() {
     }
     names.push(name);
   }
+  // A tool the CLI might name even when it is not in the allow list.
+  for (const name of splitList(process.env.FOREMAN_FAKE_ADD_TOOL)) if (!names.includes(name)) names.push(name);
   return names;
 }
 

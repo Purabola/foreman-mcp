@@ -87,8 +87,17 @@ const DISALLOWED_BOTH = [
 
 export const ALLOWED = {
   F: [...ALLOWED_BOTH, "mcp__foreman__*"],
-  C: [...ALLOWED_BOTH, "Edit", "Write", "NotebookEdit", "Agent"],
+  // 2.1.330 names the subagent tool "Task"; some builds call it "Agent", so C
+  // allows both. F allows neither.
+  C: [...ALLOWED_BOTH, "Edit", "Write", "NotebookEdit", "Agent", "Task"],
 };
+
+// The tool names that launch a subagent, whichever the CLI offers.
+export const SUBAGENT_TOOLS = ["Agent", "Task"];
+
+export function hasSubagentTool(tools) {
+  return SUBAGENT_TOOLS.some((name) => tools.has(name));
+}
 
 export const DISALLOWED = {
   F: [...DISALLOWED_BOTH, "Edit", "Write", "NotebookEdit", "Agent", "Task"],

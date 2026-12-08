@@ -8,7 +8,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { ALLOWED, DISALLOWED, denyRules, promptFor, nudgeText } from "../lib/arms.mjs";
+import { ALLOWED, DISALLOWED, SUBAGENT_TOOLS, denyRules, hasSubagentTool, promptFor, nudgeText } from "../lib/arms.mjs";
 import { AgentTracker } from "../lib/stream.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -136,10 +136,18 @@ test("the two arms get exactly the specified tool lists", () => {
   }
   assert.ok(f.has("mcp__foreman__*"));
   assert.ok(!c.has("mcp__foreman__*"));
-  for (const name of ["Edit", "Write", "NotebookEdit", "Agent"]) {
+  for (const name of ["Edit", "Write", "NotebookEdit", "Agent", "Task"]) {
     assert.ok(c.has(name), `C misses ${name}`);
     assert.ok(!f.has(name), `F must not have ${name}`);
   }
+  for (const name of ["Agent", "Task"]) {
+    assert.ok(SUBAGENT_TOOLS.includes(name), `the subagent tool list misses ${name}`);
+    assert.ok(DISALLOWED.F.includes(name), `F must disallow ${name}`);
+    assert.ok(!DISALLOWED.C.includes(name), `C must not disallow ${name}`);
+  }
+  assert.ok(hasSubagentTool(new Set(["Task", "Read"])));
+  assert.ok(hasSubagentTool(new Set(["Agent", "Read"])));
+  assert.ok(!hasSubagentTool(new Set(["Read", "Bash"])));
 
   const fd = new Set(DISALLOWED.F);
   const cd = new Set(DISALLOWED.C);
@@ -430,6 +438,24 @@ test("limits-after falls back to the stream when the probe fails", (t) => {
   assert.ok(after.errors.length > 0);
 });
 
+test("the rate limit utilization fraction becomes a percent, in epoch ms", (t) => {
+  const fixture = makeFixture(t);
+  const env = { ...fixture.env, FOREMAN_FAKE_FIVE_HOUR: "0.11", FOREMAN_FAKE_SEVEN_DAY: "0.42" };
+  const result = runCli(RUN, ["C", "--cap-min", "1"], env, 60_000);
+  assert.equal(result.status, 0, result.stderr);
+  const runDir = onlyRunDir(fixture.root);
+  const before = readJson(path.join(runDir, "raw", "limits-before.json"));
+
+  // The CLI reports 0..1 (0.11 is 11%); the snapshot stores 0..100.
+  assert.equal(before.claude.fiveHour.pct, 11);
+  assert.equal(before.claude.sevenDay.pct, 42);
+  // resetsAt arrives in epoch seconds and is stored in epoch ms.
+  const now = Date.now();
+  assert.ok(before.claude.fiveHour.resetsAt > now, `resetsAt is not in ms: ${before.claude.fiveHour.resetsAt}`);
+  assert.ok(before.claude.fiveHour.resetsAt < now + 3 * 3600_000);
+  assert.ok(result.stdout.includes("claude five-hour window at 11% before the run"), result.stdout);
+});
+
 // ── smoke mode ──
 
 test("smoke mode reports PASS for a healthy arm F launch", (t) => {
@@ -440,6 +466,7 @@ test("smoke mode reports PASS for a healthy arm F launch", (t) => {
   assert.ok(result.stdout.includes("shared-memory:connected"));
   assert.match(result.stdout, /^PASS$/m, result.stdout);
   assert.ok(result.stdout.includes("apiKeySource   none"));
+  assert.ok(result.stdout.includes("subagent tool (Task/Agent) no"), result.stdout);
 
   const runDir = onlyRunDir(fixture.root);
   const runJson = readJson(path.join(runDir, "raw", "run.json"));
@@ -449,6 +476,39 @@ test("smoke mode reports PASS for a healthy arm F launch", (t) => {
   assert.equal(runJson.smokeChecks.length, 0, "smoke mode runs no smoke test");
   assert.equal(runJson.nudges.length, 0);
   assert.ok(!fs.existsSync(path.join(runDir, "raw", "limits-before.json")), "smoke mode probes no limits");
+});
+
+test("smoke PASS accepts the subagent tool under either name", (t) => {
+  // Claude Code 2.1.330 reports "Task" and no "Agent"; the older name still counts.
+  for (const [dropTool, label] of [
+    ["Agent", "Task only"],
+    ["Task", "Agent only"],
+    ["Agent,Task", "no subagent tool"],
+  ]) {
+    const fixture = makeFixture(t);
+    const env = { ...fixture.env, FOREMAN_FAKE_DROP_TOOL: dropTool };
+    const result = runCli(RUN, ["C", "--smoke", "Say hello and stop."], env, 60_000);
+    assert.equal(result.status, 0, result.stderr);
+    if (label === "no subagent tool") {
+      assert.match(result.stdout, /^FAIL$/m, `${label}: ${result.stdout}`);
+      assert.ok(result.stdout.includes("arm C has no subagent tool (Task or Agent)"), result.stdout);
+    } else {
+      assert.match(result.stdout, /^PASS$/m, `${label}: ${result.stdout}`);
+      assert.ok(result.stdout.includes("subagent tool (Task/Agent) yes"), result.stdout);
+    }
+  }
+});
+
+test("smoke FAIL catches a subagent tool in arm F under either name", (t) => {
+  for (const tool of ["Task", "Agent"]) {
+    const fixture = makeFixture(t);
+    const env = { ...fixture.env, FOREMAN_FAKE_ADD_TOOL: tool };
+    const result = runCli(RUN, ["F", "--smoke", "Say hello and stop."], env, 60_000);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^FAIL$/m, result.stdout);
+    assert.ok(result.stdout.includes(`arm F has the ${tool} tool`), result.stdout);
+    assert.ok(result.stdout.includes("subagent tool (Task/Agent) yes"), result.stdout);
+  }
 });
 
 test("a smoke workspace holds one README and no task", (t) => {
@@ -580,6 +640,41 @@ test("the agent tracker clears a foreground subagent result", () => {
     message: { content: [{ type: "tool_result", tool_use_id: "toolu_fg", content: [{ type: "text", text: "Done. Wrote the engine." }] }] },
   });
   assert.deepEqual(tracker.pending(), []);
+});
+
+test("the agent tracker treats a Task launch exactly like an Agent launch", () => {
+  const launchText =
+    "Async agent launched successfully. (This tool result is internal metadata.)\n" +
+    "agentId: adeca671a697611c9\n" +
+    "The agent is working in the background. You will be notified automatically when it completes.";
+
+  for (const name of ["Task", "Agent"]) {
+    const tracker = new AgentTracker();
+    tracker.add({ type: "assistant", message: { content: [{ type: "tool_use", id: `toolu_${name}`, name, input: {} }] } });
+    assert.deepEqual(tracker.pending(), [`toolu_${name}`], `${name}: a launch in flight is pending`);
+
+    // A foreground call reports back inline and stops being pending.
+    tracker.add({
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: `toolu_${name}`, content: [{ type: "text", text: "Done." }] }] },
+    });
+    assert.deepEqual(tracker.pending(), [], `${name}: an inline report closes the launch`);
+
+    const background = new AgentTracker();
+    background.add({ type: "assistant", message: { content: [{ type: "tool_use", id: `toolu_bg_${name}`, name, input: {} }] } });
+    background.add({
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: `toolu_bg_${name}`, content: [{ type: "text", text: launchText }] }] },
+    });
+    assert.deepEqual(background.pending(), [`toolu_bg_${name}`], `${name}: a background launch waits for its notification`);
+    background.add({
+      type: "user",
+      message: {
+        content: `<task-notification>\n<task-id>x</task-id>\n<tool-use-id>toolu_bg_${name}</tool-use-id>\n<status>completed</status>\n</task-notification>`,
+      },
+    });
+    assert.deepEqual(background.pending(), [], `${name}: the notification closes the launch`);
+  }
 });
 
 // ── the schedule ──

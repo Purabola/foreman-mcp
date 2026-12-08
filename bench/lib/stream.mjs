@@ -5,8 +5,10 @@
 // mostly redundant (the finished `assistant` line repeats them), so only the
 // framing events are kept: message_start, the first content_block_delta of
 // each message, message_delta and message_stop.
+import { SUBAGENT_TOOLS } from "./arms.mjs";
 
 const KEPT_STREAM_EVENTS = new Set(["message_start", "message_delta", "message_stop"]);
+const SUBAGENT = new Set(SUBAGENT_TOOLS);
 
 export class StreamFilter {
   constructor() {
@@ -33,7 +35,11 @@ export class StreamFilter {
 
 // ── agents the run started (arm C) ──
 //
-// The CLI reports a background agent launch as the Agent tool's result text:
+// Claude Code 2.1.330 names the subagent tool "Task"; other builds call it
+// "Agent". Both are the same thing here: a launch is a tool_use whose name is
+// either, and its tool_use id is what ties it to the report.
+//
+// The CLI reports a background agent launch as that tool's result text:
 // "Async agent launched successfully. ... The agent is working in the
 // background. You will be notified automatically when it completes." The
 // completion arrives as a user message holding a <task-notification> block
@@ -72,7 +78,7 @@ export class AgentTracker {
     if (obj.type === "assistant") {
       for (const block of blocksOf(obj.message?.content)) {
         if (!block || block.type !== "tool_use") continue;
-        if (block.name !== "Agent" && block.name !== "Task") continue;
+        if (!SUBAGENT.has(block.name)) continue;
         if (typeof block.id !== "string") continue;
         if (!this.started.has(block.id)) this.started.set(block.id, { background: false, done: false });
       }
@@ -109,8 +115,8 @@ export class AgentTracker {
     if (entry) entry.done = true;
   }
 
-  // Launches with no report back: a foreground Agent call still running, or a
-  // background agent that has not sent its task notification yet.
+  // Launches with no report back: a foreground subagent call still running, or
+  // a background agent that has not sent its task notification yet.
   pending() {
     const ids = [];
     for (const [id, entry] of this.started) if (!entry.done) ids.push(id);
