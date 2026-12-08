@@ -76,7 +76,7 @@ export interface Project {
 
 // ── plan ──
 
-export type PlanStepStatus = "todo" | "doing" | "done";
+export type PlanStepStatus = "todo" | "doing" | "done" | "blocked" | "dropped";
 
 export interface PlanStep {
   id: string;
