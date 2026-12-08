@@ -1,0 +1,84 @@
+/* ContextMeter: a thin gauge with an auto-compact tick. Tokens only. */
+
+.ctx-meter {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.ctx-label {
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.ctx-track {
+  position: relative;
+  height: 6px;
+  background: var(--border);
+  border-radius: var(--r-tag);
+}
+
+.ctx-fill {
+  display: block;
+  height: 100%;
+  background: var(--ok);
+  border-radius: var(--r-tag);
+}
+
+.ctx-ok .ctx-fill {
+  background: var(--ok);
+}
+
+.ctx-warn .ctx-fill {
+  background: var(--warn);
+}
+
+.ctx-err .ctx-fill {
+  background: var(--err);
+}
+
+/* The auto-compact point: a hairline the fill grows into. */
+.ctx-tick {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--text);
+}
+
+.ctx-text {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.ctx-err + .ctx-text {
+  color: var(--err);
+}
+
+/* Compact: the bar and its numbers share one row. */
+.ctx-meter.is-compact {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.ctx-meter.is-compact .ctx-label {
+  display: none;
+}
+
+.ctx-meter.is-compact .ctx-track {
+  flex: 1 1 auto;
+  min-width: 40px;
+}
+
+.ctx-meter.is-compact .ctx-text {
+  flex: none;
+  white-space: nowrap;
+}

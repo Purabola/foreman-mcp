@@ -1,13 +1,25 @@
-// Usage pane: today's tokens and cost, subscription windows, a sortable
-// builder table and a per-project roll-up. Everything comes from the store's
-// snapshot.usage and the builders and opus lists beside it.
+// Usage pane: the OpenCode Go subscription first (it is what the builders
+// actually spend), then the Claude subscription windows, the local service
+// state, today's figures, the API-equivalent estimates behind a fold, and the
+// builder and per-project tables. Everything comes from snapshot.usage,
+// snapshot.services and the builders and opus lists beside them.
 import { useState } from "react";
-import type { OpusState, Project, ProjectKey, RateWindow, Snapshot, Tokens } from "../../../shared/types.ts";
+import type {
+  GoWindow,
+  OpusState,
+  Project,
+  ProjectKey,
+  RateWindow,
+  ServicesState,
+  Snapshot,
+  Tokens,
+} from "../../../shared/types.ts";
 import { useStore } from "../../store.ts";
 import { useRoute } from "../../router.ts";
 import { Panel } from "../../ui/Panel.tsx";
 import { Stat } from "../../ui/Stat.tsx";
 import { Meter } from "../../ui/Meter.tsx";
+import type { MeterTone } from "../../ui/Meter.tsx";
 import { Button } from "../../ui/Button.tsx";
 import { Tag } from "../../ui/Tag.tsx";
 import type { TagTone } from "../../ui/Tag.tsx";
@@ -55,6 +67,13 @@ const STATE_TONES: Record<string, TagTone> = {
   failed: "err",
 };
 
+const SERVICE_TONES: Record<ServicesState["opencode"]["state"], TagTone> = {
+  running: "ok",
+  starting: "info",
+  stopped: "neutral",
+  unknown: "neutral",
+};
+
 function fullTokens(value: number): string {
   return value.toLocaleString("en-US");
 }
@@ -78,6 +97,28 @@ function windowTone(window: RateWindow): "accent" | "warn" | "err" {
   return "accent";
 }
 
+/** ok below 60%, warn 60-89%, err from 90% or when the window is limited. */
+export function goTone(window: GoWindow): MeterTone {
+  if (window.limited || window.percent >= 90) return "err";
+  if (window.percent >= 60) return "warn";
+  return "ok";
+}
+
+function resetLabel(resetsAt: number, now: number): string {
+  const left = resetsAt - now;
+  return left > 0 ? `resets in ${formatDuration(left)}` : "reset due";
+}
+
+function two(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+/** 14:20 in the reader's time zone. */
+function formatClock(at: number): string {
+  const date = new Date(at);
+  return `${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+
 interface WindowProps {
   name: string;
   window: RateWindow;
@@ -85,8 +126,6 @@ interface WindowProps {
 }
 
 function UsageWindow({ name, window, now }: WindowProps) {
-  const left = window.resetsAt - now;
-  const resets = left > 0 ? `resets in ${formatDuration(left)}` : "reset due";
   return (
     <div className="usage-window">
       <div className="usage-window-head">
@@ -99,9 +138,74 @@ function UsageWindow({ name, window, now }: WindowProps) {
         label={`${name} utilization`}
       />
       <span className="usage-window-reset" title={new Date(window.resetsAt).toLocaleString()}>
-        {resets}
+        {resetLabel(window.resetsAt, now)}
       </span>
     </div>
+  );
+}
+
+interface GoWindowProps {
+  name: string;
+  window: GoWindow;
+  now: number;
+}
+
+/** One OpenCode Go window: percent, bar, reset time and a LIMITED tag. */
+function GoUsageWindow({ name, window, now }: GoWindowProps) {
+  return (
+    <div className="usage-window">
+      <div className="usage-window-head">
+        <span className="usage-window-name">{name}</span>
+        <span className="usage-window-pct">{formatPercent(window.percent / 100)}</span>
+        {window.limited && <Tag tone="err">LIMITED</Tag>}
+      </div>
+      <Meter
+        value={window.percent / 100}
+        tone={goTone(window)}
+        label={`${name} OpenCode Go usage`}
+      />
+      <span className="usage-window-reset" title={new Date(window.resetsAt).toLocaleString()}>
+        {resetLabel(window.resetsAt, now)}
+      </span>
+    </div>
+  );
+}
+
+function ServicesLine({ services }: { services: ServicesState }) {
+  const opencode = services.opencode;
+  const idleMinutes = formatDuration(services.idleMinutes * 60_000);
+
+  return (
+    <p className="usage-services">
+      <span className="usage-services-label">OpenCode service</span>
+      <Tag tone={SERVICE_TONES[opencode.state]}>{opencode.state}</Tag>
+      <span className="usage-sep" aria-hidden="true">
+        ·
+      </span>
+      <span>{opencode.startedByForeman ? "started by foreman" : "started outside foreman"}</span>
+      {opencode.stopsAt !== null && (
+        <>
+          <span className="usage-sep" aria-hidden="true">
+            ·
+          </span>
+          <span title={new Date(opencode.stopsAt).toLocaleString()}>
+            stops at {formatClock(opencode.stopsAt)} if still idle
+          </span>
+        </>
+      )}
+      {opencode.stopsAt === null && opencode.state === "running" && (
+        <>
+          <span className="usage-sep" aria-hidden="true">
+            ·
+          </span>
+          <span>no stop scheduled</span>
+        </>
+      )}
+      <span className="usage-sep" aria-hidden="true">
+        ·
+      </span>
+      <span title={`${services.idleMinutes} minutes`}>idle timeout {idleMinutes}</span>
+    </p>
   );
 }
 
@@ -141,6 +245,14 @@ function projectUsageRows(snapshot: Snapshot): ProjectRow[] {
   return rows.sort((a, b) => b.builderCost + b.opusCost - (a.builderCost + a.opusCost));
 }
 
+function tokenPair(tokens: Tokens): string {
+  return `${formatTokens(tokens.input)} / ${formatTokens(tokens.output)}`;
+}
+
+function tokenPairTitle(tokens: Tokens): string {
+  return `${fullTokens(tokens.input)} in / ${fullTokens(tokens.output)} out`;
+}
+
 export function UsagePane() {
   const snapshot = useStore((state) => state.snapshot);
   const route = useRoute();
@@ -150,12 +262,14 @@ export function UsagePane() {
 
   if (snapshot === null) {
     return (
-      <Panel title="Usage">
-        <EmptyState
-          title="No snapshot yet"
-          body="Token rates, cost and subscription windows appear here once the dashboard server sends its first snapshot."
-        />
-      </Panel>
+      <div className="usage-pane" role="region" aria-label="Usage">
+        <Panel title="Usage">
+          <EmptyState
+            title="No snapshot yet"
+            body="Token rates, cost and subscription windows appear here once the dashboard server sends its first snapshot."
+          />
+        </Panel>
+      </div>
     );
   }
 
@@ -167,12 +281,12 @@ export function UsagePane() {
 
   const now = snapshot.at;
   const usage = snapshot.usage;
+  const go = usage.opencodeGo;
   const builders = allProjects
     ? snapshot.builders
     : snapshot.builders.filter((builder) => builder.project === activeKey);
   const rows = sortBuilderRows(builderRows(builders, now), sortKey, sortDir);
   const totals = builderTotals(rows);
-  const runningBuilders = snapshot.builders.filter((builder) => builder.state === "running").length;
   const rateLimit = pickRateLimit(snapshot.opus);
   const projects = projectUsageRows(snapshot);
 
@@ -186,28 +300,64 @@ export function UsagePane() {
   };
 
   return (
-    <>
-      <Panel title="Usage" className="usage-panel">
-        <div className="usage-stats">
-          <Stat
-            label="Builder cost today"
-            value={
-              <span title={fullUsd(usage.builders.today.costUsd)}>
-                {formatUsd(usage.builders.today.costUsd)}
+    <div className="usage-pane" role="region" aria-label="Usage">
+      <Panel title="OpenCode Go">
+        {go === null ? (
+          <p className="usage-muted">
+            Shown when the OpenCode service is running and signed in to OpenCode Go.
+          </p>
+        ) : (
+          <div className="usage-go">
+            <div className="usage-windows usage-go-windows">
+              <GoUsageWindow name="5-hour rolling" window={go.rolling} now={now} />
+              <GoUsageWindow name="Weekly" window={go.weekly} now={now} />
+              <GoUsageWindow name="Monthly" window={go.monthly} now={now} />
+            </div>
+            <div className="usage-go-foot">
+              {go.usageURL !== null && (
+                <a
+                  className="usage-link"
+                  href={go.usageURL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Open OpenCode usage page
+                </a>
+              )}
+              <span className="usage-go-fetched" title={new Date(go.fetchedAt).toLocaleString()}>
+                fetched {formatDuration(now - go.fetchedAt)} ago
               </span>
-            }
-            sub={`${runningBuilders} running now`}
-          />
+            </div>
+          </div>
+        )}
+      </Panel>
+
+      <Panel title="Claude subscription" className="usage-panel">
+        {rateLimit === null ? (
+          <p className="usage-muted">Shown once Opus has run in this dashboard.</p>
+        ) : (
+          <div className="usage-windows">
+            {rateLimit.fiveHour !== undefined && (
+              <UsageWindow name="5-hour window" window={rateLimit.fiveHour} now={now} />
+            )}
+            {rateLimit.sevenDay !== undefined && (
+              <UsageWindow name="7-day window" window={rateLimit.sevenDay} now={now} />
+            )}
+          </div>
+        )}
+      </Panel>
+
+      <Panel title="Services" className="usage-panel">
+        <ServicesLine services={snapshot.services} />
+      </Panel>
+
+      <Panel title="Today" className="usage-panel">
+        <div className="usage-stats">
           <Stat
             label="Builder tokens today"
             value={
-              <span
-                title={`${fullTokens(usage.builders.today.tokens.input)} in / ${fullTokens(
-                  usage.builders.today.tokens.output,
-                )} out`}
-              >
-                {formatTokens(usage.builders.today.tokens.input)} /{" "}
-                {formatTokens(usage.builders.today.tokens.output)}
+              <span title={tokenPairTitle(usage.builders.today.tokens)}>
+                {tokenPair(usage.builders.today.tokens)}
               </span>
             }
             sub="in / out"
@@ -225,7 +375,13 @@ export function UsagePane() {
           <Stat
             label="Builder avg speed today"
             value={
-              <span title={`${usage.builders.avgTokPerSec === null ? "-" : usage.builders.avgTokPerSec.toFixed(2)} tok/s`}>
+              <span
+                title={`${
+                  usage.builders.avgTokPerSec === null
+                    ? "-"
+                    : usage.builders.avgTokPerSec.toFixed(2)
+                } tok/s`}
+              >
                 {formatRate(usage.builders.avgTokPerSec)}
               </span>
             }
@@ -240,25 +396,19 @@ export function UsagePane() {
                   usage.opus.today.tokens.output,
                 )} out / ${fullTokens(usage.opus.today.tokens.cacheRead)} cache read`}
               >
-                {formatTokens(usage.opus.today.tokens.input)} /{" "}
-                {formatTokens(usage.opus.today.tokens.output)}
+                {tokenPair(usage.opus.today.tokens)}
               </span>
             }
             sub={`in / out · cache read ${formatTokens(usage.opus.today.tokens.cacheRead)}`}
           />
           <Stat
-            label="Opus API-equivalent cost today"
-            value={
-              <span title={fullUsd(usage.opus.today.costUsd)}>
-                {formatUsd(usage.opus.today.costUsd)}
-              </span>
-            }
-            sub="Estimate. Opus runs on your Claude subscription."
-          />
-          <Stat
             label="Opus avg speed"
             value={
-              <span title={`${usage.opus.avgTokPerSec === null ? "-" : usage.opus.avgTokPerSec.toFixed(2)} tok/s`}>
+              <span
+                title={`${
+                  usage.opus.avgTokPerSec === null ? "-" : usage.opus.avgTokPerSec.toFixed(2)
+                } tok/s`}
+              >
                 {formatRate(usage.opus.avgTokPerSec)}
               </span>
             }
@@ -266,50 +416,48 @@ export function UsagePane() {
             sub="output over model time"
           />
         </div>
-
-        <p className="usage-month">
-          <span className="usage-month-label">Month to date</span>
-          <span className="usage-month-sep" aria-hidden="true">
-            ·
-          </span>
-          <span>builders</span>
-          <span className="usage-month-strong" title={fullUsd(usage.builders.month.costUsd)}>
-            {formatUsd(usage.builders.month.costUsd)}
-          </span>
-          <span>
-            {formatTokens(usage.builders.month.tokens.input)} in /{" "}
-            {formatTokens(usage.builders.month.tokens.output)} out
-          </span>
-          <span>cache read {formatTokens(usage.builders.month.tokens.cacheRead)}</span>
-          <span className="usage-month-sep" aria-hidden="true">
-            ·
-          </span>
-          <span>Opus</span>
-          <span className="usage-month-strong" title={fullUsd(usage.opus.month.costUsd)}>
-            {formatUsd(usage.opus.month.costUsd)}
-          </span>
-          <span>estimate</span>
-          <span>
-            {formatTokens(usage.opus.month.tokens.input)} in /{" "}
-            {formatTokens(usage.opus.month.tokens.output)} out
-          </span>
-        </p>
       </Panel>
 
-      <Panel title="Subscription windows" className="usage-panel">
-        {rateLimit === null ? (
-          <p className="usage-muted">Shown once Opus has run in this dashboard.</p>
-        ) : (
-          <div className="usage-windows">
-            {rateLimit.fiveHour !== undefined && (
-              <UsageWindow name="5-hour window" window={rateLimit.fiveHour} now={now} />
-            )}
-            {rateLimit.sevenDay !== undefined && (
-              <UsageWindow name="7-day window" window={rateLimit.sevenDay} now={now} />
-            )}
+      <details className="usage-estimates">
+        <summary className="usage-estimates-summary">API-equivalent estimates</summary>
+        <div className="usage-estimates-body">
+          <p className="usage-estimates-note">
+            Opus runs on your Claude subscription and the builders run on OpenCode Go. These
+            figures are what the same work would cost at API rates; nobody is billed for them.
+            Builder cost stays in the builders table below.
+          </p>
+          <div className="usage-stats usage-stats-estimates">
+            <Stat
+              label="Builder cost today"
+              value={<span title={fullUsd(usage.builders.today.costUsd)}>
+                {formatUsd(usage.builders.today.costUsd)}
+              </span>}
+              sub={tokenPair(usage.builders.today.tokens)}
+            />
+            <Stat
+              label="Builder cost month to date"
+              value={<span title={fullUsd(usage.builders.month.costUsd)}>
+                {formatUsd(usage.builders.month.costUsd)}
+              </span>}
+              sub={tokenPair(usage.builders.month.tokens)}
+            />
+            <Stat
+              label="Opus API-equivalent today"
+              value={<span title={fullUsd(usage.opus.today.costUsd)}>
+                {formatUsd(usage.opus.today.costUsd)}
+              </span>}
+              sub={tokenPair(usage.opus.today.tokens)}
+            />
+            <Stat
+              label="Opus API-equivalent month to date"
+              value={<span title={fullUsd(usage.opus.month.costUsd)}>
+                {formatUsd(usage.opus.month.costUsd)}
+              </span>}
+              sub={tokenPair(usage.opus.month.tokens)}
+            />
           </div>
-        )}
-      </Panel>
+        </div>
+      </details>
 
       <Panel
         title="Builders"
@@ -467,23 +615,11 @@ export function UsagePane() {
                     <td className="is-num" title={fullUsd(project.builderCost)}>
                       {formatUsd(project.builderCost)}
                     </td>
-                    <td
-                      className="is-num"
-                      title={`${fullTokens(project.builderTokens.input)} in / ${fullTokens(
-                        project.builderTokens.output,
-                      )} out`}
-                    >
-                      {formatTokens(project.builderTokens.input)} /{" "}
-                      {formatTokens(project.builderTokens.output)}
+                    <td className="is-num" title={tokenPairTitle(project.builderTokens)}>
+                      {tokenPair(project.builderTokens)}
                     </td>
-                    <td
-                      className="is-num"
-                      title={`${fullTokens(project.opusTokens.input)} in / ${fullTokens(
-                        project.opusTokens.output,
-                      )} out`}
-                    >
-                      {formatTokens(project.opusTokens.input)} /{" "}
-                      {formatTokens(project.opusTokens.output)}
+                    <td className="is-num" title={tokenPairTitle(project.opusTokens)}>
+                      {tokenPair(project.opusTokens)}
                     </td>
                     <td className="is-num" title={fullUsd(project.opusCost)}>
                       {formatUsd(project.opusCost)}
@@ -495,7 +631,7 @@ export function UsagePane() {
           </table>
         </div>
       </Panel>
-    </>
+    </div>
   );
 }
 

@@ -113,6 +113,30 @@ describe("BuilderCard", () => {
     });
     expect(link.getAttribute("href")).toBe(`#/p/${PROJECT}/builders/tm2`);
   });
+
+  it("adds the context percent to the footer, in the warn tone near the limit", () => {
+    const builder = makeBuilder({
+      context: {
+        used: 870_000,
+        limit: 1_000_000,
+        compactAt: 900_000,
+        compactions: 0,
+        system: [],
+        toolsTokens: 0,
+        model: "anthropic/claude-sonnet-4-5",
+        measuredAt: AT,
+      },
+    });
+    render(<BuilderCard builder={builder} onOpen={() => {}} />);
+
+    const ctx = screen.getByText("ctx 87%");
+    expect(ctx.className).toContain("is-warn");
+  });
+
+  it("leaves the footer without a context figure when nothing is measured", () => {
+    render(<BuilderCard builder={makeBuilder()} onOpen={() => {}} />);
+    expect(screen.queryByText(/^ctx /)).toBeNull();
+  });
 });
 
 describe("QuestionCard", () => {
