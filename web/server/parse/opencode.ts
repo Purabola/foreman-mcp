@@ -276,46 +276,88 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
   let lastAt: number | null = null;
   let stepStart: number | null = null;
 
-  // Windows of the parts of the step that is open, by part id. `exec` marks a
-  // tool part whose window is the tool running, not the model generating.
-  let stepParts = new Map<string, { start: number; end: number; exec: boolean }>();
+  // Windows of the parts of the step that is open, by part id:
+  // - "text": a text or reasoning part, the model emitting tokens;
+  // - "long": a tool whose input carries the model's own words (a write, an
+  //   edit, a heredoc), so its window is generation;
+  // - "short": any other tool, whose window is mostly the tool running.
+  type PartKind = "text" | "long" | "short";
+  let stepParts = new Map<string, { start: number; end: number; open: boolean; kind: PartKind }>();
 
   // Remember one part's window; the same part can arrive again as it changes,
-  // so the earliest start and the latest end win.
-  const keepPart = (id: string, start: number | null, end: number | null, exec: boolean): void => {
+  // so the earliest start and the latest end win. `open` marks a part whose
+  // end has not arrived yet (it is still generating when the step finishes).
+  const keepPart = (id: string, start: number | null, end: number | null, kind: PartKind): void => {
     if (start === null) return;
-    const stop = end !== null && end >= start ? end : start;
+    const open = end === null || end < start;
+    const stop = open ? start : end;
     const prev = stepParts.get(id);
     if (!prev) {
-      stepParts.set(id, { start, end: stop, exec });
+      stepParts.set(id, { start, end: stop, open, kind });
       return;
     }
-    stepParts.set(id, { start: Math.min(prev.start, start), end: Math.max(prev.end, stop), exec });
+    stepParts.set(id, {
+      start: Math.min(prev.start, start),
+      end: Math.max(prev.end, stop),
+      open: prev.open && open,
+      kind,
+    });
   };
 
-  // Generation time of the step that just finished: the step's own window
-  // minus the time its tools were running. speedOf documents why.
+  // Generation time of the step that just finished. speedOf documents why.
   const generationMs = (finish: number): number => {
     const parts = [...stepParts.values()];
-    let start = stepStart;
-    for (const part of parts) if (start === null || part.start < start) start = part.start;
-    if (start === null) return 0;
-    let exec = 0;
+
+    // Old logs (no reasoning/text part times): the step window minus the short
+    // tool windows, with the latest non-exec part end counting as model time.
+    const fallback = (): number => {
+      let start = stepStart;
+      for (const part of parts) if (start === null || part.start < start) start = part.start;
+      if (start === null) return 0;
+      let exec = 0;
+      let covered: number | null = null;
+      for (const span of parts.filter((part) => part.kind === "short").sort((a, b) => a.start - b.start)) {
+        if (covered === null || span.start > covered) {
+          exec += span.end - span.start;
+          covered = span.end;
+        } else if (span.end > covered) {
+          exec += span.end - covered;
+          covered = span.end;
+        }
+      }
+      let end = Math.max(start, finish - exec);
+      // A text part that ends after the tool time was taken off is still model
+      // time (it never overlaps execution in practice).
+      for (const part of parts) if (part.kind !== "short" && part.end > end) end = part.end;
+      return Math.max(0, Math.min(end, finish) - start);
+    };
+
+    // New logs: the union of the reasoning, text and long-input windows,
+    // starting at the first reasoning/text part start. Prefill before the
+    // first delta and the time a short tool ran are outside that union.
+    const meaningful = parts.filter((part) => part.kind === "text");
+    if (!meaningful.length) return fallback();
+    const start = Math.min(...meaningful.map((part) => part.start));
+    const spans = parts
+      .filter((part) => part.kind !== "short")
+      .map((part) => ({
+        start: Math.max(part.start, start),
+        end: Math.min(part.open ? finish : part.end, finish),
+      }))
+      .filter((span) => span.end > span.start)
+      .sort((a, b) => a.start - b.start);
+    let total = 0;
     let covered: number | null = null;
-    for (const span of parts.filter((part) => part.exec).sort((a, b) => a.start - b.start)) {
+    for (const span of spans) {
       if (covered === null || span.start > covered) {
-        exec += span.end - span.start;
+        total += span.end - span.start;
         covered = span.end;
       } else if (span.end > covered) {
-        exec += span.end - covered;
+        total += span.end - covered;
         covered = span.end;
       }
     }
-    let end = Math.max(start, finish - exec);
-    // A text part that ends after the tool time was taken off is still model
-    // time (it never overlaps execution in practice).
-    for (const part of parts) if (!part.exec && part.end > end) end = part.end;
-    return Math.max(0, Math.min(end, finish) - start);
+    return Math.max(0, Math.min(total, finish - start));
   };
 
   // One Action per call id: the same tool call arrives again as its state
@@ -393,7 +435,7 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
       const start = time ? toMs(time.start) ?? toMs(time.created) : null;
       const end = time ? toMs(time.end) ?? toMs(time.completed) : null;
       const id = str(part.id) || str(part.partID) || `text:${index}`;
-      keepPart(id, start, end, false);
+      keepPart(id, start, end, "text");
       const thinking = type === "reasoning" || str(part.type) === "reasoning";
 
       if (thinking) {
@@ -436,7 +478,7 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
         id,
         time ? toMs(time.start) : null,
         time ? toMs(time.end) : null,
-        JSON.stringify(input).length < CONTENT_INPUT_CHARS,
+        JSON.stringify(input).length >= CONTENT_INPUT_CHARS ? "long" : "short",
       );
       const action: Action = {
         id,
@@ -483,29 +525,31 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
 
 // True generation speed, from the event stream's own part timestamps.
 //
-// What the data holds (read in ~/.foreman/tasks/*/events.jsonl, many tasks):
-// - text and reasoning parts carry `time.start` (first streamed delta) and
-//   `time.end` (last delta). Reasoning parts almost never show up: OpenCode
-//   reports reasoning tokens in step_finish but does not write the part, so a
-//   step can spend minutes thinking with no visible part at all.
+// What the data holds:
+// - text parts, and reasoning parts once `--thinking` is on, carry
+//   `time.start` (first streamed delta) and `time.end` (last delta). These are
+//   the windows where the model was actually emitting tokens.
 // - tool parts carry `state.time.start`/`end`. The window covers the model
-//   writing the call's input and then the tool running; for a shell command it
-//   is nearly all execution (a 181 s command in one step), while for a write
-//   or an edit it is nearly all input generation.
-// - `step_start` to the first delta is a few milliseconds (a warm prompt
-//   cache), and the gap between one step_finish and the next step_start is the
-//   harness building the next request, so prefill and the waits between calls
-//   are outside the step window.
+//   writing the call's input and then the tool running. A tool with a short
+//   input (a path, a pattern, a command: under CONTENT_INPUT_CHARS) is almost
+//   all execution; a tool that carries the model's words in its input (write,
+//   edit, a heredoc) is generation.
+// - `step_start` to the first delta is prompt prefill, and the gap between
+//   step_finish and the next step_start is the harness building the next
+//   request, so neither is inside a part window.
 //
-// The rule: a step's generation time is its own window (step_start to
-// step_finish) minus the time its tools were running. A tool with a short
-// input (a path, a pattern, a command: under CONTENT_INPUT_CHARS) is running
-// in its window and is taken off; a tool that carries the model's words in its
-// input (write, edit, a heredoc) is generation and stays in. A tool window
-// that overlaps another counts once. The latest text part end also counts, as
-// text never overlaps tool execution. A step left with no time at all (a long
-// command and a handful of tokens) is not part of the speed at all, so its
-// tokens cannot inflate the ratio either.
+// The rule, per finished step:
+// - When the step has reasoning/text part times (new logs), generation time is
+//   the union of the reasoning, text and long-input tool windows, starting at
+//   the first reasoning/text part start. That drops the prefill and the time a
+//   short tool ran; windows that overlap count once.
+// - Without those part times (old logs, or a step that emitted no text), the
+//   fallback is the step window (step_start to step_finish) minus the short
+//   tool windows, with the latest non-exec part end counting as model time.
+//
+// A step left with no generation time (a long command and a handful of tokens)
+// is not part of the speed at all, so its tokens cannot inflate the ratio
+// either.
 export function speedOf(
   p: Pick<OpencodeParse, "genMs" | "genOutput" | "outputSamples">,
   now: number,
