@@ -6,8 +6,9 @@ Tested with Claude Code 2.1.330 on this Mac. These facts hold for the web server
 
 ```
 claude -p --input-format stream-json --output-format stream-json --verbose \
-  --include-partial-messages \
+  --include-partial-messages --thinking-display summarized \
   --model <model> --effort <low|medium|high|xhigh|max> \
+  [--permission-mode auto] \
   --permission-prompts host --permission-prompt-tool stdio \
   --strict-mcp-config --mcp-config ~/.foreman/opus/mcp.json \
   --settings ~/.foreman/opus/settings.json \
@@ -124,15 +125,51 @@ Confirmed with a launchd-shaped probe (no `ANTHROPIC_*` in the parent env):
   **12,241 tokens**, against about 38k before. A cold prompt cache writes all
   ~12k as cache creation.
 
-## Model and effort
+## Model, effort and permission mode
 
-`--model` and `--effort` are per project, saved in
+`--model`, `--effort` and the permission mode are per project, saved in
 `~/.foreman/opus/<projectKey>.json` together with the current session
-(`{ current, sessions, model, effort }`), default `claude-opus-5-5` at `high`.
-A settings change on a live process either restarts it at once (idle) or after
-the turn ends (running); the next message resumes the same session id, so the
-prompt cache and the history survive. `POST /api/opus/:project/settings` checks
-the ids against `OPUS_MODELS` and `OPUS_EFFORTS` (400 otherwise).
+(`{ current, sessions, model, effort, permissionMode }`), default
+`claude-opus-5-5` at `high` with `permissionMode: "auto"`. A settings change on
+a live process either restarts it at once (idle) or after the turn ends
+(running); the next message resumes the same session id, so the prompt cache and
+the history survive. `POST /api/opus/:project/settings` checks the ids against
+`OPUS_MODELS`, `OPUS_EFFORTS` and `OPUS_PERMISSION_MODES` (400 otherwise).
+
+## Permission mode
+
+`--permission-mode <mode>` on 2.1.330 offers `acceptEdits`, `auto`,
+`bypassPermissions`, `manual`, `dontAsk` and `plan`. The dashboard exposes two,
+as Auto / Ask:
+
+- `auto` passes `--permission-mode auto`: safe actions run without a permission
+  card, risky ones still stop. Probed headless with `-p` and our generated
+  `--settings` (env without `ANTHROPIC_*`): init reports
+  `permissionMode: "auto"`, a Bash call ran with no prompt, and `apiKeySource`
+  stayed `"none"`.
+- `manual` passes no flag, which is exactly the behaviour before the setting
+  existed: the allow list passes read-only tools and every other call asks.
+
+Both modes keep `--permission-prompt-tool stdio`, `--allowedTools` and
+`--disallowedTools`, so an action that auto mode escalates still arrives as a
+card. Without `--permission-prompt-tool stdio` the request is denied silently.
+
+## Thinking
+
+Thinking blocks normally arrive with an empty `thinking` string (only the
+signature), which made Opus's reasoning invisible in the dashboard.
+`--thinking-display summarized` fixes it: the `thinking_delta` stream events
+carry the summary text, and the final assistant message's thinking block holds
+the same text. The `showThinkingSummaries` setting alone did not.
+
+The manager records the receive times of each thinking block's
+`content_block_start` and `content_block_stop` (by block index) and writes
+`thinkingTimes: [{ index, start, end }]` on the assistant line it stores, next
+to `tStart`/`tFirst`. `parse/claude.ts` turns each thinking block into a
+`thinking` Action with `durationMs` and the full summary as `output`, so the
+pane shows a collapsed `Thought for 7s` row that expands to the text. An empty
+block is kept only when it has a timing; an old line with neither text nor
+timing is left out.
 
 ## Billing
 
@@ -182,7 +219,7 @@ API accepts inline.
   the loaded plugins with their `source`.
 - `{"type":"assistant","message":{"content":[{type:"text"|"thinking"|"tool_use", ...}], "usage":{...}}}`
 - `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id","content","is_error"}]}}`
-- `{"type":"stream_event", ...}` partial deltas (with `--include-partial-messages`)
+- `{"type":"stream_event", ...}` partial deltas (with `--include-partial-messages`); `content_block_start` / `content_block_stop` mark each block's edges, which is how the manager times thinking blocks
 - `{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger","pre_tokens","post_tokens"}, ...}`
   one per compaction. `compact_metadata` is always present; the SDK drops a
   boundary frame without it.

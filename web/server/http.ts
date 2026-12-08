@@ -11,8 +11,15 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as ops from "../../src/ops.js";
-import type { Action, AddProjectRequest, OkResult, OpusEffort, ServerEvent } from "../shared/types.ts";
-import { OPUS_EFFORTS, OPUS_MODELS } from "../shared/types.ts";
+import type {
+  Action,
+  AddProjectRequest,
+  OkResult,
+  OpusEffort,
+  OpusPermissionMode,
+  ServerEvent,
+} from "../shared/types.ts";
+import { OPUS_EFFORTS, OPUS_MODELS, OPUS_PERMISSION_MODES } from "../shared/types.ts";
 import { createOpusManager } from "./opus.ts";
 import type { OpusProvider, OpusSettings } from "./opus-stub.ts";
 import { createProjects } from "./projects.ts";
@@ -277,8 +284,21 @@ function parseOpusSettings(body: Record<string, unknown>): OpusSettings {
     }
     settings.effort = body.effort as OpusEffort;
   }
-  if (settings.model === undefined && settings.effort === undefined) {
-    throw new HttpError(400, "model or effort is required");
+  if (body.permissionMode !== undefined) {
+    if (
+      typeof body.permissionMode !== "string" ||
+      !(OPUS_PERMISSION_MODES as readonly string[]).includes(body.permissionMode)
+    ) {
+      throw new HttpError(400, `permissionMode must be one of ${OPUS_PERMISSION_MODES.join(", ")}`);
+    }
+    settings.permissionMode = body.permissionMode as OpusPermissionMode;
+  }
+  if (
+    settings.model === undefined &&
+    settings.effort === undefined &&
+    settings.permissionMode === undefined
+  ) {
+    throw new HttpError(400, "model, effort or permissionMode is required");
   }
   return settings;
 }

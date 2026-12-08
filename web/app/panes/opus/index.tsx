@@ -12,7 +12,7 @@ import {
 } from "../../api.ts";
 import { useRoute } from "../../router.ts";
 import { useStore } from "../../store.ts";
-import { ActionRow } from "../../ui/ActionRow.tsx";
+import { ActionRow, LiveStatusLine, useLiveNow } from "../../ui/ActionRow.tsx";
 import { Button } from "../../ui/Button.tsx";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { OpusStrip } from "../../ui/OpusStrip.tsx";
@@ -323,11 +323,13 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
   const running = isTurnRunning(opus);
   const phase = opus?.phase ?? "offline";
   const streaming = running ? streamText : "";
+  const live = opus?.live ?? null;
+  const liveNow = useLiveNow(live !== null);
   const blocks = groupTimeline(timeline);
   const lastYou = blocks.findLastIndex((block) => block.kind === "you");
   const offline = phase === "offline";
 
-  const contentKey = `${timeline.length}:${streaming.length}:${permissions.length}`;
+  const contentKey = `${timeline.length}:${streaming.length}:${permissions.length}:${live?.phase ?? ""}:${live?.title ?? ""}`;
 
   useLayoutEffect(() => {
     if (!pinned) return;
@@ -448,6 +450,7 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
             project={key}
             model={opus?.model ?? null}
             effort={opus?.effort ?? "high"}
+            permissionMode={opus?.permissionMode ?? "auto"}
           />
         </div>
         <div className="opus-toolbar-actions">
@@ -538,6 +541,13 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
             if (block.kind === "opus") {
               return <OpusMessage key={`opus-${block.action.id}`} action={block.action} />;
             }
+            if (block.kind === "thought") {
+              return (
+                <div key={`thought-${block.action.id}`} className="opus-thought">
+                  <ActionRow action={block.action} />
+                </div>
+              );
+            }
             return (
               <ToolGroup
                 key={`tools-${block.actions[0]?.id ?? index}`}
@@ -552,6 +562,12 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
               <div className="msg-body">
                 <RichText text={streaming} caret />
               </div>
+            </div>
+          )}
+
+          {live !== null && (
+            <div className="opus-live">
+              <LiveStatusLine live={live} now={liveNow} />
             </div>
           )}
 

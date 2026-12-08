@@ -16,8 +16,10 @@ import * as C from "../../src/core.js";
 import type {
   Action,
   Attachment,
+  BuilderLive,
   OpusContext,
   OpusEffort,
+  OpusPermissionMode,
   OpusPhase,
   OpusSessionInfo,
   OpusState,
@@ -29,7 +31,7 @@ import type {
   Usage,
   UsageBucket,
 } from "../shared/types.ts";
-import { OPUS_EFFORTS, OPUS_MODELS } from "../shared/types.ts";
+import { OPUS_EFFORTS, OPUS_MODELS, OPUS_PERMISSION_MODES } from "../shared/types.ts";
 import { notify as defaultNotify } from "./notify.ts";
 import { phaseAfterTurn, phaseFor, parseClaude, speedOf as claudeSpeedOf, streamEventInfo } from "./parse/claude.ts";
 import type { ClaudeParse, RateWindows } from "./parse/claude.ts";
@@ -38,6 +40,7 @@ import type { OpusProvider, OpusSettings } from "./opus-stub.ts";
 
 const DEFAULT_MODEL = "claude-opus-5-5";
 const DEFAULT_EFFORT: OpusEffort = "high";
+const DEFAULT_PERMISSION_MODE: OpusPermissionMode = "auto";
 const DEFAULT_IDLE_MIN = 60;
 const INIT_TIMEOUT_MS = 20_000;
 const STDERR_TAIL = 4000;
@@ -230,6 +233,9 @@ interface Runtime {
   stderr: string;
   messageStart: number | null;           // message_start of the current message
   messageFirst: number | null;           // its first content delta: when generation began
+  live: BuilderLive | null;              // what the model or a tool is doing right now
+  thinkingStarts: Map<number, number>;   // block index -> content_block_start time
+  thinkingTimes: Map<number, { start: number; end: number }>; // finished thinking blocks
   initWaiters: InitWaiter[];
   pending: Map<string, PermissionRequest>;
   idleTimer: NodeJS.Timeout | null;
@@ -238,6 +244,7 @@ interface Runtime {
 interface ProjectSettings {
   model: string;
   effort: OpusEffort;
+  permissionMode: OpusPermissionMode;
 }
 
 interface FileParse {
@@ -557,6 +564,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
         sessions,
         model: rt.settings.model,
         effort: rt.settings.effort,
+        permissionMode: rt.settings.permissionMode,
       };
       fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
       fs.renameSync(tmp, stateFile(rt.project));
@@ -576,7 +584,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       phase: "offline",
       since: clock(),
       model: null,
-      settings: { model, effort: DEFAULT_EFFORT },
+      settings: { model, effort: DEFAULT_EFFORT, permissionMode: DEFAULT_PERMISSION_MODE },
       restartAfterTurn: false,
       rateLimit: null,
       sessions: new Map(),
@@ -588,6 +596,9 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       stderr: "",
       messageStart: null,
       messageFirst: null,
+      live: null,
+      thinkingStarts: new Map(),
+      thinkingTimes: new Map(),
       initWaiters: [],
       pending: new Map(),
       idleTimer: null,
@@ -607,6 +618,10 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
         if (str(raw.model)) rt.settings.model = str(raw.model);
         const effort = str(raw.effort);
         if ((OPUS_EFFORTS as readonly string[]).includes(effort)) rt.settings.effort = effort as OpusEffort;
+        const permissionMode = str(raw.permissionMode);
+        if ((OPUS_PERMISSION_MODES as readonly string[]).includes(permissionMode)) {
+          rt.settings.permissionMode = permissionMode as OpusPermissionMode;
+        }
       }
     } catch {
       current = null;
@@ -691,6 +706,8 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       contextTokens: parse.contextTokens,
       processAlive: rt.child !== null,
       effort: rt.settings.effort,
+      permissionMode: rt.settings.permissionMode,
+      live: rt.live,
       context: contextOf(rt, parse),
     };
     if (rt.activity) state.activity = rt.activity;
@@ -720,6 +737,25 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     if (activity !== undefined) rt.activity = activity;
     else if (phase === "idle" || phase === "offline" || phase === "asking_you") rt.activity = undefined;
     emitState(rt);
+  }
+
+  // The live line ("Thinking · 4s", "Waiting for output · Bash ...") changes
+  // only when the phase, tool or title changes; the browser counts the seconds.
+  function setLive(rt: Runtime, live: BuilderLive | null): void {
+    const same =
+      rt.live === live ||
+      (rt.live !== null &&
+        live !== null &&
+        rt.live.phase === live.phase &&
+        rt.live.tool === live.tool &&
+        rt.live.title === live.title);
+    if (same) return;
+    rt.live = live;
+    emitState(rt);
+  }
+
+  function clearLive(rt: Runtime): void {
+    setLive(rt, null);
   }
 
   function emitAction(rt: Runtime, action: Action): void {
@@ -809,6 +845,9 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     rt.child = null;
     rt.messageStart = null;
     rt.messageFirst = null;
+    rt.thinkingStarts.clear();
+    rt.thinkingTimes.clear();
+    clearLive(rt);
     clearIdle(rt);
     clearPending(rt);
     if (reason === "interrupt") {
@@ -828,6 +867,9 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
 
   function killProcess(rt: Runtime, reason: StopReason): void {
     const child = rt.child;
+    rt.live = null;
+    rt.thinkingStarts.clear();
+    rt.thinkingTimes.clear();
     if (!child || child.exitCode !== null) {
       rt.child = null;
       setPhase(rt, reason === "interrupt" ? "idle" : "offline");
@@ -869,10 +911,19 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       "stream-json",
       "--verbose",
       "--include-partial-messages",
+      // Thinking blocks arrive with an empty `thinking` string unless the CLI is
+      // asked for summaries; the summary streams as thinking_delta and lands in
+      // the final assistant message too.
+      "--thinking-display",
+      "summarized",
       "--model",
       rt.settings.model,
       "--effort",
       rt.settings.effort,
+      // Auto mode runs safe actions without a card; risky ones still escalate
+      // to the permission prompt below. Manual keeps the no-flag behaviour,
+      // which asks for every tool outside the allow list.
+      ...(rt.settings.permissionMode === "auto" ? ["--permission-mode", "auto"] : []),
       "--permission-prompts",
       "host",
       "--permission-prompt-tool",
@@ -962,10 +1013,29 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       if (info.kind === "start") {
         rt.messageStart = receivedAt;
         rt.messageFirst = null;
+        // Thinking timings belong to one assistant message: a new one starts now.
+        rt.thinkingStarts.clear();
+        rt.thinkingTimes.clear();
         return;
       }
       if (info.kind === "stop") {
         rt.messageStart = null;
+        return;
+      }
+      if (info.kind === "block_start") {
+        if (info.blockType === "thinking" && info.index !== undefined) {
+          rt.thinkingStarts.set(info.index, receivedAt);
+          setLive(rt, { phase: "thinking", since: receivedAt });
+        }
+        return;
+      }
+      if (info.kind === "block_stop") {
+        const start = info.index === undefined ? undefined : rt.thinkingStarts.get(info.index);
+        if (info.index !== undefined && start !== undefined) {
+          rt.thinkingStarts.delete(info.index);
+          rt.thinkingTimes.set(info.index, { start, end: receivedAt });
+          clearLive(rt);
+        }
         return;
       }
       // The first content delta of the message (text, thinking or tool input)
@@ -1051,6 +1121,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       if (description) permission.description = description;
       rt.pending.set(id, permission);
       emit({ type: "permission", data: permission });
+      clearLive(rt);
       setPhase(rt, "needs_permission", `allow ${tool}?`);
       try {
         notifyFn("Opus needs a tool", `${tool}: ${description || "no description"}`);
@@ -1061,21 +1132,53 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     }
 
     if (type === "assistant") {
+      const message = isRec(parsed.message) ? parsed.message : {};
+      const content = Array.isArray(message.content) ? message.content : [];
+      // With --include-partial-messages the CLI also sends unfinished
+      // snapshots of the message. Only a stop_reason means the message is done:
+      // a thinking block may still be streaming until then.
+      const complete = str(message.stop_reason) !== "";
       const record: Rec = { ...parsed, t: receivedAt };
       if (rt.messageStart !== null) record.tStart = rt.messageStart;
       if (rt.messageFirst !== null) record.tFirst = rt.messageFirst;
+      // Thinking timings by block index: parse/claude.ts turns them into the
+      // duration of each "Thought for 7s" row.
+      const thinkingTimes = [...rt.thinkingTimes.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([index, span]) => ({ index, start: span.start, end: span.end }));
+      if (thinkingTimes.length > 0) record.thinkingTimes = thinkingTimes;
       appendLine(rt, record);
       syncActions(rt);
-      const message = isRec(parsed.message) ? parsed.message : {};
-      const content = Array.isArray(message.content) ? message.content : [];
+      if (complete) {
+        rt.thinkingStarts.clear();
+        rt.thinkingTimes.clear();
+      }
       const tool = content.find((block): block is Rec => isRec(block) && block.type === "tool_use");
       if (tool) {
         const name = str(tool.name);
         const input = isRec(tool.input) ? tool.input : {};
-        const label = str(input.command) || str(input.description) || str(input.pattern) || str(input.file_path) || "";
+        const label =
+          str(input.command) ||
+          str(input.description) ||
+          str(input.pattern) ||
+          str(input.file_path) ||
+          str(input.task_id) ||
+          str(input.task) ||
+          "";
         setPhase(rt, phaseFor(name), clip(`${name} ${label}`.trim(), 120));
+        // A finished tool call with no result yet: the pane shows it waiting.
+        // Foreman tools read as "foreman.diff", not the raw MCP name.
+        if (complete) {
+          const short = name.startsWith("mcp__foreman__")
+            ? `foreman.${name.slice("mcp__foreman__".length)}`
+            : name;
+          const live: BuilderLive = { phase: "tool", tool: short, since: receivedAt };
+          if (label) live.title = clip(label, 120);
+          setLive(rt, live);
+        }
       } else {
         setPhase(rt, "thinking");
+        if (complete) clearLive(rt);
       }
       emitState(rt);
       return;
@@ -1086,6 +1189,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       if (typeof message.content === "string") return; // our own record, kept below
       appendLine(rt, { ...parsed, t: receivedAt });
       syncActions(rt);
+      clearLive(rt);
       setPhase(rt, "thinking");
       emitState(rt);
       return;
@@ -1096,6 +1200,9 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       syncActions(rt);
       rt.messageStart = null;
       rt.messageFirst = null;
+      rt.thinkingStarts.clear();
+      rt.thinkingTimes.clear();
+      clearLive(rt);
       if (rt.parse.failed && rt.parse.lastError) rt.lastError = rt.parse.lastError;
       else rt.lastError = undefined;
       const phase = rt.parse.failed ? "error" : phaseAfterTurn(rt.parse.lastText);
@@ -1128,6 +1235,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       appendLine(rt, { ...parsed, t: receivedAt });
       syncActions(rt);
       if (rt.parse.lastError) rt.lastError = rt.parse.lastError;
+      clearLive(rt);
       setPhase(rt, "error");
     }
   }
@@ -1218,8 +1326,8 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
   // stop when the turn ends.
   async function setSettings(project: ProjectKey, settings: OpusSettings): Promise<string> {
     const rt = ensureRuntime(project);
-    if (settings.model === undefined && settings.effort === undefined) {
-      throw new Error("model or effort is required");
+    if (settings.model === undefined && settings.effort === undefined && settings.permissionMode === undefined) {
+      throw new Error("model, effort or permissionMode is required");
     }
     if (settings.model !== undefined && !OPUS_MODELS.some((entry) => entry.id === settings.model)) {
       throw new Error(`unknown model ${settings.model}`);
@@ -1227,10 +1335,19 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     if (settings.effort !== undefined && !OPUS_EFFORTS.includes(settings.effort)) {
       throw new Error(`unknown effort ${settings.effort}`);
     }
+    if (
+      settings.permissionMode !== undefined &&
+      !(OPUS_PERMISSION_MODES as readonly string[]).includes(settings.permissionMode)
+    ) {
+      throw new Error(`unknown permission mode ${settings.permissionMode}`);
+    }
     if (settings.model !== undefined) rt.settings.model = settings.model;
     if (settings.effort !== undefined) rt.settings.effort = settings.effort;
+    if (settings.permissionMode !== undefined) rt.settings.permissionMode = settings.permissionMode;
     persistState(rt);
-    const used = `${rt.settings.model} at ${rt.settings.effort} effort`;
+    const used = `${rt.settings.model} at ${rt.settings.effort} effort, permissions ${
+      rt.settings.permissionMode === "manual" ? "ask" : "auto"
+    }`;
     const alive = rt.child !== null && rt.child.exitCode === null;
     if (alive && turnRunning(rt)) {
       rt.restartAfterTurn = true;
@@ -1272,6 +1389,9 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     rt.emitted.clear();
     rt.messageStart = null;
     rt.messageFirst = null;
+    rt.thinkingStarts.clear();
+    rt.thinkingTimes.clear();
+    rt.live = null;
     rt.lastError = undefined;
     rt.activity = undefined;
     rt.restartAfterTurn = false;

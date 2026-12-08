@@ -239,10 +239,16 @@ export interface OpusState {
   lastError?: string;
   processAlive: boolean;         // a claude process is running for this project
   effort: OpusEffort;            // effort the next/current process uses
+  permissionMode: OpusPermissionMode; // auto runs safe actions without asking; manual asks for each
+  live: BuilderLive | null;      // what the running process is doing right now
   context: OpusContext | null;   // null until the first model call
 }
 
 export type OpusEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
+// "auto" is Claude Code's own auto mode: safe actions run, risky ones stop.
+// "manual" keeps the ask-for-every-tool behaviour outside the allow list.
+export type OpusPermissionMode = "auto" | "manual";
 
 export const OPUS_MODELS: readonly { id: string; label: string }[] = [
   { id: "claude-opus-5-5", label: "Opus 5.5" },
@@ -250,6 +256,7 @@ export const OPUS_MODELS: readonly { id: string; label: string }[] = [
   { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
 ];
 export const OPUS_EFFORTS: readonly OpusEffort[] = ["low", "medium", "high", "xhigh", "max"];
+export const OPUS_PERMISSION_MODES: readonly OpusPermissionMode[] = ["auto", "manual"];
 
 // Context diagnostics for the Opus session, from the stream.
 export interface OpusContext {
@@ -373,7 +380,7 @@ export type ServerEvent =
 // POST /api/tasks/:id/discard                     -> OkResult
 // GET  /api/opus/:project/sessions                -> OpusSessionInfo[]
 // POST /api/opus/:project/message { text, attachments?: string[] } -> OkResult  (attachment ids from /api/uploads; starts or resumes the session)
-// POST /api/opus/:project/settings { model?, effort? } -> OkResult (restarts a live process on the same session)
+// POST /api/opus/:project/settings { model?, effort?, permissionMode? } -> OkResult (restarts a live process on the same session)
 // POST /api/uploads { project, name, type, data }  -> Attachment (data = base64; max 20 MB)
 // POST /api/projects { mode: "existing", path, init?: boolean } | { mode: "new", parent?, name } -> Project
 // DELETE /api/projects/:key                        -> OkResult (forget a registered project; never deletes files)

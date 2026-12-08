@@ -197,6 +197,7 @@ export const sampleActions: Action[] = [
     kind: "thinking",
     title: "Tokens pass contrast on all three surfaces; faint stays decorative.",
     output: "Checked 8 foregrounds against bg, panel and panel-2.",
+    durationMs: 5_000,
   }),
   act({
     id: "a-014",
@@ -807,6 +808,8 @@ export const sampleSnapshot: Snapshot = {
       },
       processAlive: true,
       effort: "high",
+      permissionMode: "auto",
+      live: { phase: "tool", tool: "foreman.diff", title: "tm2", since: LIVE_T0 - 12_000 },
       context: {
         used: 96_400,
         limit: 1_000_000,
@@ -830,6 +833,8 @@ export const sampleSnapshot: Snapshot = {
       contextTokens: null,
       processAlive: false,
       effort: "high",
+      permissionMode: "manual",
+      live: null,
       context: null,
     },
   ],

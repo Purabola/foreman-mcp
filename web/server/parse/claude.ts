@@ -14,6 +14,10 @@
 // is tFirst -> t; tStart is kept because a file from before tFirst existed
 // still shows it. A line without tFirst is left out of the speed: with only
 // tStart it would mean something else (prompt reading included).
+//
+// An `assistant` line may also carry `thinkingTimes: [{index,start,end}]`: the
+// manager's receive times for each thinking block's stream edges, which become
+// the `durationMs` of the "Thought for 7s" rows.
 import type {
   Action,
   ActionKind,
@@ -281,22 +285,32 @@ export function phaseFor(toolName: string): ToolPhase {
 }
 
 export interface StreamEventInfo {
-  kind: "start" | "stop" | "delta";
-  text?: string; // present for a text delta
+  kind: "start" | "stop" | "delta" | "block_start" | "block_stop";
+  text?: string;      // present for a text delta
+  index?: number;     // content block index of a block_start / block_stop
+  blockType?: string; // block type of a block_start ("thinking", "text", "tool_use")
 }
 
 // A `stream_event` line, reduced to what streaming needs: when the model
-// starts a message, any content delta (text, thinking or tool input: the first
-// of them is when generation began), and the end of the message.
+// starts a message, the edges of each content block (the manager times thinking
+// blocks from them), any content delta (text, thinking or tool input: the
+// first of them is when generation began), and the end of the message.
 export function streamEventInfo(line: unknown): StreamEventInfo | null {
   if (!isRec(line) || line.type !== "stream_event") return null;
   const event = isRec(line.event) ? line.event : null;
   if (!event) return null;
+  const index = typeof event.index === "number" && Number.isFinite(event.index) ? event.index : undefined;
   switch (event.type) {
     case "message_start":
       return { kind: "start" };
     case "message_stop":
       return { kind: "stop" };
+    case "content_block_start": {
+      const block = isRec(event.content_block) ? event.content_block : null;
+      return { kind: "block_start", index, blockType: block ? str(block.type) : undefined };
+    }
+    case "content_block_stop":
+      return { kind: "block_stop", index };
     case "content_block_delta": {
       const delta = isRec(event.delta) ? event.delta : null;
       if (!delta) return null;
@@ -463,6 +477,21 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
       if (str(message.model)) model = str(message.model);
 
       const content = Array.isArray(message.content) ? message.content : [];
+      // Thinking block timings the manager recorded on this line, by block
+      // index: content_block_start -> content_block_stop, in milliseconds.
+      const thinkingSpans = new Map<number, { start: number; end: number }>();
+      if (Array.isArray(parsed.thinkingTimes)) {
+        for (const entry of parsed.thinkingTimes) {
+          if (!isRec(entry)) continue;
+          const index = entry.index;
+          const start = entry.start;
+          const end = entry.end;
+          if (typeof index !== "number" || typeof start !== "number" || typeof end !== "number") continue;
+          if (!Number.isFinite(index) || !Number.isFinite(start) || !Number.isFinite(end)) continue;
+          if (end < start) continue;
+          thinkingSpans.set(index, { start, end });
+        }
+      }
       const texts: string[] = [];
       for (let blockIndex = 0; blockIndex < content.length; blockIndex++) {
         const block = content[blockIndex];
@@ -492,7 +521,10 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
 
         if (blockType === "thinking") {
           const text = str(block.thinking) || str(block.text);
-          if (!text.trim()) continue;
+          const span = thinkingSpans.get(blockIndex);
+          const duration = span === undefined ? undefined : Math.max(0, span.end - span.start);
+          // An old line has neither text nor a timing: nothing to show.
+          if (!text.trim() && duration === undefined) continue;
           const action: Action = {
             id,
             at,
@@ -502,8 +534,10 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
             title: firstLine(text) || "thinking",
             status: "ok",
           };
-          const output = restOf(text);
-          if (output) action.output = output;
+          // The full summary is the expandable body; the row reads it as
+          // "Thought for 7s" whenever a duration is known.
+          if (duration !== undefined) action.durationMs = duration;
+          if (text.trim()) action.output = text;
           put(action);
           continue;
         }

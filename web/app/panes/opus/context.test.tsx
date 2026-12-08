@@ -20,6 +20,8 @@ function opus(overrides: Partial<OpusState> = {}): OpusState {
     contextTokens: 96_400,
     processAlive: true,
     effort: "high",
+    permissionMode: "auto",
+    live: null,
     context: {
       used: 96_400,
       limit: 1_000_000,
@@ -57,6 +59,7 @@ describe("ContextPanel", () => {
     expect(screen.getByText(/last /)).toBeTruthy();
     expect(screen.getByText("claude-opus-5-5")).toBeTruthy();
     expect(screen.getByText("high")).toBeTruthy();
+    expect(screen.getByText("Auto")).toBeTruthy();
     expect(screen.getByText("alive")).toBeTruthy();
     expect(screen.getAllByText("foreman").length).toBeGreaterThan(0);
     expect(screen.getByText("antialgorithm")).toBeTruthy();
@@ -67,5 +70,10 @@ describe("ContextPanel", () => {
   it("says when the process is not running", () => {
     render(<ContextPanel opus={opus({ processAlive: false })} />);
     expect(screen.getByText("not running")).toBeTruthy();
+  });
+
+  it("names the permission mode, Ask for manual", () => {
+    render(<ContextPanel opus={opus({ permissionMode: "manual" })} />);
+    expect(screen.getByText("Ask")).toBeTruthy();
   });
 });

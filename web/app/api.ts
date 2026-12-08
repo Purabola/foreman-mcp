@@ -9,6 +9,7 @@ import type {
   Attachment,
   OkResult,
   OpusEffort,
+  OpusPermissionMode,
   Project,
   OpusSessionInfo,
   ProjectKey,
@@ -134,7 +135,7 @@ export function messageOpus(project: ProjectKey, text: string, attachments: stri
 
 export function setOpusSettings(
   project: ProjectKey,
-  settings: { model?: string; effort?: OpusEffort },
+  settings: { model?: string; effort?: OpusEffort; permissionMode?: OpusPermissionMode },
 ): Promise<OkResult> {
   return post<OkResult>(`${BASE}/opus/${encodeURIComponent(project)}/settings`, settings);
 }

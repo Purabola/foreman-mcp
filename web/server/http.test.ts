@@ -79,7 +79,10 @@ writeJson(path.join(taskDir, "done.json"), {
 // A quiet provider: this file tests the HTTP surface, and no Claude Code
 // process may ever start from a test.
 const sent: { project: string; text: string; attachments: Attachment[] }[] = [];
-const settingsChanges: { project: string; settings: { model?: string; effort?: string } }[] = [];
+const settingsChanges: {
+  project: string;
+  settings: { model?: string; effort?: string; permissionMode?: string };
+}[] = [];
 
 function fakeOpus(): OpusProvider {
   return {
@@ -355,13 +358,29 @@ test("POST /api/opus/:project/settings validates the model and the effort", asyn
   assert.equal(badEffort.status, 400);
   assert.match(((await badEffort.json()) as { error: string }).error, /effort must be one of/);
 
+  const mode = await fetch(`${server.url}/api/opus/${key}/settings`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ permissionMode: "manual" }),
+  });
+  assert.equal(mode.status, 200);
+  assert.deepEqual(settingsChanges.at(-1)?.settings, { permissionMode: "manual" });
+
+  const badMode = await fetch(`${server.url}/api/opus/${key}/settings`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ permissionMode: "yolo" }),
+  });
+  assert.equal(badMode.status, 400);
+  assert.match(((await badMode.json()) as { error: string }).error, /permissionMode must be one of/);
+
   const empty = await fetch(`${server.url}/api/opus/${key}/settings`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({}),
   });
   assert.equal(empty.status, 400);
-  assert.equal(settingsChanges.length, 1, "a rejected change never reaches the provider");
+  assert.equal(settingsChanges.length, 2, "a rejected change never reaches the provider");
 });
 
 test("GET /api/tasks/:id returns the detail, unknown ids 404", async () => {
