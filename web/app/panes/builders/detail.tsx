@@ -678,17 +678,17 @@ function FilesBlock({ files }: { files: string[] }) {
 /** Extensions the server can serve as an image through GET /api/artifact. */
 const IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".gif", ".webp"] as const;
 
-function isImageArtifact(path: string): boolean {
+export function isImageArtifact(path: string): boolean {
   const lower = path.toLowerCase();
   return IMAGE_EXTENSIONS.some((extension) => lower.endsWith(extension));
 }
 
 /** The server's artifact route: it returns the image, or 404. */
-function artifactUrl(path: string): string {
+export function artifactUrl(path: string): string {
   return `/api/artifact?path=${encodeURIComponent(path)}`;
 }
 
-function ArtifactItem({ path }: { path: string }) {
+export function ArtifactItem({ path }: { path: string }) {
   const [failed, setFailed] = useState(false);
 
   if (!isImageArtifact(path)) {
