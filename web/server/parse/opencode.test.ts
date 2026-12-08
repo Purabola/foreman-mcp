@@ -217,10 +217,58 @@ test("a long tool run does not lower the generation speed", () => {
 
   const quick = parseOpencode(step(1500), CTX);
   const slow = parseOpencode(step(30_000), CTX);
-  // step_start to the end of the tool call's input, not to the end of the tool.
-  assert.equal(quick.genMs, 300);
-  assert.equal(slow.genMs, 300);
+  // The text window (1010 to 1200), not the step window and not the tool.
+  assert.equal(quick.genMs, 190);
+  assert.equal(slow.genMs, 190);
   assert.deepEqual(speedOf(slow, 31_000), speedOf(quick, 31_000));
+});
+
+test("a step with reasoning parts counts their windows, not a long tool run", () => {
+  const step = (commandEnd: number) =>
+    jsonl(
+      { type: "step_start", timestamp: 1000, part: { id: "s1" } },
+      {
+        type: "reasoning",
+        timestamp: 4000,
+        part: { id: "r1", text: "checking the suite", time: { start: 1200, end: 4000 } },
+      },
+      tool(4100, "c1", "shell", {
+        status: "completed",
+        input: { command: "npm test" },
+        time: { start: 4100, end: commandEnd },
+      }),
+      {
+        type: "step_finish",
+        timestamp: commandEnd,
+        part: { cost: 0, tokens: { input: 10, output: 100, reasoning: 40 } },
+      },
+    );
+
+  const quick = parseOpencode(step(5000), CTX);
+  const slow = parseOpencode(step(60_000), CTX);
+  // The reasoning window is 1200-4000; the 56 s shell run is not model time.
+  assert.equal(quick.genMs, 2800);
+  assert.equal(slow.genMs, 2800);
+  assert.deepEqual(speedOf(slow, 61_000), speedOf(quick, 61_000));
+});
+
+test("prefill before the first reasoning part is not generation time", () => {
+  const raw = jsonl(
+    { type: "step_start", timestamp: 1000, part: { id: "s1" } },
+    {
+      type: "reasoning",
+      timestamp: 6000,
+      part: { id: "r1", text: "late thought", time: { start: 4000, end: 6000 } },
+    },
+    {
+      type: "step_finish",
+      timestamp: 6000,
+      part: { cost: 0, tokens: { input: 10, output: 20, reasoning: 30 } },
+    },
+  );
+
+  // Three seconds of prompt reading (1000-4000) are outside the part window.
+  assert.equal(parseOpencode(raw, CTX).genMs, 2000);
 });
 
 test("a step with a long prefill does not lower the generation speed", () => {
@@ -306,6 +354,37 @@ test("text and reasoning parts become text and thinking rows", () => {
   assert.equal(actions[1].output, undefined);
   assert.equal(actions[2].kind, "thinking");
   assert.equal(actions[3].kind, "thinking");
+});
+
+test("a finished reasoning part carries its duration and full text", () => {
+  const raw = jsonl(
+    { type: "step_start", timestamp: 1000, part: { id: "s1" } },
+    {
+      type: "reasoning",
+      timestamp: 8000,
+      part: { id: "r1", text: "First line\nSecond line", time: { start: 1000, end: 8000 } },
+    },
+  );
+
+  const [a] = parseOpencode(raw, CTX).actions;
+  assert.equal(a.kind, "thinking");
+  assert.equal(a.title, "First line");
+  assert.equal(a.output, "First line\nSecond line", "the whole thought, not only the rest");
+  assert.equal(a.durationMs, 7000);
+});
+
+test("an empty reasoning part keeps its duration with no output", () => {
+  const raw = jsonl({
+    type: "reasoning",
+    timestamp: 8000,
+    part: { id: "r1", text: "", time: { start: 1000, end: 8000 } },
+  });
+
+  const [a] = parseOpencode(raw, CTX).actions;
+  assert.equal(a.kind, "thinking");
+  assert.equal(a.title, "Thought");
+  assert.equal(a.output, undefined, "nothing to expand");
+  assert.equal(a.durationMs, 7000);
 });
 
 test("error events become error rows", () => {

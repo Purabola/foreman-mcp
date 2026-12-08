@@ -477,6 +477,65 @@ textarea {
   color: var(--muted);
 }
 
+/* A finished thought: the whole head is the expander. The reasoning text is
+   prose, not a transcript, so it is set in the UI font and scrolls inside a
+   fixed height. */
+.action-thought-head {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  text-align: left;
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.action-thought-head:hover .action-title,
+.action-thought-head:hover .action-thought-toggle {
+  color: var(--text);
+}
+
+.action-thought-toggle {
+  color: var(--faint);
+}
+
+.action-thought-text {
+  max-height: 220px;
+  margin: var(--sp-1) 0 0 7px;
+  padding: var(--sp-2) var(--sp-3);
+  overflow-y: auto;
+  font-family: var(--font-ui);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-left: 1px solid var(--border-strong);
+}
+
+/* Live status: the only line that moves while a builder works. */
+.live-line {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.live-line-text {
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.builder-live {
+  padding: var(--sp-2) 0 0;
+  border-top: 1px solid var(--border);
+}
+
 /* ── meter ── */
 
 .meter {

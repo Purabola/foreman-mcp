@@ -72,6 +72,7 @@ function makeBuilder(overrides: Partial<Builder> = {}): Builder {
     costUsd: 0,
     speed: { avgTokPerSec: null, recentTokPerSec: null },
     recent: [],
+    live: null,
     artifacts: [],
     ...overrides,
   };

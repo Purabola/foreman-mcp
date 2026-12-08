@@ -300,6 +300,11 @@
   border-bottom: none;
 }
 
+.bd-live {
+  padding: var(--sp-2) 0;
+  border-top: 1px solid var(--border);
+}
+
 .bd-timeline .bd-jump {
   position: absolute;
   right: 0;

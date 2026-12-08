@@ -92,7 +92,7 @@ export const clip = (s, n = 4000) => (s.length > n ? s.slice(0, n / 2) + `\n…[
 export function runBuilder(id, message) {
   const m = meta(id);
   const dir = taskDir(id);
-  const args = ["run", "--format", "json", "--auto", "-m", MODEL, "--agent", m.agent,
+  const args = ["run", "--format", "json", "--thinking", "--auto", "-m", MODEL, "--agent", m.agent,
     "--session", m.session, "--title", `foreman ${id}: ${m.title}`, message];
   try { ensureService(); } catch { /* a builder can still try; it reports the failure itself */ }
   const out = fs.openSync(path.join(dir, "events.jsonl"), "a");

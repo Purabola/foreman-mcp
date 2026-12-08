@@ -142,10 +142,20 @@ export interface Builder {
   speed: Speed;
   recent: Action[];                // last 3 actions, newest last, for the card
   openQuestion?: Question;
+  live: BuilderLive | null;        // what it is doing right now, null when not running
   context?: BuilderContext;        // live context window, running builders only
   summary?: string;                // from done
   risks?: string;
   artifacts: string[];             // absolute paths
+}
+
+// What a running builder is doing right now, from the OpenCode service's
+// message parts. The live status line counts seconds locally from `since`.
+export interface BuilderLive {
+  phase: "thinking" | "tool";  // model generating, or a tool call running
+  tool?: string;               // tool name while a tool runs (e.g. "shell")
+  title?: string;              // short command, path or pattern, one line
+  since: number;               // when this phase began (epoch ms)
 }
 
 // Context window of one builder, from OpenCode's session context usage.

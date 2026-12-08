@@ -17,6 +17,7 @@ import path from "node:path";
 import * as C from "../../src/core.js";
 import type {
   BuilderContext,
+  BuilderLive,
   ContextPart,
   GoWindow,
   OpencodeGoUsage,
@@ -28,12 +29,17 @@ const ACTIVE_STATES = new Set<TaskState>(["queued", "starting", "running"]);
 const STATUS_EVERY_MS = 30_000;
 const USAGE_EVERY_MS = 60_000;
 const CONTEXT_EVERY_MS = 15_000;
+// Live status is the only read that must feel immediate. It runs for running
+// builders only: the whole poll is skipped when none is running.
+const LIVE_EVERY_MS = 2_000;
 const APP_CACHE_MS = 5_000;
 const REQUEST_TIMEOUT_MS = 5_000;
+const LIVE_TITLE_MAX = 80;
 
 export interface ServiceBuilder {
   session?: string;
   state: TaskState;
+  cwd?: string; // the builder's worktree, to trim `cd <worktree> &&` from titles
 }
 
 // The seam between the store and the service. The stub lets the store and the
@@ -42,6 +48,7 @@ export interface ServiceProvider {
   state(): ServicesState;
   usage(): OpencodeGoUsage | null;
   context(session: string): BuilderContext | undefined;
+  live(session: string): BuilderLive | null;
   notifyBuilders(builders: ServiceBuilder[]): void;
   subscribe(fn: () => void): () => void;
   start(): Promise<void>;
@@ -145,6 +152,137 @@ export function parseContext(raw: unknown, now: number): BuilderContext | null {
     model,
     measuredAt: now,
   };
+}
+
+// ── live status ──
+//
+// `opencode run --format json` writes a tool event only after the tool has
+// finished, so a running command is invisible in events.jsonl. The service's
+// own message endpoint has the live picture:
+//
+//   GET /api/session/{sessionID}/message?limit=1&order=desc
+//     -> { data: [newest message] } with content parts. A tool part carries
+//        state.status "running" and time.ran while it executes; a reasoning
+//        part has time.created but no time.completed while the model thinks.
+//   GET /api/session/active
+//     -> { data: { "ses_...": { type: "running" } } } for live sessions.
+//
+// The SSE stream at /api/event exists, but it did not deliver session part
+// events for a plain `opencode run` session (only server.connected and other
+// locations' events arrived), so live status polls instead: every 2 s, and
+// only for builders that are running.
+
+const LIVE_INPUT_KEYS = [
+  "command", "cmd", "script", "code", "path", "filePath", "file_path",
+  "pattern", "query", "url", "description",
+];
+const CD_PREFIX = /^\s*cd\s+(?:"([^"]*)"|'([^']*)'|(\S+))\s*(?:&&|;)\s*/;
+
+function liveTitle(input: Rec, cwd?: string): string {
+  let raw = "";
+  for (const key of LIVE_INPUT_KEYS) {
+    const value = input[key];
+    if (typeof value === "string" && value.trim()) {
+      raw = value.trim();
+      break;
+    }
+  }
+  if (!raw) {
+    for (const value of Object.values(input)) {
+      if (typeof value === "string" && value.trim()) {
+        raw = value.trim();
+        break;
+      }
+      if (typeof value === "number") {
+        raw = String(value);
+        break;
+      }
+    }
+  }
+  let line = raw.split("\n").map((part) => part.trim()).find((part) => part) ?? "";
+  if (!line) return "";
+  const match = CD_PREFIX.exec(line);
+  if (match) {
+    const target = (match[1] ?? match[2] ?? match[3] ?? "").replace(/\/+$/, "");
+    const root = (cwd ?? "").replace(/\/+$/, "");
+    if (root && (target === root || target.startsWith(root + "/"))) {
+      line = line.slice(match[0].length).trim();
+    }
+  }
+  return line.length > LIVE_TITLE_MAX ? line.slice(0, LIVE_TITLE_MAX - 1) + "…" : line;
+}
+
+/**
+ * The live status of one builder from its newest service message. Pure: the
+ * caller passes the parsed answer, whether the service lists the session as
+ * running, and the clock.
+ */
+export function parseLive(
+  raw: unknown,
+  active: boolean,
+  ctx: { cwd?: string },
+  now: number,
+): BuilderLive | null {
+  if (!active || !isRec(raw)) return null;
+  const list = Array.isArray(raw.data) ? raw.data : Array.isArray(raw) ? raw : [];
+  const message = list.find(isRec);
+  if (!message) return null;
+  const parts = Array.isArray(message.content) ? message.content.filter(isRec) : [];
+
+  let runningTool: Rec | null = null;
+  let openReasoning: Rec | null = null;
+  for (const part of parts) {
+    const type = stringOf(part.type);
+    if (type === "tool") {
+      const state = isRec(part.state) ? part.state : null;
+      const status = state ? stringOf(state.status) : "";
+      if (status === "running" || status === "pending") runningTool = part;
+    } else if (type === "reasoning") {
+      const time = isRec(part.time) ? part.time : null;
+      if (time && numberOf(time.completed) === null && numberOf(time.end) === null) {
+        openReasoning = part;
+      }
+    }
+  }
+
+  if (runningTool) {
+    const state = isRec(runningTool.state) ? runningTool.state : {};
+    const input = isRec(state.input) ? state.input : {};
+    const time = isRec(runningTool.time) ? runningTool.time : {};
+    const tool = stringOf(runningTool.name) || stringOf(runningTool.tool) || "tool";
+    const title = liveTitle(input, ctx.cwd);
+    const since = numberOf(time.ran) ?? numberOf(time.created) ?? now;
+    return title ? { phase: "tool", tool, title, since } : { phase: "tool", tool, since };
+  }
+
+  const type = stringOf(message.type);
+  const time = isRec(message.time) ? message.time : {};
+
+  // A step that already carries `finish` is done; nothing is live even if a
+  // part is missing its own end time.
+  if (type === "assistant" && message.finish !== undefined) return null;
+
+  if (openReasoning) {
+    const partTime = isRec(openReasoning.time) ? openReasoning.time : {};
+    return {
+      phase: "thinking",
+      since: numberOf(partTime.created) ?? numberOf(partTime.start) ?? numberOf(time.created) ?? now,
+    };
+  }
+  // A user message that the model has not answered yet, or an assistant step
+  // with no part so far, is the model reading the prompt.
+  if (type === "user") return { phase: "thinking", since: numberOf(time.created) ?? now };
+  if (type === "assistant" && message.finish === undefined) {
+    return { phase: "thinking", since: numberOf(time.created) ?? now };
+  }
+  return null;
+}
+
+function activeSessions(raw: unknown): Set<string> {
+  const sessions = new Set<string>();
+  if (!isRec(raw) || !isRec(raw.data)) return sessions;
+  for (const key of Object.keys(raw.data)) if (key.startsWith("ses")) sessions.add(key);
+  return sessions;
 }
 
 function sameGo(a: OpencodeGoUsage, b: OpencodeGoUsage): boolean {
@@ -255,6 +393,7 @@ export function createServiceStub(): ServiceProvider {
     }),
     usage: () => null,
     context: () => undefined,
+    live: () => null,
     notifyBuilders: () => {},
     subscribe: () => () => {},
     start: async () => {},
@@ -281,6 +420,7 @@ export function createServiceManager(options: ServiceManagerOptions = {}): Servi
   let usage: OpencodeGoUsage | null = null;
   let builders: ServiceBuilder[] = [];
   const contexts = new Map<string, BuilderContext>();
+  const lives = new Map<string, BuilderLive>();
   const listeners = new Set<() => void>();
 
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -427,6 +567,69 @@ export function createServiceManager(options: ServiceManagerOptions = {}): Servi
     return changed;
   }
 
+  // Live status for running builders only. A stopped builder's entry is
+  // dropped, so the UI never shows a stale "Waiting for output" on a task that
+  // already ended. The same phase polled twice keeps its `since`, so the store
+  // sees no change and emits no builder event.
+  async function pollLive(now: number): Promise<boolean> {
+    const running: (ServiceBuilder & { session: string })[] = [];
+    for (const builder of builders) {
+      if (builder.state === "running" && builder.session) {
+        running.push({ ...builder, session: builder.session });
+      }
+    }
+    const wanted = new Set(running.map((builder) => builder.session));
+    let changed = false;
+    for (const session of [...lives.keys()]) {
+      if (!wanted.has(session)) {
+        lives.delete(session);
+        changed = true;
+      }
+    }
+    if (!running.length || state !== "running") return changed;
+
+    // The active list is an optimisation: if it cannot be read, a running
+    // builder is assumed active (a brief false "Thinking" is better than a
+    // builder that looks stuck).
+    let active: Set<string> | null = null;
+    try {
+      active = activeSessions(await http("/api/session/active"));
+    } catch {
+      active = null;
+    }
+
+    for (const builder of running) {
+      let raw: unknown;
+      try {
+        raw = await http(
+          `/api/session/${encodeURIComponent(builder.session)}/message?limit=1&order=desc`,
+        );
+      } catch {
+        continue;
+      }
+      const next = parseLive(raw, active === null || active.has(builder.session), { cwd: builder.cwd }, now);
+      const previous = lives.get(builder.session) ?? null;
+      if (next === null) {
+        if (previous !== null) {
+          lives.delete(builder.session);
+          changed = true;
+        }
+        continue;
+      }
+      if (
+        !previous ||
+        previous.phase !== next.phase ||
+        previous.tool !== next.tool ||
+        previous.title !== next.title ||
+        previous.since !== next.since
+      ) {
+        lives.set(builder.session, next);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   async function tick(force = false): Promise<void> {
     if (ticking) return;
     ticking = true;
@@ -488,6 +691,8 @@ export function createServiceManager(options: ServiceManagerOptions = {}): Servi
         changed = true;
       }
 
+      if (await pollLive(now)) changed = true;
+
       if (changed) notify();
     } finally {
       ticking = false;
@@ -499,7 +704,7 @@ export function createServiceManager(options: ServiceManagerOptions = {}): Servi
     if (timers && timer === null) {
       timer = setInterval(() => {
         void tick();
-      }, CONTEXT_EVERY_MS);
+      }, LIVE_EVERY_MS);
       timer.unref?.();
     }
     lastStatusAt = clock();
@@ -539,9 +744,21 @@ export function createServiceManager(options: ServiceManagerOptions = {}): Servi
       return contexts.get(session);
     },
 
+    live(session: string): BuilderLive | null {
+      return lives.get(session) ?? null;
+    },
+
     notifyBuilders(list: ServiceBuilder[]): void {
       const hadActive = hasActive();
       builders = list.slice();
+      // A builder that stopped at this refresh must not keep a live entry: the
+      // store reads live() in the same build, before this list arrives.
+      const runningSessions = new Set(
+        builders.filter((builder) => builder.state === "running" && builder.session).map((builder) => builder.session),
+      );
+      for (const session of [...lives.keys()]) {
+        if (!runningSessions.has(session)) lives.delete(session);
+      }
       const active = hasActive();
       updateIdle(clock());
       if (timers && ((active && (state === "stopped" || state === "unknown")) || (hadActive && !active))) {

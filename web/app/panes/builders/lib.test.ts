@@ -22,6 +22,7 @@ function makeBuilder(id: string, state: TaskState, overrides: Partial<Builder> =
     costUsd: 0,
     speed: { avgTokPerSec: null, recentTokPerSec: null },
     recent: [],
+    live: null,
     artifacts: [],
     ...overrides,
   };

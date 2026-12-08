@@ -39,6 +39,7 @@ function makeBuilder(input: MakeBuilder): Builder {
       recentTokPerSec: input.recentTokPerSec ?? null,
     },
     recent: [],
+    live: null,
     artifacts: [],
   };
 }

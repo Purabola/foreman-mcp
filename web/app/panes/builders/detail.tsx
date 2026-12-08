@@ -3,6 +3,7 @@ import type { FormEvent } from "react";
 import type {
   Action,
   Builder,
+  BuilderLive,
   Question,
   TaskDetail,
   TaskState,
@@ -17,7 +18,7 @@ import {
 } from "../../api.ts";
 import { buildHash, useRoute } from "../../router.ts";
 import { useStore } from "../../store.ts";
-import { ActionRow } from "../../ui/ActionRow.tsx";
+import { ActionRow, LiveStatusLine } from "../../ui/ActionRow.tsx";
 import { Button } from "../../ui/Button.tsx";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { Panel } from "../../ui/Panel.tsx";
@@ -503,7 +504,7 @@ export function BuilderDetail({ taskId }: BuilderDetailProps) {
 
       <div className="bd-columns">
         <Panel title="Timeline" count={actions.length} className="bd-timeline-panel">
-          <Timeline actions={actions} />
+          <Timeline actions={actions} live={builder.live} now={now} />
         </Panel>
 
         <div className="bd-side">
@@ -536,7 +537,15 @@ export function BuilderDetail({ taskId }: BuilderDetailProps) {
   );
 }
 
-function Timeline({ actions }: { actions: Action[] }) {
+function Timeline({
+  actions,
+  live,
+  now,
+}: {
+  actions: Action[];
+  live: BuilderLive | null;
+  now: number;
+}) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [stuck, setStuck] = useState(true);
 
@@ -545,7 +554,7 @@ function Timeline({ actions }: { actions: Action[] }) {
     const element = scrollRef.current;
     if (element === null || !stuck) return;
     element.scrollTop = element.scrollHeight;
-  }, [actions, stuck]);
+  }, [actions, live, stuck]);
 
   const onScroll = (): void => {
     const element = scrollRef.current;
@@ -562,7 +571,10 @@ function Timeline({ actions }: { actions: Action[] }) {
 
   if (actions.length === 0) {
     return (
-      <EmptyState title="No actions yet" body="Tool calls and messages appear here as they happen." />
+      <div className="bd-timeline">
+        <EmptyState title="No actions yet" body="Tool calls and messages appear here as they happen." />
+        {live !== null && <LiveStatusLine live={live} now={now} className="bd-live" />}
+      </div>
     );
   }
 
@@ -577,6 +589,7 @@ function Timeline({ actions }: { actions: Action[] }) {
             showActor
           />
         ))}
+        {live !== null && <LiveStatusLine live={live} now={now} className="bd-live" />}
       </div>
       {!stuck && (
         <Button size="sm" className="bd-jump" onClick={jump}>

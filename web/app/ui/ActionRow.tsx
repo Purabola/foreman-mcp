@@ -1,5 +1,5 @@
-import { useState } from "react";
-import type { Action, ActionKind, Actor } from "../../shared/types.ts";
+import { useEffect, useState } from "react";
+import type { Action, ActionKind, Actor, BuilderLive } from "../../shared/types.ts";
 import type { TagTone } from "./Tag.tsx";
 import { Tag } from "./Tag.tsx";
 import { StatusDot } from "./StatusDot.tsx";
@@ -87,6 +87,56 @@ function formatDuration(ms: number): string {
   return `${Math.floor(total / 60)}m ${two(total % 60)}s`;
 }
 
+/** Whole seconds for a never-ending thought/live counter. */
+function formatElapsed(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${two(seconds % 60)}s`;
+  return `${Math.floor(minutes / 60)}h ${two(minutes % 60)}m`;
+}
+
+/** The one-line live status both the card and the detail show. */
+export function liveStatusText(live: BuilderLive, now: number): string {
+  const elapsed = formatElapsed(now - live.since);
+  if (live.phase === "thinking") return `Thinking · ${elapsed}`;
+  const tool = live.tool ?? "tool";
+  return live.title
+    ? `Waiting for output · ${tool} ${live.title} · ${elapsed}`
+    : `Waiting for output · ${tool} · ${elapsed}`;
+}
+
+export interface LiveStatusLineProps {
+  live: BuilderLive;
+  now: number;
+  className?: string;
+}
+
+/**
+ * The live line for a running builder: accent dot, then "Thinking · 4s" or
+ * "Waiting for output · shell npm test · 12s". `now` comes from the caller's
+ * one-second clock; the server sends `since` only when the phase changes.
+ */
+export function LiveStatusLine({ live, now, className }: LiveStatusLineProps) {
+  return (
+    <div className={`live-line${className ? ` ${className}` : ""}`}>
+      <StatusDot status="running" label="live" />
+      <span className="live-line-text">{liveStatusText(live, now)}</span>
+    </div>
+  );
+}
+
+/** A one-second clock, running only while `active` is true. */
+export function useLiveNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
 function clipOutput(text: string, maxLines: number): { visible: string; hidden: string } {
   const lines = text.split(/\r?\n/);
   if (lines.length <= maxLines) return { visible: text, hidden: "" };
@@ -105,6 +155,48 @@ export function ActionRow({ action, maxLines = 2, showActor = false }: ActionRow
   const output = action.output;
   const clip = output !== undefined ? clipOutput(output, maxLines) : { visible: "", hidden: "" };
   const canExpand = clip.hidden.length > 0;
+
+  // A finished reasoning part: a collapsed "Thought for 7s" row, expandable
+  // when the model left text. An empty thought has no expander at all.
+  if (action.kind === "thinking" && action.durationMs !== undefined) {
+    const label = `Thought for ${formatElapsed(action.durationMs)}`;
+    const body = output !== undefined && output.length > 0 ? output : null;
+    const head = (
+      <>
+        <StatusDot status={action.status} />
+        <Tag tone={ACTION_TONES.thinking}>{ACTION_TAGS.thinking}</Tag>
+        <span className="action-title" title={label}>
+          {label}
+        </span>
+        {showActor && <Tag tone="neutral">{actorLabel(action.actor)}</Tag>}
+        <span className="action-meta">
+          <time className="action-time" dateTime={new Date(action.at).toISOString()}>
+            {formatTime(action.at)}
+          </time>
+          {body !== null && (
+            <span className="action-thought-toggle">{expanded ? "hide" : "show"}</span>
+          )}
+        </span>
+      </>
+    );
+    return (
+      <div className="action-row is-thinking is-thought">
+        {body !== null ? (
+          <button
+            type="button"
+            className="action-head action-thought-head"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            {head}
+          </button>
+        ) : (
+          <div className="action-head">{head}</div>
+        )}
+        {body !== null && expanded && <div className="action-thought-text">{body}</div>}
+      </div>
+    );
+  }
 
   return (
     <div className={`action-row${action.kind === "thinking" ? " is-thinking" : ""}`}>

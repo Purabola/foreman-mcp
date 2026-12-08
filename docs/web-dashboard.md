@@ -86,6 +86,52 @@ the one origin the server accepts from the dev server.
 whole shell with sample data and no server. `#/gallery` shows every primitive
 with sample props (dev only).
 
+## Live builder status: thinking and waiting for output
+
+`opencode run --format json` writes a tool event to `events.jsonl` only after
+the tool has finished. A builder running a five-minute test command therefore
+looks stuck in the transcript until the command returns. The builder view fills
+that gap from the OpenCode background service (the one `services.ts` already
+manages), so the timeline can end with a live line:
+
+```
+Thinking · 4s
+Waiting for output · shell npm test · 12s
+```
+
+What the service offers (probed against the running service, `GET /openapi.json`
+lists the routes):
+
+- `GET /api/session/{sessionID}/message?limit=1&order=desc` returns
+  `{ data: [newest message] }` (about 2 KB). Its `content` parts carry the live
+  picture: a tool part has `name`, `state.status` (`running` while it executes)
+  and `time.ran`; a reasoning part has `time.created` and no `time.completed`
+  while the model is thinking. A newer assistant message with no parts yet, or
+  a user message the model has not answered, is also thinking.
+- `GET /api/session/active` returns `{ data: { "ses_...": { type: "running" } } }`
+  for sessions whose agent is running right now.
+- `GET /api/event` is an SSE stream and works, but it did **not** deliver
+  `session.tool.*` / `session.reasoning.*` events for a plain `opencode run`
+  session: only `server.connected` and events from other locations arrived. So
+  live status polls instead: every 2 s, only while a builder is running, and
+  never for builders that stopped. The service manager drops the entry when the
+  builder ends.
+
+The parsed value is `Builder.live` (`BuilderLive` in `shared/types.ts`): a phase
+(`thinking` or `tool`), the tool name and short command/path, and `since`. The
+server sends a new builder event only when the phase, tool or title changes, so
+the poll is not a stream of events. The browser counts the seconds itself from
+`since` and stops when the builder stops.
+
+Reasoning text needs a flag: `runBuilder` in `src/core.js` passes `--thinking`,
+which makes `opencode run --format json` write `reasoning` parts with `text`
+and `time.start`/`time.end`. `parse/opencode.ts` turns each finished part into a
+`thinking` Action with a `durationMs` and the full reasoning text as output.
+The UI shows it collapsed as `Thought for 7s`; the row is the expander
+(`<button aria-expanded>`), and the text appears below in a readable, scrolling
+block. An empty reasoning part (the model reports thinking time but no text)
+still shows `Thought for 7s`, with no expander.
+
 ## Tests
 
 ```
