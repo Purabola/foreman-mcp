@@ -25,6 +25,10 @@ recordArgs();
 const resumeAt = argv.indexOf("--resume");
 const resumeId = resumeAt >= 0 ? argv[resumeAt + 1] : null;
 const sessionId = resumeId ?? process.env.FAKE_CLAUDE_SESSION ?? "fake-session-1";
+const modeAt = argv.indexOf("--permission-mode");
+const permissionMode = modeAt >= 0 ? argv[modeAt + 1] : "default";
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const send = (line) => {
   process.stdout.write(JSON.stringify(line) + "\n");
@@ -35,6 +39,7 @@ send({
   subtype: "init",
   session_id: sessionId,
   model: "claude-opus-5-5",
+  permissionMode,
   skills: ["foreman", "antialgorithm", "antislop-design", "ste80-humanizer"],
   mcp_servers: [
     { name: "foreman", status: "connected", source: "dynamic" },
@@ -67,7 +72,7 @@ const usage = (input, output, cacheRead, cacheWrite) => ({
 });
 
 function delta(text) {
-  send({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } } });
+  send({ type: "stream_event", event: { type: "content_block_delta", index: 1, delta: { type: "text_delta", text } } });
 }
 
 function messageStart(id) {
@@ -88,6 +93,10 @@ function assistant(id, content, tokens) {
 
 function textBlock(text) {
   return { type: "text", text };
+}
+
+function thinkingBlock(thinking) {
+  return { type: "thinking", thinking, signature: "fake-signature" };
 }
 
 function waitForPermission() {
@@ -117,9 +126,25 @@ async function runTurn(text, images) {
   const heard = images > 0 ? `${text} (+${images} image${images === 1 ? "" : "s"})` : text;
   const reply = `Fake Opus heard you: ${heard}`;
   messageStart(`msg_${turn}_1`);
+  // A thinking block, as --thinking-display summarized streams it: the summary
+  // text arrives as thinking_delta, and the block edges give the duration.
+  send({
+    type: "stream_event",
+    event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+  });
+  send({
+    type: "stream_event",
+    event: {
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "thinking_delta", thinking: "Fake thinking summary." },
+    },
+  });
+  await sleep(30);
+  send({ type: "stream_event", event: { type: "content_block_stop", index: 0 } });
   delta("Fake Opus ");
   delta(`heard you: ${heard}`);
-  assistant(`msg_${turn}_1`, [textBlock(reply)], usage(100, 12, 1000, 40));
+  assistant(`msg_${turn}_1`, [thinkingBlock("Fake thinking summary."), textBlock(reply)], usage(100, 12, 1000, 40));
   messageStop();
 
   let finalText = "Done.";

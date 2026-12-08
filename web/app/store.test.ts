@@ -120,6 +120,8 @@ function makeOpus(overrides: Partial<OpusState> = {}): OpusState {
     sessionId: "session-1",
     processAlive: false,
     effort: "high",
+    permissionMode: "auto",
+    live: null,
     context: null,
     phase: "idle",
     since: 1000,

@@ -94,6 +94,11 @@ export function ContextPanel({ opus }: ContextPanelProps) {
         <dt>Effort</dt>
         <dd className="opus-context-mono">{opus?.effort ?? "—"}</dd>
 
+        <dt>Permissions</dt>
+        <dd className="opus-context-mono">
+          {opus === undefined ? "—" : opus.permissionMode === "manual" ? "Ask" : "Auto"}
+        </dd>
+
         <dt>Process</dt>
         <dd>
           {opus?.processAlive === true ? (

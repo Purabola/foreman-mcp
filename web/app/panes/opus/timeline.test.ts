@@ -45,6 +45,17 @@ describe("groupTimeline", () => {
     ]);
     expect(blocks.map((block) => block.kind)).toEqual(["you", "opus"]);
   });
+
+  it("gives a finished thought its own block instead of hiding it in a tool group", () => {
+    const blocks = groupTimeline([
+      action("t1", { kind: "command", title: "npm test" }),
+      action("th", { kind: "thinking", title: "Tests look green.", durationMs: 7000 }),
+      action("t2", { kind: "command", title: "npx tsc" }),
+    ]);
+    expect(blocks.map((block) => block.kind)).toEqual(["tools", "thought", "tools"]);
+    const thought = blocks[1];
+    expect(thought?.kind === "thought" ? thought.action.id : "").toBe("th");
+  });
 });
 
 describe("mergeActions", () => {

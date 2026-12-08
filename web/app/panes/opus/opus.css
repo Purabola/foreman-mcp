@@ -296,6 +296,17 @@
   overflow-y: auto;
 }
 
+/* A finished thought stands on its own between tool groups; the row itself is
+   ActionRow, so it keeps the transcript's "Thought for 7s" look. */
+.opus-thought {
+  min-width: 0;
+}
+
+/* The live line while Opus thinks or waits for a tool result. */
+.opus-live {
+  padding: 0 0 var(--sp-1);
+}
+
 /* A file dragged over the thread or the composer. */
 .opus-chat.is-drop-target {
   outline: 2px dashed var(--accent);

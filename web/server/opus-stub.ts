@@ -8,6 +8,7 @@
 import type {
   Attachment,
   OpusEffort,
+  OpusPermissionMode,
   OpusSessionInfo,
   OpusState,
   PermissionRequest,
@@ -22,6 +23,7 @@ import type {
 export interface OpusSettings {
   model?: string;
   effort?: OpusEffort;
+  permissionMode?: OpusPermissionMode;
 }
 
 export interface OpusProvider {
@@ -86,6 +88,8 @@ export function createOpusStub(): OpusProvider {
         contextTokens: null,
         processAlive: false,
         effort: "high",
+        permissionMode: "auto",
+        live: null,
         context: null,
       })),
     permissions: () => [],

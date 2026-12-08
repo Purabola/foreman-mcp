@@ -5,6 +5,7 @@ import type { Action, OpusPhase, OpusState } from "../../../shared/types.ts";
 export type TimelineBlock =
   | { kind: "you"; action: Action }
   | { kind: "opus"; action: Action }
+  | { kind: "thought"; action: Action }
   | { kind: "tools"; actions: Action[] };
 
 const RUNNING_PHASES: ReadonlySet<OpusPhase> = new Set([
@@ -57,6 +58,13 @@ export function groupTimeline(actions: Action[]): TimelineBlock[] {
   const blocks: TimelineBlock[] = [];
 
   for (const action of actions) {
+    // A finished thought stands on its own: inside a collapsed tool group the
+    // reasoning would stay invisible, which is the complaint this fixes.
+    if (action.kind === "thinking") {
+      blocks.push({ kind: "thought", action });
+      continue;
+    }
+
     const isConversation = action.kind === "message" || action.kind === "text";
     if (isConversation && (action.actor === "opus" || action.actor === "you")) {
       blocks.push({ kind: action.actor === "you" ? "you" : "opus", action });

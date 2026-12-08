@@ -111,6 +111,9 @@ test("an assistant message becomes text, thinking and tool actions", () => {
   assert.equal(thinking.id, "opus:s1:msg_011:1");
   assert.equal(thinking.kind, "thinking");
   assert.equal(thinking.title, "The project is small.");
+  assert.equal(thinking.output, "The project is small.");
+  // No thinkingTimes on this line: an old line has no duration.
+  assert.equal(thinking.durationMs, undefined);
 
   // A tool_use block with an id uses that id.
   const command = p.actions[2];
@@ -118,6 +121,35 @@ test("an assistant message becomes text, thinking and tool actions", () => {
   assert.equal(command.kind, "command");
   assert.equal(command.title, "git status --short");
   assert.equal(command.status, "running");
+});
+
+test("thinking times on the assistant line give the thought its duration", () => {
+  const timed = { ...assistant, thinkingTimes: [{ index: 1, start: 9000, end: 16000 }] };
+  const thinking = find(parse([init, timed]).actions, "thinking");
+  assert.equal(thinking.durationMs, 7000);
+  assert.equal(thinking.output, "The project is small.");
+});
+
+test("an empty thinking block is kept only when it has a duration", () => {
+  const empty = {
+    ...assistant,
+    message: { ...assistant.message, content: [{ type: "thinking", thinking: "", signature: "sig" }] },
+    thinkingTimes: [{ index: 0, start: 1000, end: 4000 }],
+  };
+  const actions = parse([init, empty]).actions;
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].kind, "thinking");
+  assert.equal(actions[0].durationMs, 3000);
+  assert.equal(actions[0].output, undefined);
+  assert.equal(actions[0].title, "thinking");
+});
+
+test("an old thinking block with no text and no time is left out", () => {
+  const old = {
+    ...assistant,
+    message: { ...assistant.message, content: [{ type: "thinking", thinking: "", signature: "sig" }] },
+  };
+  assert.equal(parse([init, old]).actions.length, 0);
 });
 
 test("a tool result closes the action and keeps the tail of its output", () => {
@@ -469,6 +501,18 @@ test("streamEventInfo finds text deltas and message edges", () => {
   assert.deepEqual(
     streamEventInfo({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta" } } }),
     { kind: "delta" },
+  );
+  // The manager times a thinking block from its edges.
+  assert.deepEqual(
+    streamEventInfo({
+      type: "stream_event",
+      event: { type: "content_block_start", index: 1, content_block: { type: "thinking", thinking: "" } },
+    }),
+    { kind: "block_start", index: 1, blockType: "thinking" },
+  );
+  assert.deepEqual(
+    streamEventInfo({ type: "stream_event", event: { type: "content_block_stop", index: 1 } }),
+    { kind: "block_stop", index: 1 },
   );
   assert.equal(streamEventInfo({ type: "assistant" }), null);
   assert.equal(streamEventInfo(null), null);

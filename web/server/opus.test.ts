@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Action, Attachment, OpusEffort, OpusState, ServerEvent } from "../shared/types.ts";
+import type { Action, Attachment, OpusEffort, OpusPermissionMode, OpusState, ServerEvent } from "../shared/types.ts";
 import { createOpusManager, idleMsFrom, skillsFromEnv } from "./opus.ts";
 import type { OpusManager } from "./opus.ts";
 import { notificationsEnabled } from "./notify.ts";
@@ -172,6 +172,7 @@ test("send starts Claude Code and streams a whole turn", async () => {
     assert.equal(state.sessionId, "fake-session-1");
     assert.equal(state.phase, "idle");
     assert.equal(state.model, "claude-opus-5-5");
+    assert.equal(state.permissionMode, "auto");
 
     const mine = actionsOf(f.events).filter((action) => action.actor === "you");
     assert.equal(mine.length, 1);
@@ -207,6 +208,9 @@ test("the spawned command carries the tested flags and the project root", async 
     for (const flag of ["-p", "--input-format", "--output-format", "--include-partial-messages", "--permission-prompt-tool"]) {
       assert.ok(argv.includes(flag), `${flag} is passed`);
     }
+    // Thinking summaries and auto permissions are on by default.
+    assert.equal(argv[argv.indexOf("--thinking-display") + 1], "summarized");
+    assert.equal(argv[argv.indexOf("--permission-mode") + 1], "auto");
     assert.ok(argv.includes("--append-system-prompt"));
     assert.ok(argv.includes("--disallowedTools"));
     assert.match(argv.join(" "), /AskUserQuestion/);
@@ -219,6 +223,35 @@ test("the spawned command carries the tested flags and the project root", async 
     assert.ok(!/Bash\(find/.test(allowed), `find is not pre-allowed (${allowed})`);
     // First process of a new session: no --resume.
     assert.ok(!argv.includes("--resume"));
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("live phases follow a thinking block and a tool call, then clear", async () => {
+  const f = fixture();
+  try {
+    await f.manager.send(KEY, "check the tool please");
+    await until(() => phaseOf(f.manager) === "idle", "the turn to end");
+
+    const lives = f.events.flatMap((event) => (event.type === "opus" ? [event.data.live] : []));
+    const thinking = lives.filter((live) => live?.phase === "thinking");
+    assert.ok(thinking.length > 0, "a live thinking phase was sent");
+    assert.equal(typeof thinking[0]?.since, "number");
+    assert.ok(
+      lives.some(
+        (live) => live?.phase === "tool" && live.tool === "Bash" && live.title === "git status --short",
+      ),
+      "a live tool phase with the command was sent",
+    );
+    // The turn ended: nothing is live any more.
+    assert.equal(f.manager.states([KEY])[0].live, null);
+
+    // And the finished thought kept its text and its measured duration.
+    const thought = f.manager.actions({ project: KEY, kind: "thinking" })[0];
+    assert.ok(thought, "a thinking action");
+    assert.equal(thought.output, "Fake thinking summary.");
+    assert.ok((thought.durationMs ?? 0) >= 20, `duration ${String(thought.durationMs)}`);
   } finally {
     await f.dispose();
   }
@@ -705,15 +738,56 @@ test("a settings change mid-turn applies when the turn ends", async () => {
   }
 });
 
+test("a permission-mode change persists and restarts an idle process without the flag", async () => {
+  const f = fixture();
+  try {
+    await f.manager.send(KEY, "first");
+    await until(() => phaseOf(f.manager) === "idle", "the turn to end");
+
+    const message = await f.manager.setSettings(KEY, { permissionMode: "manual" });
+    assert.match(message, /permissions ask/);
+    assert.match(message, /next message resumes/);
+    await until(() => !f.manager.states([KEY])[0].processAlive, "the process to stop");
+    assert.equal(f.manager.states([KEY])[0].permissionMode, "manual");
+
+    await f.manager.send(KEY, "second");
+    await until(() => phaseOf(f.manager) === "idle", "the second turn");
+
+    const spawns = readJsonLines(f.argsFile);
+    assert.equal(spawns.length, 2);
+    const second = spawns[1].argv as string[];
+    // Manual is today's behaviour: no --permission-mode, and the two lists and
+    // the stdio prompt stay so an escalated tool still shows a card.
+    assert.ok(!second.includes("--permission-mode"));
+    assert.equal(second[second.indexOf("--permission-prompt-tool") + 1], "stdio");
+    assert.ok(second.includes("--disallowedTools"));
+    assert.ok(second.includes("--allowedTools"));
+    assert.equal(second[second.indexOf("--thinking-display") + 1], "summarized");
+    assert.equal(second[second.indexOf("--resume") + 1], "fake-session-1");
+
+    const saved = JSON.parse(fs.readFileSync(path.join(f.home, "opus", `${KEY}.json`), "utf8")) as {
+      permissionMode: string;
+    };
+    assert.equal(saved.permissionMode, "manual");
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("an unknown model, an unknown effort or an empty change is refused", async () => {
   const f = fixture();
   try {
     await assert.rejects(f.manager.setSettings(KEY, { model: "gpt-9" }), /unknown model gpt-9/);
     await assert.rejects(f.manager.setSettings(KEY, { effort: "extreme" as OpusEffort }), /unknown effort/);
-    await assert.rejects(f.manager.setSettings(KEY, {}), /model or effort is required/);
+    await assert.rejects(
+      f.manager.setSettings(KEY, { permissionMode: "yolo" as OpusPermissionMode }),
+      /unknown permission mode/,
+    );
+    await assert.rejects(f.manager.setSettings(KEY, {}), /model, effort or permissionMode is required/);
     const state = f.manager.states([KEY])[0];
     assert.equal(state.model, "claude-opus-5-5");
     assert.equal(state.effort, "high");
+    assert.equal(state.permissionMode, "auto");
   } finally {
     await f.dispose();
   }
