@@ -44,8 +44,10 @@ npm run web -- --no-open # serve only
 `src/web.js` builds `web/dist` when it is missing or older than a file under
 `web/app`, `web/shared` or `web/index.html`, installs `web/node_modules` when
 that is missing, then runs `node web/server/index.ts` in the foreground. It
-listens on 127.0.0.1:4319 unless `PORT` says otherwise. It never rebuilds for
-changes to `web/public` or `web/server`: hard-reload the browser for those.
+listens on 127.0.0.1:4319 unless `PORT` says otherwise. `web/server` runs from
+source, so server edits need no build. `web/public` is copied by the build, so
+after editing the manifest, the icons or `sw.js`, run `cd web && npm run build`
+once (or delete `web/dist`).
 
 Dev mode, two terminals:
 
