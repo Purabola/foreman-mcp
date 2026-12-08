@@ -288,11 +288,17 @@ function printSmokeReport({ run, init, rawDir }) {
   if (run.arm === "C" && connected.has("foreman")) failures.push("arm C has the foreman server, it must not");
   for (const skill of keptSkills) if (!init.skills.includes(skill)) failures.push(`skill ${skill} is missing`);
   const foremanTools = [...tools].filter((name) => name.startsWith("mcp__foreman__"));
+  // The subagent tool is "Task" on 2.1.330 and "Agent" elsewhere; either name
+  // counts as the same capability for both arms.
+  const subagent = A.hasSubagentTool(tools);
   if (run.arm === "F") {
-    for (const name of ["Edit", "Write", "Agent"]) if (tools.has(name)) failures.push(`arm F has the ${name} tool`);
+    for (const name of ["Edit", "Write", ...A.SUBAGENT_TOOLS]) {
+      if (tools.has(name)) failures.push(`arm F has the ${name} tool`);
+    }
     if (!foremanTools.length) failures.push("arm F has no mcp__foreman__ tool");
   } else {
-    for (const name of ["Edit", "Write", "Agent"]) if (!tools.has(name)) failures.push(`arm C has no ${name} tool`);
+    for (const name of ["Edit", "Write"]) if (!tools.has(name)) failures.push(`arm C has no ${name} tool`);
+    if (!subagent) failures.push("arm C has no subagent tool (Task or Agent)");
   }
 
   // The named checks the spec calls out, on one line, next to the full list.
@@ -308,8 +314,8 @@ function printSmokeReport({ run, init, rawDir }) {
   console.log(`  tools          ${init.tools.length ? init.tools.join(", ") : "(none)"}`);
   console.log(
     run.arm === "F"
-      ? `  tool checks    Edit ${has("Edit")}, Write ${has("Write")}, Agent ${has("Agent")}, mcp__foreman__* ${foremanTools.length ? "yes" : "no"}`
-      : `  tool checks    Edit ${has("Edit")}, Write ${has("Write")}, Agent ${has("Agent")}, foreman server ${connected.has("foreman") ? "present" : "absent"}`,
+      ? `  tool checks    Edit ${has("Edit")}, Write ${has("Write")}, subagent tool (Task/Agent) ${subagent ? "yes" : "no"}, mcp__foreman__* ${foremanTools.length ? "yes" : "no"}`
+      : `  tool checks    Edit ${has("Edit")}, Write ${has("Write")}, subagent tool (Task/Agent) ${subagent ? "yes" : "no"}, foreman server ${connected.has("foreman") ? "present" : "absent"}`,
   );
   console.log(`  raw            ${rawDir}`);
   console.log("");
