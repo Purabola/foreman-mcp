@@ -310,3 +310,95 @@ test("usage counts each step on the day it finished, not the day the task was cr
     fs.rmSync(other, { recursive: true, force: true });
   }
 });
+
+// A throwaway repo for the diff of a merged task: one commit on a task branch
+// merged with --no-ff, then unrelated work on the main line.
+function diffRepo(): { repo: string; base: string; mergeCommit: string } {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-diff-"));
+  const git = (...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@localhost", ...args], {
+      cwd: repo,
+      encoding: "utf8",
+    }).trim();
+  fs.writeFileSync(path.join(repo, "app.txt"), "one\n");
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+
+  git("checkout", "-q", "-b", "foreman/tdiff");
+  fs.writeFileSync(path.join(repo, "app.txt"), "one\ntwo\n");
+  git("add", "-A");
+  git("commit", "-qm", "the task's work");
+  git("checkout", "-q", "-");
+
+  git("merge", "--no-ff", "-q", "-m", "Merge foreman tdiff", "foreman/tdiff");
+  const mergeCommit = git("rev-parse", "HEAD");
+
+  // Later work on the main line, after the merge: a base...HEAD diff would
+  // wrongly include it.
+  fs.writeFileSync(path.join(repo, "later.txt"), "not the task\n");
+  git("add", "-A");
+  git("commit", "-qm", "later work");
+  // A real merge removes the task's branch and worktree.
+  git("branch", "-D", "foreman/tdiff");
+  return { repo, base, mergeCommit };
+}
+
+test("a merged task diffs its merge commit, after the branch is gone", () => {
+  const { repo, base, mergeCommit } = diffRepo();
+  const id = "tmerged";
+  const dir = path.join(home, "tasks", id);
+  fs.mkdirSync(dir, { recursive: true });
+  writeJson(path.join(dir, "meta.json"), {
+    id,
+    title: "Merged task",
+    mode: "build",
+    files: [],
+    project: repo,
+    depends_on: [],
+    created: new Date().toISOString(),
+    state: "merged",
+    cwd: repo,
+    branch: "foreman/tdiff",
+    base,
+    mergeCommit,
+  });
+
+  try {
+    const diff = store.taskDiff(id);
+    assert.ok(diff);
+    assert.deepEqual(diff.files.map((file) => file.path), ["app.txt"], "only the task's own change");
+    assert.equal(diff.files[0].additions, 1);
+    assert.equal(diff.files[0].deletions, 0);
+    assert.equal(diff.truncated, false);
+
+    // A merged task without a merge commit (written before the change) keeps
+    // the old branch diff.
+    const old = "toldmerged";
+    const oldDir = path.join(home, "tasks", old);
+    fs.mkdirSync(oldDir, { recursive: true });
+    writeJson(path.join(oldDir, "meta.json"), {
+      id: old,
+      title: "Old merged task",
+      mode: "build",
+      files: [],
+      project: repo,
+      depends_on: [],
+      created: new Date().toISOString(),
+      state: "merged",
+      cwd: repo,
+      branch: "foreman/tdiff",
+      base,
+    });
+    const fallback = store.taskDiff(old);
+    assert.ok(fallback);
+    // The branch is gone in this repo, so base...HEAD is what is left: that
+    // includes the later work, which is exactly the old behaviour.
+    assert.ok(fallback.files.some((file) => file.path === "later.txt"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(path.join(home, "tasks", "toldmerged"), { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

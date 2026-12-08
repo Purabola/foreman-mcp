@@ -71,7 +71,11 @@ function messageStop() {
 }
 
 function assistant(id, content, tokens) {
-  send({ type: "assistant", session_id: sessionId, message: { id, model: "claude-opus-5-5", role: "assistant", content, usage: tokens } });
+  send({
+    type: "assistant",
+    session_id: sessionId,
+    message: { id, model: "claude-opus-5-5", role: "assistant", content, usage: tokens, stop_reason: "tool_use" },
+  });
 }
 
 function textBlock(text) {

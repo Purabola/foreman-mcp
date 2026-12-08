@@ -48,6 +48,9 @@ const assistant = {
       cache_read_input_tokens: 19606,
       cache_creation_input_tokens: 19074,
     },
+    // A complete message, as the CLI sends it. Partial messages (streaming
+    // snapshots) have no stop_reason; their usage is a placeholder.
+    stop_reason: "tool_use",
   },
 };
 
@@ -231,7 +234,8 @@ test("the foreman tool kinds the spec names are all covered", () => {
 });
 
 test("usage is per assistant message and counted once", () => {
-  // The same message id twice (a replay) must not count twice.
+  // The same message id twice (a replay) must not count twice, and the turn's
+  // result line (output_tokens 6) is not added on top of the message (12).
   const p = parse([init, assistant, assistant, result]);
   assert.deepEqual(p.tokens, { input: 2, output: 12, reasoning: 0, cacheRead: 19606, cacheWrite: 19074 });
   assert.equal(p.samples.length, 1);
@@ -242,6 +246,76 @@ test("usage is per assistant message and counted once", () => {
   assert.equal(p.costUsd, 0.1566412);
   assert.equal(p.costs.length, 1);
   assert.equal(p.costs[0].at, 3000);
+});
+
+test("a partial message is not counted; its turn is counted from the result line", () => {
+  // Real shape of a streamed turn: the assistant line carries the partial
+  // message (no stop_reason, usage still the message_start placeholder) and the
+  // result line carries the turn's real usage.
+  const partial = {
+    type: "assistant",
+    t: 2000,
+    message: {
+      id: "msg_partial",
+      content: [{ type: "text", text: "I'm ready." }],
+      stop_reason: null,
+      usage: {
+        input_tokens: 2,
+        output_tokens: 1,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 40741,
+      },
+    },
+  };
+  const finished = {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    t: 3000,
+    result: "I'm ready.",
+    total_cost_usd: 0.32,
+    usage: {
+      input_tokens: 2,
+      output_tokens: 8,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 40741,
+      output_tokens_details: { thinking_tokens: 3 },
+    },
+  };
+
+  const p = parse([init, partial, finished]);
+  assert.deepEqual(p.tokens, { input: 2, output: 8, reasoning: 3, cacheRead: 0, cacheWrite: 40741 });
+  assert.equal(p.samples.length, 1, "one sample for the turn");
+  assert.equal(p.samples[0].at, 3000);
+  assert.equal(p.contextTokens, 2 + 0 + 40741);
+  assert.ok(p.actions.some((a) => a.kind === "message" && a.title === "I'm ready."), "the text still shows");
+});
+
+test("each turn counts once: a complete message, otherwise its result line", () => {
+  const partial = (id: string) => ({
+    type: "assistant",
+    t: 5000,
+    message: {
+      id,
+      content: [{ type: "text", text: "second turn" }],
+      stop_reason: null,
+      usage: { input_tokens: 2, output_tokens: 1 },
+    },
+  });
+  const secondResult = {
+    type: "result",
+    subtype: "success",
+    t: 6000,
+    result: "second turn",
+    total_cost_usd: 0.01,
+    usage: { input_tokens: 2, output_tokens: 5, cache_creation_input_tokens: 10 },
+  };
+  const p = parse([init, assistant, result, partial("msg_p2"), secondResult]);
+  // Turn one from its complete message, turn two from its result line.
+  assert.deepEqual(p.tokens, { input: 4, output: 17, reasoning: 0, cacheRead: 19606, cacheWrite: 19084 });
+  assert.equal(p.samples.length, 2);
+  assert.equal(p.samples[1].at, 6000);
+  assert.equal(p.contextTokens, 2 + 10, "the last complete call is turn two");
 });
 
 test("generation time comes from the tStart the manager stamps", () => {

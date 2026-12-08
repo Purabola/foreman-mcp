@@ -99,6 +99,34 @@ function pathOf(input: Rec): string {
   return str(input.path) || str(input.filePath) || str(input.file_path) || str(input.file) || str(input.filename);
 }
 
+// Builders often prefix every command with `cd /abs/worktree && ` because the
+// shell tool starts in the worktree anyway. That prefix is noise in the title
+// once the path is this task's own worktree (or a folder inside it).
+const CD_PREFIX = /^cd\s+(?:"([^"]*)"|'([^']*)'|(\S+))\s*(?:&&|;)\s*/;
+
+function isInWorktree(target: string, task: string, cwd?: string): boolean {
+  const clean = target.replace(/\/+$/, "");
+  if (cwd) {
+    const root = cwd.replace(/\/+$/, "");
+    if (clean === root || clean.startsWith(root + "/")) return true;
+  }
+  const marker = `/.foreman/wt/${task}`;
+  const i = clean.indexOf(marker);
+  if (i < 0) return false;
+  const end = i + marker.length;
+  return clean.length === end || clean[end] === "/";
+}
+
+// The command as shown in a title: one `cd <own worktree> &&` prefix removed.
+function withoutWorktreeCd(command: string, task: string, cwd?: string): string {
+  const match = CD_PREFIX.exec(command);
+  if (!match) return command;
+  const target = match[1] ?? match[2] ?? match[3] ?? "";
+  const rest = command.slice(match[0].length);
+  if (!rest.trim() || !isInWorktree(target, task, cwd)) return command;
+  return rest;
+}
+
 function statusOf(raw: string): ActionStatus {
   switch (raw) {
     case "error":
@@ -154,7 +182,7 @@ interface ToolBits {
   output?: string;
 }
 
-function classifyTool(tool: string, input: Rec, state: Rec, task: string): ToolBits {
+function classifyTool(tool: string, input: Rec, state: Rec, task: string, cwd?: string): ToolBits {
   const name = bareName(tool);
   const rawOutput = str(state.output);
   const path = pathOf(input);
@@ -167,9 +195,16 @@ function classifyTool(tool: string, input: Rec, state: Rec, task: string): ToolB
   }
 
   if (SHELL_TOOLS.has(name)) {
-    const command = str(input.command) || str(input.cmd) || str(input.code) || str(input.script);
-    const title = command ? clip(command.trim().split("\n")[0].trim(), TITLE_MAX) : tool;
-    return { kind: "command", title: title || tool, output: rawOutput ? tailLines(rawOutput) : undefined };
+    const command = (str(input.command) || str(input.cmd) || str(input.code) || str(input.script)).trim();
+    if (!command) return { kind: "command", title: tool, output: rawOutput ? tailLines(rawOutput) : undefined };
+    const shown = withoutWorktreeCd(command, task, cwd);
+    const title = firstLine(shown) || tool;
+    let output: string | undefined;
+    if (rawOutput.trim()) output = tailLines(rawOutput);
+    // The dropped `cd` prefix still matters for what ran: keep the whole
+    // command as the output when there is nothing else to show.
+    else if (shown !== command) output = `$ ${tailLines(command)}`;
+    return { kind: "command", title, output };
   }
 
   if (READ_TOOLS.has(name)) {
@@ -220,7 +255,7 @@ function textAction(
   return action;
 }
 
-export function parseOpencode(raw: string, ctx: { task: string; project: ProjectKey }): OpencodeParse {
+export function parseOpencode(raw: string, ctx: { task: string; project: ProjectKey; cwd?: string }): OpencodeParse {
   const tokens: Tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
   const outputSamples: { at: number; output: number }[] = [];
   const steps: { at: number; tokens: Tokens; costUsd: number }[] = [];
@@ -306,7 +341,7 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
       if (!tool || isForemanTool(tool)) continue; // the foreman log covers these
       const state = isRec(part.state) ? part.state : {};
       const input = isRec(state.input) ? state.input : {};
-      const bits = classifyTool(tool, input, state, ctx.task);
+      const bits = classifyTool(tool, input, state, ctx.task, ctx.cwd);
       const id = str(part.id) || str(part.callID) || str(part.partID) || `tool:${index}`;
       const action: Action = {
         id,
