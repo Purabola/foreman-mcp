@@ -22,7 +22,7 @@ import { TalkPane } from "./panes/talk/index.tsx";
 import { DiffsPane } from "./panes/diffs/index.tsx";
 import { UsagePane } from "./panes/usage/index.tsx";
 import { Gallery } from "./dev/Gallery.tsx";
-import type { ActionStatus } from "../shared/types.ts";
+import type { ActionStatus, Project } from "../shared/types.ts";
 
 interface NavItem {
   pane: Pane;
@@ -45,6 +45,17 @@ function formatCost(usd: number): string {
 
 function formatRate(tokPerSec: number): string {
   return `${tokPerSec.toFixed(1)} tok/s`;
+}
+
+/** The project with the newest lastActivityAt, for when the URL names none. */
+function newestProject(projects: Project[]): Project | undefined {
+  let newest: Project | undefined;
+  for (const project of projects) {
+    if (newest === undefined || (project.lastActivityAt ?? 0) > (newest.lastActivityAt ?? 0)) {
+      newest = project;
+    }
+  }
+  return newest;
 }
 
 function renderRoute(route: Route): ReactNode {
@@ -88,26 +99,26 @@ export function App() {
   const permissions = snapshot?.permissions ?? [];
 
   const routedKey = route.kind === "pane" || route.kind === "builder" ? route.project : null;
+  const newest = newestProject(projects);
   const activeProject =
-    routedKey !== null && projects.some((project) => project.key === routedKey)
-      ? projects.find((project) => project.key === routedKey)
-      : projects[0];
+    (routedKey === null ? undefined : projects.find((project) => project.key === routedKey)) ??
+    newest;
   const activeKey = activeProject?.key ?? null;
 
   const currentPane: Pane =
     route.kind === "pane" ? route.pane : route.kind === "builder" ? "builders" : "dashboard";
 
-  // Land on the first project's dashboard when the hash names no project.
+  // Land on the most recently active project's dashboard when the hash names none.
   useEffect(() => {
     if (route.kind === "gallery") return;
-    if (projects.length === 0) return;
+    if (newest === undefined) return;
     if (route.project !== null && projects.some((project) => project.key === route.project)) return;
     window.location.hash = buildHash({
       kind: "pane",
-      project: projects[0].key,
+      project: newest.key,
       pane: currentPane,
     });
-  }, [route, projects, currentPane]);
+  }, [route, projects, newest, currentPane]);
 
   const needsYouTotal = questions.filter((q) => q.answer === undefined).length + permissions.length;
 
