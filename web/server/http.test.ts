@@ -8,7 +8,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import type { Action, OpusSessionInfo, Project, Snapshot, TaskDetail } from "../shared/types.ts";
+import type { Action, Attachment, OpusSessionInfo, Project, Snapshot, TaskDetail } from "../shared/types.ts";
 import type { OpusProvider } from "./opus-stub.ts";
 import { zeroOpusUsage } from "./opus-stub.ts";
 
@@ -78,7 +78,8 @@ writeJson(path.join(taskDir, "done.json"), {
 
 // A quiet provider: this file tests the HTTP surface, and no Claude Code
 // process may ever start from a test.
-const sent: string[] = [];
+const sent: { project: string; text: string; attachments: Attachment[] }[] = [];
+const settingsChanges: { project: string; settings: { model?: string; effort?: string } }[] = [];
 
 function fakeOpus(): OpusProvider {
   return {
@@ -86,9 +87,13 @@ function fakeOpus(): OpusProvider {
     permissions: () => [],
     usage: zeroOpusUsage,
     sessions: (): OpusSessionInfo[] => [],
-    send: async (project, text) => {
-      sent.push(`${project}:${text}`);
+    send: async (project, text, attachments) => {
+      sent.push({ project, text, attachments: attachments ?? [] });
       return "Sent to Opus.";
+    },
+    setSettings: async (project, settings) => {
+      settingsChanges.push({ project, settings });
+      return "Saved. Your next message starts this session with a new model.";
     },
     newSession: async () => "New session.",
     interrupt: async () => "Interrupted.",
@@ -231,7 +236,11 @@ test("Opus endpoints reach the provider through the real API", async () => {
   });
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { ok: true, message: "Sent to Opus." });
-  assert.deepEqual(sent, [`${key}:hello`]);
+  assert.deepEqual(
+    sent.map((item) => `${item.project}:${item.text}`),
+    [`${key}:hello`],
+  );
+  assert.deepEqual(sent[0].attachments, []);
 
   const sessions = await fetch(`${server.url}/api/opus/${key}/sessions`);
   assert.equal(sessions.status, 200);
@@ -243,6 +252,116 @@ test("Opus endpoints reach the provider through the real API", async () => {
     body: JSON.stringify({ allow: true }),
   });
   assert.equal(unknown.status, 200);
+});
+
+test("POST /api/uploads stores the file and a message id resolves to it", async () => {
+  const png = Buffer.from("89504e470d0a1a0a0000000d4948445200000001", "hex");
+  const upload = await fetch(`${server.url}/api/uploads`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      project: key,
+      name: "../../Screen Shot.png",
+      type: "image/png",
+      data: png.toString("base64"),
+    }),
+  });
+  assert.equal(upload.status, 200);
+  const attachment = (await upload.json()) as Attachment;
+  assert.equal(attachment.isImage, true);
+  assert.equal(attachment.size, png.length);
+  assert.equal(attachment.type, "image/png");
+  // Path parts are stripped, the rest is a safe charset.
+  assert.equal(attachment.name, "Screen-Shot.png");
+  assert.equal(path.dirname(attachment.path), path.join(home, "attachments", key));
+  assert.ok(path.basename(attachment.path).startsWith(`${attachment.id}-`));
+  assert.deepEqual(fs.readFileSync(attachment.path), png);
+
+  const message = await fetch(`${server.url}/api/opus/${key}/message`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "look", attachments: [attachment.id] }),
+  });
+  assert.equal(message.status, 200);
+  const last = sent[sent.length - 1];
+  assert.equal(last.text, "look");
+  assert.equal(last.attachments.length, 1);
+  assert.equal(last.attachments[0].id, attachment.id);
+  assert.equal(last.attachments[0].path, attachment.path);
+
+  // The id belongs to one project: from another one it is unknown.
+  const elsewhere = await fetch(`${server.url}/api/opus/ffffffffffff/message`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "look", attachments: [attachment.id] }),
+  });
+  assert.equal(elsewhere.status, 400);
+  assert.match(((await elsewhere.json()) as { error: string }).error, /unknown attachment/);
+
+  const unknown = await fetch(`${server.url}/api/opus/${key}/message`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "look", attachments: ["nosuchid"] }),
+  });
+  assert.equal(unknown.status, 400);
+});
+
+test("the upload route takes more than the 1 MB API limit, and not more than 20 MB", async () => {
+  const big = Buffer.alloc(1536 * 1024, 0x41);
+  const upload = await fetch(`${server.url}/api/uploads`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ project: key, name: "big.pdf", type: "application/pdf", data: big.toString("base64") }),
+  });
+  assert.equal(upload.status, 200, "1.5 MB passes the route's own limit");
+  const attachment = (await upload.json()) as Attachment;
+  assert.equal(attachment.size, big.length);
+  assert.equal(attachment.isImage, false, "a pdf is not an image");
+
+  // A decoded payload over 20 MB is a 413 even when it fits the body limit.
+  const tooBig = Buffer.alloc(20 * 1024 * 1024 + 1, 0x41);
+  const refused = await fetch(`${server.url}/api/uploads`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ project: key, name: "huge.bin", type: "application/octet-stream", data: tooBig.toString("base64") }),
+  });
+  assert.equal(refused.status, 413);
+  assert.match(((await refused.json()) as { error: string }).error, /20 MB/);
+});
+
+test("POST /api/opus/:project/settings validates the model and the effort", async () => {
+  const ok = await fetch(`${server.url}/api/opus/${key}/settings`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "claude-opus-5-5", effort: "max" }),
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(settingsChanges.at(-1)?.project, key);
+  assert.deepEqual(settingsChanges.at(-1)?.settings, { model: "claude-opus-5-5", effort: "max" });
+
+  const badModel = await fetch(`${server.url}/api/opus/${key}/settings`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "gpt-9" }),
+  });
+  assert.equal(badModel.status, 400);
+  assert.match(((await badModel.json()) as { error: string }).error, /model must be one of/);
+
+  const badEffort = await fetch(`${server.url}/api/opus/${key}/settings`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ effort: "extreme" }),
+  });
+  assert.equal(badEffort.status, 400);
+  assert.match(((await badEffort.json()) as { error: string }).error, /effort must be one of/);
+
+  const empty = await fetch(`${server.url}/api/opus/${key}/settings`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  assert.equal(empty.status, 400);
+  assert.equal(settingsChanges.length, 1, "a rejected change never reaches the provider");
 });
 
 test("GET /api/tasks/:id returns the detail, unknown ids 404", async () => {

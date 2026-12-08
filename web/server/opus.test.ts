@@ -7,8 +7,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Action, OpusState, ServerEvent } from "../shared/types.ts";
-import { createOpusManager } from "./opus.ts";
+import type { Action, Attachment, OpusEffort, OpusState, ServerEvent } from "../shared/types.ts";
+import { createOpusManager, idleMsFrom, skillsFromEnv } from "./opus.ts";
 import type { OpusManager } from "./opus.ts";
 import { notificationsEnabled } from "./notify.ts";
 
@@ -18,6 +18,7 @@ const KEY = "abcdef123456";
 interface Fixture {
   home: string;
   root: string;
+  claudeHome: string;
   argsFile: string;
   logFile: string;
   events: ServerEvent[];
@@ -49,9 +50,56 @@ function readJsonLines(file: string): Record<string, unknown>[] {
   return lines;
 }
 
-function fixture(options: { home?: string; root?: string; idleMs?: number; session?: string } = {}): Fixture {
+function writeJson(file: string, value: unknown): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(value, null, 2));
+}
+
+// A stand-in home for claude's own config: two kept MCP servers and one to drop,
+// two enabled plugins, and the skills the slim launch has to turn off.
+function claudeFixtureHome(settings: Record<string, unknown> = {}): string {
+  const claudeHome = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-opus-claude-"));
+  writeJson(path.join(claudeHome, ".claude.json"), {
+    mcpServers: {
+      foreman: { command: "node", args: ["foreman.js"] },
+      "shared-memory": { command: "node", args: ["memory.js"] },
+      trawlmcp: { command: "npx", args: ["trawl"] },
+    },
+  });
+  writeJson(path.join(claudeHome, ".claude", "settings.json"), {
+    enabledPlugins: { "effortless@effortless": true, "trawl@trawlmcp": true },
+    ...settings,
+  });
+  for (const name of ["foreman", "grilling", "kicad-pcb"]) {
+    fs.mkdirSync(path.join(claudeHome, ".claude", "skills", name), { recursive: true });
+    fs.writeFileSync(path.join(claudeHome, ".claude", "skills", name, "SKILL.md"), `---\nname: ${name}\n---\n`);
+  }
+  // The claude.ai account bundle is never turned off by name: its skills answer
+  // to their bare name, and its plugins to "<name>@synced".
+  fs.mkdirSync(path.join(claudeHome, ".claude", "skills", "synced", "account", "morning"), { recursive: true });
+  const syncedPlugin = path.join(claudeHome, ".claude", "plugins", "synced", "account", "engineering");
+  fs.mkdirSync(path.join(syncedPlugin, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(
+    path.join(syncedPlugin, ".claude-plugin", "plugin.json"),
+    JSON.stringify({ name: "engineering", version: "1.2.0" }),
+  );
+  return claudeHome;
+}
+
+interface FixtureOptions {
+  home?: string;
+  root?: string;
+  idleMs?: number;
+  session?: string;
+  claudeHome?: string;
+  skills?: string[];
+  settings?: Record<string, unknown>;
+}
+
+function fixture(options: FixtureOptions = {}): Fixture {
   const home = options.home ?? fs.mkdtempSync(path.join(os.tmpdir(), "foreman-opus-home-"));
   const root = options.root ?? fs.mkdtempSync(path.join(os.tmpdir(), "foreman-opus-root-"));
+  const claudeHome = options.claudeHome ?? claudeFixtureHome(options.settings ?? {});
   const argsFile = path.join(home, "args.jsonl");
   const logFile = path.join(home, "stdin.jsonl");
   const events: ServerEvent[] = [];
@@ -60,7 +108,9 @@ function fixture(options: { home?: string; root?: string; idleMs?: number; sessi
     home,
     projectRoot: (project) => (project === KEY ? root : null),
     claudePath: fakeCli,
+    claudeHome,
     idleMs: options.idleMs ?? 0,
+    ...(options.skills === undefined ? {} : { skills: options.skills }),
     env: {
       FOREMAN_NOTIFY: "0",
       FAKE_CLAUDE_ARGS: argsFile,
@@ -79,6 +129,7 @@ function fixture(options: { home?: string; root?: string; idleMs?: number; sessi
   return {
     home,
     root,
+    claudeHome,
     argsFile,
     logFile,
     events,
@@ -89,6 +140,7 @@ function fixture(options: { home?: string; root?: string; idleMs?: number; sessi
       await stop();
       fs.rmSync(home, { recursive: true, force: true });
       fs.rmSync(root, { recursive: true, force: true });
+      if (options.claudeHome === undefined) fs.rmSync(claudeHome, { recursive: true, force: true });
     },
   };
 }
@@ -393,7 +445,8 @@ test("history, tokens and the session list survive a new manager", async () => {
       const mine = rebuilt.find((action) => action.actor === "you");
       assert.ok(mine);
       assert.equal(mine.title, "keep this");
-      assert.equal(mine.output, "with a second line");
+      // A message with no attachments has no output; the pane shows the title.
+      assert.equal(mine.output, undefined);
 
       const sessions = again.sessions(KEY);
       assert.equal(sessions.length, 1);
@@ -407,4 +460,372 @@ test("history, tokens and the session list survive a new manager", async () => {
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+test("the generated settings and MCP files keep four skills and two servers", async () => {
+  const f = fixture();
+  try {
+    await f.manager.send(KEY, "hello");
+    await until(() => phaseOf(f.manager) === "idle", "the turn to end");
+
+    const settings = JSON.parse(fs.readFileSync(path.join(f.home, "opus", "settings.json"), "utf8")) as {
+      disableBundledSkills: boolean;
+      enabledPlugins: Record<string, boolean>;
+      skillOverrides: Record<string, string>;
+      env: Record<string, string>;
+    };
+    assert.equal(settings.disableBundledSkills, true);
+    assert.deepEqual(settings.enabledPlugins, {
+      "effortless@effortless": false,
+      "trawl@trawlmcp": false,
+      // The account-synced plugin, named by its plugin.json.
+      "engineering@synced": false,
+    });
+    // The subscription wins over whatever the user's settings env says.
+    assert.deepEqual(settings.env, {
+      ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+      ANTHROPIC_API_KEY: "",
+      ANTHROPIC_AUTH_TOKEN: "",
+      ANTHROPIC_MODEL: "",
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "",
+    });
+    const off = Object.entries(settings.skillOverrides)
+      .filter(([, value]) => value === "off")
+      .map(([name]) => name)
+      .sort();
+    // Every skill folder except the keep list, the account bundle's skills, and
+    // the builtin plugin skills.
+    assert.deepEqual(off, ["design", "doctor", "grilling", "kicad-pcb", "morning", "plugin-authoring"]);
+    // Kept skills are not named.
+    assert.equal(settings.skillOverrides.foreman, undefined);
+    assert.equal(settings.skillOverrides.antialgorithm, undefined);
+
+    const mcp = JSON.parse(fs.readFileSync(path.join(f.home, "opus", "mcp.json"), "utf8")) as {
+      mcpServers: Record<string, unknown>;
+    };
+    assert.deepEqual(Object.keys(mcp.mcpServers).sort(), ["foreman", "shared-memory"]);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("the keep list comes from FOREMAN_OPUS_SKILLS and a skill list can be passed", async () => {
+  assert.deepEqual(skillsFromEnv({}), ["foreman", "antialgorithm", "antislop-design", "ste80-humanizer"]);
+  assert.deepEqual(skillsFromEnv({ FOREMAN_OPUS_SKILLS: "foreman, grilling" }), ["foreman", "grilling"]);
+  assert.deepEqual(skillsFromEnv({ FOREMAN_OPUS_SKILLS: "" }), []);
+
+  const f = fixture({ skills: ["foreman", "grilling"] });
+  try {
+    await f.manager.send(KEY, "hello");
+    await until(() => phaseOf(f.manager) === "idle", "the turn to end");
+    const settings = JSON.parse(fs.readFileSync(path.join(f.home, "opus", "settings.json"), "utf8")) as {
+      skillOverrides: Record<string, string>;
+    };
+    assert.equal(settings.skillOverrides.grilling, undefined);
+    assert.equal(settings.skillOverrides.foreman, undefined);
+    assert.equal(settings.skillOverrides["kicad-pcb"], "off");
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("the spawn carries the slim flags and no desktop plugin leak", async () => {
+  const leaked = process.env.CLAUDE_CODE_PLUGIN_DIRS;
+  const desktop = process.env.CLAUDE_CODE_DESKTOP_APP_VERSION;
+  const savedBase = process.env.ANTHROPIC_BASE_URL;
+  const savedModel = process.env.ANTHROPIC_MODEL;
+  process.env.CLAUDE_CODE_PLUGIN_DIRS = "/tmp/leaked-plugin";
+  process.env.CLAUDE_CODE_DESKTOP_APP_VERSION = "18.0";
+  // A parent routing Claude Code to a local model must not reach Opus.
+  process.env.ANTHROPIC_BASE_URL = "http://127.0.0.1:8102";
+  process.env.ANTHROPIC_MODEL = "qwen3.8-27b-4bit";
+  const f = fixture();
+  try {
+    await f.manager.send(KEY, "hello");
+    await until(() => phaseOf(f.manager) === "idle", "the turn to end");
+
+    const [spawn] = readJsonLines(f.argsFile);
+    const argv = spawn.argv as string[];
+    assert.equal(argv[argv.indexOf("--model") + 1], "claude-opus-5-5");
+    assert.equal(argv[argv.indexOf("--effort") + 1], "high");
+    assert.ok(argv.includes("--strict-mcp-config"));
+    assert.equal(argv[argv.indexOf("--mcp-config") + 1], path.join(f.home, "opus", "mcp.json"));
+    assert.equal(argv[argv.indexOf("--settings") + 1], path.join(f.home, "opus", "settings.json"));
+    assert.equal(argv[argv.indexOf("--add-dir") + 1], path.join(f.home, "attachments"));
+    // No --bare: the user's SessionStart and Stop hooks still run.
+    assert.ok(!argv.includes("--bare"));
+    const disallowed = String(argv[argv.indexOf("--disallowedTools") + 1]).split(",");
+    for (const tool of [
+      "Edit",
+      "Write",
+      "NotebookEdit",
+      "AskUserQuestion",
+      "Artifact",
+      "CronCreate",
+      "CronDelete",
+      "CronList",
+      "DesignSync",
+      "EnterWorktree",
+      "ExitWorktree",
+      "ListAgents",
+      "Monitor",
+      "PushNotification",
+      "RemoteTrigger",
+      "ReportFindings",
+      "ScheduleWakeup",
+      "SendMessage",
+      "Workflow",
+      "Task",
+      "TaskStop",
+      // The names 2.1.330 uses.
+      "TaskCreate",
+      "TaskGet",
+      "TaskList",
+      "TaskUpdate",
+      "EnterPlanMode",
+      "ExitPlanMode",
+      "SendToProject",
+      "SendToProjectContext",
+    ]) {
+      assert.ok(disallowed.includes(tool), `${tool} is disallowed`);
+    }
+    const allowed = String(argv[argv.indexOf("--allowedTools") + 1]);
+    assert.match(allowed, /mcp__foreman__\*/);
+    assert.match(allowed, /mcp__shared-memory__\*/);
+    for (const tool of ["Bash(", "Read", "Grep", "Glob", "WebSearch", "WebFetch", "Skill", "ToolSearch", "TodoWrite"]) {
+      assert.ok(allowed.includes(tool), `${tool} is allowed`);
+    }
+    assert.ok(allowed.includes(path.join(f.home, "attachments")));
+
+    const env = spawn.env as Record<string, string>;
+    assert.equal(env.CLAUDE_CODE_PLUGIN_DIRS, undefined);
+    assert.equal(env.CLAUDE_CODE_DESKTOP_APP_VERSION, undefined);
+    assert.ok(env.PATH, "PATH reaches the child");
+    assert.ok(env.HOME, "HOME reaches the child");
+    assert.equal(env.FAKE_CLAUDE_LOG, f.logFile);
+    // The subscription, not the local gateway the parent was pointed at.
+    assert.equal(env.ANTHROPIC_BASE_URL, "https://api.anthropic.com");
+    assert.equal(env.ANTHROPIC_MODEL, "");
+    assert.equal(env.ANTHROPIC_API_KEY, "");
+    assert.equal(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, "");
+  } finally {
+    if (leaked === undefined) delete process.env.CLAUDE_CODE_PLUGIN_DIRS;
+    else process.env.CLAUDE_CODE_PLUGIN_DIRS = leaked;
+    if (desktop === undefined) delete process.env.CLAUDE_CODE_DESKTOP_APP_VERSION;
+    else process.env.CLAUDE_CODE_DESKTOP_APP_VERSION = desktop;
+    if (savedBase === undefined) delete process.env.ANTHROPIC_BASE_URL;
+    else process.env.ANTHROPIC_BASE_URL = savedBase;
+    if (savedModel === undefined) delete process.env.ANTHROPIC_MODEL;
+    else process.env.ANTHROPIC_MODEL = savedModel;
+    await f.dispose();
+  }
+});
+
+test("a settings change while idle restarts the process and resumes with the new flags", async () => {
+  const f = fixture();
+  try {
+    await f.manager.send(KEY, "first");
+    await until(() => phaseOf(f.manager) === "idle", "the turn to end");
+
+    const message = await f.manager.setSettings(KEY, { model: "claude-sonnet-5-5", effort: "low" });
+    assert.match(message, /claude-sonnet-5-5 at low effort/);
+    assert.match(message, /next message resumes/);
+    await until(() => !f.manager.states([KEY])[0].processAlive, "the process to stop");
+    const state = f.manager.states([KEY])[0];
+    assert.equal(state.phase, "offline");
+    assert.equal(state.model, "claude-sonnet-5-5");
+    assert.equal(state.effort, "low");
+    assert.equal(state.sessionId, "fake-session-1");
+
+    await f.manager.send(KEY, "second");
+    await until(() => phaseOf(f.manager) === "idle", "the second turn");
+
+    const spawns = readJsonLines(f.argsFile);
+    assert.equal(spawns.length, 2);
+    const second = spawns[1].argv as string[];
+    assert.equal(second[second.indexOf("--model") + 1], "claude-sonnet-5-5");
+    assert.equal(second[second.indexOf("--effort") + 1], "low");
+    assert.equal(second[second.indexOf("--resume") + 1], "fake-session-1");
+    // The choice is kept for the next server start.
+    const saved = JSON.parse(fs.readFileSync(path.join(f.home, "opus", `${KEY}.json`), "utf8")) as {
+      model: string;
+      effort: string;
+    };
+    assert.equal(saved.model, "claude-sonnet-5-5");
+    assert.equal(saved.effort, "low");
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("a settings change mid-turn applies when the turn ends", async () => {
+  const f = fixture();
+  try {
+    await f.manager.send(KEY, "needs-permission now");
+    await until(() => f.manager.permissions().length === 1, "the permission request");
+
+    const message = await f.manager.setSettings(KEY, { effort: "max" });
+    assert.match(message, /after this turn/);
+    assert.equal(readJsonLines(f.argsFile).length, 1);
+    assert.equal(f.manager.states([KEY])[0].processAlive, true);
+
+    await f.manager.resolvePermission("req-perm-1", true);
+    await until(() => f.manager.states([KEY])[0].phase === "offline", "the restart after the turn");
+
+    await f.manager.send(KEY, "hello again");
+    await until(() => phaseOf(f.manager) === "idle", "the next turn");
+
+    const spawns = readJsonLines(f.argsFile);
+    assert.equal(spawns.length, 2);
+    const second = spawns[1].argv as string[];
+    assert.equal(second[second.indexOf("--effort") + 1], "max");
+    assert.equal(second[second.indexOf("--model") + 1], "claude-opus-5-5");
+    assert.equal(second[second.indexOf("--resume") + 1], "fake-session-1");
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("an unknown model, an unknown effort or an empty change is refused", async () => {
+  const f = fixture();
+  try {
+    await assert.rejects(f.manager.setSettings(KEY, { model: "gpt-9" }), /unknown model gpt-9/);
+    await assert.rejects(f.manager.setSettings(KEY, { effort: "extreme" as OpusEffort }), /unknown effort/);
+    await assert.rejects(f.manager.setSettings(KEY, {}), /model or effort is required/);
+    const state = f.manager.states([KEY])[0];
+    assert.equal(state.model, "claude-opus-5-5");
+    assert.equal(state.effort, "high");
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("attachments go to the CLI as image blocks and a text block with their paths", async () => {
+  const f = fixture();
+  try {
+    const dir = path.join(f.home, "attachments", KEY);
+    fs.mkdirSync(dir, { recursive: true });
+    const png = Buffer.from("89504e470d0a1a0a0000000d4948445200000001", "hex");
+    const imagePath = path.join(dir, "ab12cd-screen.png");
+    fs.writeFileSync(imagePath, png);
+    const pdfPath = path.join(dir, "ef34gh-notes.pdf");
+    fs.writeFileSync(pdfPath, "%PDF-1.7\n");
+    const attachments: Attachment[] = [
+      { id: "ab12cd", name: "screen.png", type: "image/png", size: png.length, path: imagePath, isImage: true },
+      { id: "ef34gh", name: "notes.pdf", type: "application/pdf", size: 10, path: pdfPath, isImage: false },
+    ];
+
+    await f.manager.send(KEY, "look at this", attachments);
+    await until(() => phaseOf(f.manager) === "idle", "the turn to end");
+
+    const sent = readJsonLines(f.logFile).find((line) => line.type === "user");
+    assert.ok(sent);
+    const content = (sent.message as Record<string, unknown>).content as Record<string, unknown>[];
+    assert.equal(content.length, 2, "one image block and one text block");
+    assert.deepEqual(content[0], {
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: png.toString("base64") },
+    });
+    assert.equal(content[1].type, "text");
+    const text = String(content[1].text);
+    assert.match(text, /^look at this\n/);
+    assert.ok(text.includes(`Attached: ${imagePath} (image/png, ${png.length})`), text);
+    assert.ok(text.includes(`Attached: ${pdfPath} (application/pdf, 10)`), text);
+
+    // The you-message output is the attachment names, one per line.
+    const mine = f.manager.actions({ project: KEY, actor: "you" });
+    assert.equal(mine.length, 1);
+    assert.equal(mine[0].output, "screen.png\nnotes.pdf");
+
+    const streamed = f.events.flatMap((event) => (event.type === "opus_text" ? [event.text] : [])).join("");
+    assert.match(streamed, /\(\+1 image\)/);
+
+    // A message with no attachments still goes in as a plain string.
+    await f.manager.send(KEY, "no files this time");
+    await until(() => phaseOf(f.manager) === "idle", "the plain turn");
+    const plain = readJsonLines(f.logFile)
+      .filter((line) => line.type === "user")
+      .pop();
+    assert.ok(plain);
+    assert.equal(typeof (plain.message as Record<string, unknown>).content, "string");
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("context diagnostics come from init, usage and compact lines", async () => {
+  const f = fixture();
+  try {
+    await f.manager.send(KEY, "hello");
+    await until(() => phaseOf(f.manager) === "idle", "the turn to end");
+
+    const state = f.manager.states([KEY])[0];
+    assert.ok(state.context);
+    assert.equal(state.context.used, 140 + 1200);
+    assert.equal(state.context.startupTokens, 100 + 1000 + 40);
+    // The result line's modelUsage reports the real window; the table is only a
+    // fallback (it says 200 000).
+    assert.equal(state.context.limit, 196_608);
+    assert.equal(state.context.toolCount, 5);
+    assert.deepEqual(state.context.skills, ["foreman", "antialgorithm", "antislop-design", "ste80-humanizer"]);
+    // Connected servers only.
+    assert.deepEqual(state.context.mcpServers, ["foreman", "shared-memory"]);
+    assert.equal(state.context.compactions, 0);
+
+    await f.manager.send(KEY, "please compact now");
+    await until(() => phaseOf(f.manager) === "idle", "the compact turn");
+    const after = f.manager.states([KEY])[0];
+    assert.ok(after.context);
+    assert.equal(after.context.compactions, 1);
+    assert.ok((after.context.lastCompactAt ?? 0) > 0);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("the context window falls back to the model table when no result reports one", async () => {
+  // A session file with a call but no result line: nothing reported a window.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-opus-home-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-opus-root-"));
+  try {
+    fs.mkdirSync(path.join(home, "opus"), { recursive: true });
+    const line = (value: unknown): string => JSON.stringify(value) + "\n";
+    fs.writeFileSync(
+      path.join(home, "opus", `${KEY}.sess-old.jsonl`),
+      line({ type: "system", subtype: "init", session_id: "sess-old", model: "claude-opus-5-5", t: 1000 }) +
+        line({
+          type: "assistant",
+          t: 2000,
+          message: {
+            id: "msg_1",
+            role: "assistant",
+            content: [{ type: "text", text: "hi" }],
+            usage: { input_tokens: 10, output_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+            stop_reason: "end_turn",
+          },
+        }),
+    );
+    fs.writeFileSync(
+      path.join(home, "opus", `${KEY}.json`),
+      JSON.stringify({ current: "sess-old", sessions: [], model: "claude-opus-5-5", effort: "high" }),
+    );
+    const manager = createOpusManager({ home, projectRoot: () => root, claudePath: fakeCli, idleMs: 0 });
+    try {
+      const state = manager.states([KEY])[0];
+      assert.ok(state.context);
+      assert.equal(state.context.used, 10);
+      assert.equal(state.context.limit, 200_000, "claude-opus-5-5 from the table");
+    } finally {
+      await manager.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the idle timeout is 60 minutes unless FOREMAN_IDLE_MIN says otherwise", () => {
+  assert.equal(idleMsFrom({}), 60 * 60_000);
+  assert.equal(idleMsFrom({ FOREMAN_IDLE_MIN: "5" }), 5 * 60_000);
+  assert.equal(idleMsFrom({ FOREMAN_IDLE_MIN: "0" }), 0);
+  assert.equal(idleMsFrom({ FOREMAN_IDLE_MIN: "soon" }), 60 * 60_000);
 });

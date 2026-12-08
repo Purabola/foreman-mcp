@@ -31,6 +31,22 @@ export interface RateWindows {
   sevenDay?: RateWindow;
 }
 
+// Context diagnostics for one session file. `used` and `startupTokens` are the
+// input size of model calls (input + cache read + cache write); `contextWindow`
+// is the model's real window as the result line reports it; the rest comes from
+// the `system` lines: init reports skills, MCP servers and tools, and every
+// compact_boundary is one compaction.
+export interface ClaudeContextParse {
+  used: number | null;           // the last complete model call
+  startupTokens: number | null;  // the first complete call of the current process
+  contextWindow: number | null;  // from result.modelUsage
+  compactions: number;
+  lastCompactAt: number | null;
+  skills: string[];
+  mcpServers: string[];          // connected ones from system/init
+  toolCount: number;
+}
+
 export interface ClaudeParse {
   actions: Action[];            // oldest first
   tokens: Tokens;               // summed over complete assistant messages (or a turn's result line)
@@ -39,6 +55,7 @@ export interface ClaudeParse {
   costUsd: number;              // sum of result.total_cost_usd (an estimate)
   modelMs: number;              // assistant generation time, from tStart to t
   contextTokens: number | null; // input size of the last model call
+  context: ClaudeContextParse;  // context window diagnostics, see above
   lastText: string;             // text of the last assistant message
   stoppedWithQuestion: boolean; // the last message ends with "?"
   failed: boolean;
@@ -322,6 +339,27 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
   // is counted from its result line instead.
   let completeInTurn = false;
 
+  // Context diagnostics. The current process starts at the last init line, so
+  // its first complete call is the startup cost of that process.
+  const context: ClaudeContextParse = {
+    used: null,
+    startupTokens: null,
+    contextWindow: null,
+    compactions: 0,
+    lastCompactAt: null,
+    skills: [],
+    mcpServers: [],
+    toolCount: 0,
+  };
+  let awaitingFirstCall = false;
+  const measure = (used: number): void => {
+    context.used = used;
+    if (awaitingFirstCall) {
+      context.startupTokens = used;
+      awaitingFirstCall = false;
+    }
+  };
+
   // One Action per id: the same tool call and the same block arrive again as
   // they change. The first timestamp wins, the last content wins.
   const put = (action: Action): void => {
@@ -356,6 +394,19 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
       if (parsed.subtype === "init") {
         if (str(parsed.session_id)) sessionId = str(parsed.session_id);
         if (str(parsed.model)) model = str(parsed.model);
+        context.skills = Array.isArray(parsed.skills) ? parsed.skills.filter((s): s is string => typeof s === "string") : [];
+        const servers = Array.isArray(parsed.mcp_servers) ? parsed.mcp_servers : [];
+        context.mcpServers = servers
+          .filter((s): s is Rec => isRec(s) && (s.status === undefined || s.status === "connected"))
+          .map((s) => str(s.name))
+          .filter(Boolean);
+        context.toolCount = Array.isArray(parsed.tools) ? parsed.tools.length : 0;
+        // A new process: the next complete call is its startup cost.
+        awaitingFirstCall = true;
+        context.startupTokens = null;
+      } else if (parsed.subtype === "compact_boundary") {
+        context.compactions += 1;
+        context.lastCompactAt = at;
       }
       continue;
     }
@@ -378,6 +429,7 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
         tokens.cacheWrite += cacheWrite;
         samples.push({ at, tokens: { input: usageIn, output: usageOut, reasoning: 0, cacheRead, cacheWrite } });
         contextTokens = usageIn + cacheRead + cacheWrite;
+        measure(contextTokens);
       }
       if (str(message.model)) model = str(message.model);
       const start = toMs(parsed.tStart) ?? messageStart;
@@ -459,6 +511,8 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
       const message = isRec(parsed.message) ? parsed.message : {};
       const content = message.content;
       // A plain-text user line is the manager's own record of what you sent.
+      // Its attachment names ride along in `attachments`, one name per line in
+      // the Action's output: the Opus pane turns them into chips.
       if (typeof content === "string") {
         const text = content;
         if (!text.trim()) continue;
@@ -473,8 +527,10 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
           title: firstLine(text),
           status: "ok",
         };
-        const output = restOf(text);
-        if (output) action.output = output;
+        const names = Array.isArray(parsed.attachments)
+          ? parsed.attachments.map((name) => str(name).trim()).filter(Boolean)
+          : [];
+        if (names.length > 0) action.output = names.join("\n");
         put(action);
         continue;
       }
@@ -521,6 +577,15 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
     if (type === "result") {
       costUsd += num(parsed.total_cost_usd);
       costs.push({ at, costUsd: num(parsed.total_cost_usd) });
+      // The result line names the real context window per model; the manager
+      // uses it instead of its own table.
+      const byModel = isRec(parsed.modelUsage) ? parsed.modelUsage : null;
+      if (byModel) {
+        const entries = Object.entries(byModel).filter((entry): entry is [string, Rec] => isRec(entry[1]));
+        const chosen = entries.find(([name]) => name === model) ?? entries[0];
+        const window = chosen ? num(chosen[1].contextWindow) : 0;
+        if (window > 0) context.contextWindow = window;
+      }
       // No complete assistant message in this turn (the CLI only sent partial
       // ones): the result line carries the turn's real usage. Keep `context`
       // the input size of that last call.
@@ -542,6 +607,7 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
           tokens.cacheWrite += turn.cacheWrite;
           samples.push({ at, tokens: turn });
           contextTokens = turn.input + turn.cacheRead + turn.cacheWrite;
+          measure(contextTokens);
         }
       }
       completeInTurn = false;
@@ -610,6 +676,7 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
     costUsd,
     modelMs,
     contextTokens,
+    context,
     lastText,
     stoppedWithQuestion: lastText.trim().endsWith("?"),
     failed,

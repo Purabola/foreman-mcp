@@ -343,10 +343,25 @@ test("a user text line is your message, numbered from one", () => {
   assert.equal(mine[0].id, "opus:s1:user:1");
   assert.equal(mine[0].kind, "message");
   assert.equal(mine[0].title, "Plan the next step");
-  assert.equal(mine[0].output, "Use the plan file");
+  // Attachment names are the output; a message with none has no output.
+  assert.equal(mine[0].output, undefined);
   assert.equal(mine[1].id, "opus:s1:user:2");
   assert.equal(p.userMessages, 2);
   assert.equal(p.firstMessage, "Plan the next step");
+});
+
+test("attachment names ride in the output, one name per line", () => {
+  const sent = {
+    type: "user",
+    t: 900,
+    attachments: ["a.png", "b.pdf"],
+    message: { role: "user", content: "Look at these\nwith annotations" },
+  };
+  const p = parse([init, sent]);
+  const mine = p.actions.filter((a) => a.actor === "you");
+  assert.equal(mine.length, 1);
+  assert.equal(mine[0].title, "Look at these");
+  assert.equal(mine[0].output, "a.png\nb.pdf");
 });
 
 test("a failed result becomes an error action and a failure flag", () => {
@@ -417,4 +432,89 @@ test("a turn that ends with a question leaves Opus asking you", () => {
   assert.equal(phaseAfterTurn("Should I merge it?"), "asking_you");
   assert.equal(phaseAfterTurn("Done."), "idle");
   assert.equal(phaseAfterTurn(""), "idle");
+});
+
+test("context diagnostics come from init, calls and compact lines", () => {
+  const initFull = {
+    ...init,
+    skills: ["foreman", "antialgorithm"],
+    mcp_servers: [
+      { name: "foreman", status: "connected" },
+      { name: "shared-memory", status: "connected" },
+      { name: "offline-server", status: "failed" },
+    ],
+  };
+  const second = {
+    ...assistant,
+    t: 5000,
+    message: {
+      ...assistant.message,
+      id: "msg_012",
+      usage: { input_tokens: 10, output_tokens: 4, cache_read_input_tokens: 20000, cache_creation_input_tokens: 0 },
+    },
+  };
+  const compact = {
+    type: "system",
+    subtype: "compact_boundary",
+    t: 5500,
+    compact_metadata: { trigger: "auto", pre_tokens: 900, post_tokens: 120 },
+  };
+  const p = parse([initFull, assistant, second, compact]);
+
+  // used is the last complete call; startupTokens the first call of the process.
+  assert.equal(p.context.used, 10 + 20000);
+  assert.equal(p.context.startupTokens, 2 + 19606 + 19074);
+  assert.equal(p.context.compactions, 1);
+  assert.equal(p.context.lastCompactAt, 5500);
+  assert.deepEqual(p.context.skills, ["foreman", "antialgorithm"]);
+  assert.equal(p.context.mcpServers.length, 2);
+  assert.deepEqual(p.context.mcpServers, ["foreman", "shared-memory"]);
+  assert.equal(p.context.toolCount, 2);
+});
+
+test("a resumed process measures its own startup cost", () => {
+  const resumed = { ...init, t: 6000, tools: ["Bash"] };
+  const call = {
+    ...assistant,
+    t: 7000,
+    message: {
+      ...assistant.message,
+      id: "msg_099",
+      usage: { input_tokens: 5, output_tokens: 2, cache_read_input_tokens: 30000, cache_creation_input_tokens: 100 },
+    },
+  };
+  const p = parse([init, assistant, resumed, call]);
+  // The last init line starts a new process; its first call is the startup cost.
+  assert.equal(p.context.startupTokens, 5 + 30000 + 100);
+  assert.equal(p.context.used, 5 + 30000 + 100);
+  assert.equal(p.context.toolCount, 1);
+});
+
+test("no context before a complete call", () => {
+  const p = parse([init]);
+  assert.equal(p.context.used, null);
+  assert.equal(p.context.startupTokens, null);
+  assert.equal(p.context.contextWindow, null);
+  assert.equal(p.context.compactions, 0);
+  assert.equal(p.context.lastCompactAt, null);
+});
+
+test("the context window comes from result.modelUsage", () => {
+  const withWindow = {
+    ...result,
+    modelUsage: {
+      "claude-opus-5-5": {
+        inputTokens: 2,
+        outputTokens: 6,
+        cacheReadInputTokens: 19606,
+        cacheCreationInputTokens: 19074,
+        contextWindow: 196608,
+        maxOutputTokens: 32000,
+      },
+    },
+  };
+  const p = parse([init, assistant, withWindow]);
+  assert.equal(p.context.contextWindow, 196608);
+  // A result without modelUsage leaves it unknown.
+  assert.equal(parse([init, assistant, result]).context.contextWindow, null);
 });

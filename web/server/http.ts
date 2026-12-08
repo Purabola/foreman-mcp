@@ -11,15 +11,17 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as ops from "../../src/ops.js";
-import type { Action, AddProjectRequest, OkResult, ServerEvent } from "../shared/types.ts";
+import type { Action, AddProjectRequest, OkResult, OpusEffort, ServerEvent } from "../shared/types.ts";
+import { OPUS_EFFORTS, OPUS_MODELS } from "../shared/types.ts";
 import { createOpusManager } from "./opus.ts";
-import type { OpusProvider } from "./opus-stub.ts";
+import type { OpusProvider, OpusSettings } from "./opus-stub.ts";
 import { createProjects } from "./projects.ts";
 import { ProjectsError } from "./projects.ts";
 import { createServiceManager } from "./services.ts";
 import type { ServiceProvider } from "./services.ts";
 import { createStore } from "./store.ts";
 import type { ActionQuery, Store } from "./store.ts";
+import { createUploads, MAX_UPLOAD_BODY, UploadsError } from "./uploads.ts";
 
 const DEFAULT_PORT = 4319;
 const MAX_BODY = 1024 * 1024;
@@ -173,15 +175,19 @@ function fail(res: ServerResponse, error: unknown): void {
     sendJson(res, error.status, { error: error.message });
     return;
   }
+  if (error instanceof UploadsError) {
+    sendJson(res, error.status, { error: error.message });
+    return;
+  }
   const message = error instanceof Error ? error.message : String(error);
   sendJson(res, 500, { error: message || "internal error" });
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
+// The 1 MB API limit, unless a route asks for more (uploads: 20 MB base64).
+function readBody(req: IncomingMessage, maxBytes = MAX_BODY, status = 400): Promise<string> {
   const declared = Number(req.headers["content-length"]);
-  if (Number.isFinite(declared) && declared > MAX_BODY) {
-    return Promise.reject(new HttpError(400, "request body too large (limit 1 MB)"));
-  }
+  const overLimit = new HttpError(status, `request body too large (limit ${Math.round(maxBytes / (1024 * 1024))} MB)`);
+  if (Number.isFinite(declared) && declared > maxBytes) return Promise.reject(overLimit);
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -194,7 +200,7 @@ function readBody(req: IncomingMessage): Promise<string> {
     };
     req.on("data", (chunk: Buffer) => {
       size += chunk.length;
-      if (size > MAX_BODY) {
+      if (size > maxBytes) {
         tooLarge = true;
         chunks.length = 0;
         return;
@@ -203,7 +209,7 @@ function readBody(req: IncomingMessage): Promise<string> {
     });
     req.on("end", () => {
       finish(() => {
-        if (tooLarge) reject(new HttpError(400, "request body too large (limit 1 MB)"));
+        if (tooLarge) reject(overLimit);
         else resolve(Buffer.concat(chunks).toString("utf8"));
       });
     });
@@ -211,8 +217,8 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const text = await readBody(req);
+async function readJson(req: IncomingMessage, maxBytes = MAX_BODY, status = 400): Promise<Record<string, unknown>> {
+  const text = await readBody(req, maxBytes, status);
   if (!text.trim()) return {};
   let value: unknown;
   try {
@@ -245,6 +251,35 @@ function parseAddProject(body: Record<string, unknown>): AddProjectRequest {
       : { mode: "new", name };
   }
   throw new HttpError(400, 'mode must be "existing" or "new"');
+}
+
+// Attachment ids from a message body; an empty or missing list is no files.
+function parseAttachmentIds(value: unknown): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || !item.trim())) {
+    throw new HttpError(400, "attachments must be a list of upload ids");
+  }
+  return [...new Set((value as string[]).map((id) => id.trim()))];
+}
+
+function parseOpusSettings(body: Record<string, unknown>): OpusSettings {
+  const settings: OpusSettings = {};
+  if (body.model !== undefined) {
+    if (typeof body.model !== "string" || !OPUS_MODELS.some((entry) => entry.id === body.model)) {
+      throw new HttpError(400, `model must be one of ${OPUS_MODELS.map((entry) => entry.id).join(", ")}`);
+    }
+    settings.model = body.model;
+  }
+  if (body.effort !== undefined) {
+    if (typeof body.effort !== "string" || !(OPUS_EFFORTS as readonly string[]).includes(body.effort)) {
+      throw new HttpError(400, `effort must be one of ${OPUS_EFFORTS.join(", ")}`);
+    }
+    settings.effort = body.effort as OpusEffort;
+  }
+  if (settings.model === undefined && settings.effort === undefined) {
+    throw new HttpError(400, "model or effort is required");
+  }
+  return settings;
 }
 
 function parseActionsQuery(params: URLSearchParams): ActionQuery {
@@ -286,6 +321,7 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
   const store = createStore({ home: options.home, opus, services, watch: options.watch });
   storeRef = store;
   const projects = createProjects({ home: options.home });
+  const uploads = createUploads({ home: options.home });
   const dist = path.resolve(options.dist ?? DIST);
   const sockets = new Set<ServerResponse>();
   let port = options.port ?? DEFAULT_PORT;
@@ -474,6 +510,18 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
       return;
     }
 
+    if (area === "uploads" && parts.length === 2) {
+      if (method !== "POST") throw new HttpError(405, `method ${method} not allowed`);
+      assertPost(req);
+      const body = await readJson(req, MAX_UPLOAD_BODY, 413);
+      const project = requiredText(body.project, "project");
+      const name = requiredText(body.name, "name");
+      const type = typeof body.type === "string" && body.type.trim() ? body.type.trim() : "application/octet-stream";
+      const data = requiredText(body.data, "data");
+      sendJson(res, 200, uploads.save(project, name, type, data));
+      return;
+    }
+
     if (area === "projects" && parts.length === 2) {
       if (method !== "POST") throw new HttpError(405, `method ${method} not allowed`);
       assertPost(req);
@@ -570,7 +618,14 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
         switch (action) {
           case "message": {
             const text = requiredText(body.text, "text");
-            sendJson(res, 200, await runOpus(() => opus.send(id, text)));
+            const ids = parseAttachmentIds(body.attachments);
+            const attachments = ids.length > 0 ? uploads.resolve(id, ids) : [];
+            sendJson(res, 200, await runOpus(() => opus.send(id, text, attachments)));
+            return;
+          }
+          case "settings": {
+            const settings = parseOpusSettings(body);
+            sendJson(res, 200, await runOpus(() => opus.setSettings(id, settings)));
             return;
           }
           case "new":
