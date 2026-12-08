@@ -7,7 +7,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ServerEvent } from "../shared/types.ts";
+import type { ServerEvent, ServicesState } from "../shared/types.ts";
+import { createOpusStub } from "./opus-stub.ts";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-test-"));
 process.env.FOREMAN_HOME = home;
@@ -538,5 +539,111 @@ test("a merged task diffs its merge commit, after the branch is gone", () => {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(path.join(home, "tasks", "toldmerged"), { recursive: true, force: true });
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("registered projects show without tasks, a live Opus process makes a project active, and context survives", () => {
+  const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-registered-")));
+  const registeredRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-registered-a-")));
+  const taskRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-registered-b-")));
+  const taskKey = C.projectKey(taskRoot);
+
+  writeJson(path.join(other, "projects.json"), [{ root: registeredRoot, addedAt: 1234 }]);
+  const dir = path.join(other, "tasks", "tctx");
+  fs.mkdirSync(dir, { recursive: true });
+  writeJson(path.join(dir, "meta.json"), {
+    id: "tctx",
+    title: "Task tctx",
+    mode: "build",
+    files: [],
+    project: taskRoot,
+    depends_on: [],
+    session: "ses_ctx",
+    created: new Date().toISOString(),
+    state: "done",
+    cwd: taskRoot,
+    branch: null,
+    base: null,
+  });
+
+  const stub = createOpusStub();
+  const opus = {
+    ...stub,
+    states: (keys: string[]) =>
+      keys.map((project) => {
+        const base = stub.states([project])[0];
+        return { ...base, project, processAlive: project === taskKey };
+      }),
+  };
+  const context = {
+    used: 100,
+    limit: 1000,
+    compactAt: null,
+    compactions: 0,
+    system: [],
+    toolsTokens: 12,
+    model: "test/model",
+    measuredAt: 1,
+  };
+  let serviceState: ServicesState = {
+    opencode: { state: "running", startedByForeman: true, idleSince: null, stopsAt: null },
+    idleMinutes: 60,
+  };
+  const go = {
+    rolling: { percent: 1, limited: false, resetsAt: 1 },
+    weekly: { percent: 2, limited: false, resetsAt: 2 },
+    monthly: { percent: 3, limited: false, resetsAt: 3 },
+    usageURL: null,
+    fetchedAt: 1,
+  };
+  const services = {
+    state: () => serviceState,
+    usage: () => go,
+    context: (session: string) => (session === "ses_ctx" ? context : undefined),
+    notifyBuilders: () => {},
+    subscribe: () => () => {},
+    start: async () => {},
+    close: () => {},
+  };
+
+  const registeredStore = createStore({ home: other, opus, services, watch: false });
+  try {
+    const snapshot = registeredStore.snapshot();
+    assert.equal(snapshot.projects.length, 2);
+
+    const idle = snapshot.projects.find((project) => project.root === registeredRoot);
+    assert.ok(idle);
+    assert.equal(idle.registered, true);
+    assert.equal(idle.active, false, "no builders and no Opus process");
+
+    const live = snapshot.projects.find((project) => project.root === taskRoot);
+    assert.ok(live);
+    assert.equal(live.registered, false);
+    assert.equal(live.active, true, "the Opus process is alive");
+
+    const builder = snapshot.builders.find((item) => item.id === "tctx");
+    assert.ok(builder);
+    assert.deepEqual(builder.context, context, "the last context survives a stopped builder");
+    assert.ok(snapshot.usage.opencodeGo, "Go usage is in the snapshot");
+    assert.equal(snapshot.services.opencode.state, "running");
+
+    const seen: ServerEvent[] = [];
+    const unsubscribe = registeredStore.subscribe((event) => seen.push(event));
+    serviceState = {
+      ...serviceState,
+      opencode: { ...serviceState.opencode, state: "stopped" },
+    };
+    registeredStore.refresh();
+    unsubscribe();
+    const serviceEvent = seen.find((event) => event.type === "services");
+    assert.ok(serviceEvent, `expected a services event in ${seen.map((event) => event.type).join(",")}`);
+    if (serviceEvent && serviceEvent.type === "services") {
+      assert.equal(serviceEvent.data.opencode.state, "stopped");
+    }
+  } finally {
+    registeredStore.close();
+    fs.rmSync(other, { recursive: true, force: true });
+    fs.rmSync(registeredRoot, { recursive: true, force: true });
+    fs.rmSync(taskRoot, { recursive: true, force: true });
   }
 });

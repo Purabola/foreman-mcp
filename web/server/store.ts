@@ -35,6 +35,9 @@ import { parseOpencode, speedOf } from "./parse/opencode.ts";
 import type { OpencodeParse } from "./parse/opencode.ts";
 import { createOpusStub, zeroOpusUsage, zeroTokens, zeroUsageBucket } from "./opus-stub.ts";
 import type { OpusProvider } from "./opus-stub.ts";
+import { readProjects } from "./projects.ts";
+import { createServiceStub } from "./services.ts";
+import type { ServiceBuilder, ServiceProvider } from "./services.ts";
 
 const BRANCH_TTL_MS = 10_000;
 const DIFF_MAX = 2 * 1024 * 1024;
@@ -52,6 +55,7 @@ interface TaskMeta {
   mode?: string;
   files?: unknown;
   project?: string;
+  session?: string;
   depends_on?: unknown;
   plan_step?: string | null;
   created?: string;
@@ -252,6 +256,7 @@ export interface ActionQuery {
 export interface StoreOptions {
   home?: string;
   opus?: OpusProvider;
+  services?: ServiceProvider;
   watch?: boolean;
   now?: () => number;
 }
@@ -273,6 +278,7 @@ interface BuildState {
   builders: Map<string, Builder>;
   questions: Map<string, Question[]>;
   actionIds: Set<string>;
+  serviceBuilders: ServiceBuilder[];
 }
 
 function emptyParse(): OpencodeParse {
@@ -291,6 +297,7 @@ function addBucket(target: UsageBucket, tokens: Tokens, costUsd: number): void {
 export function createStore(options: StoreOptions = {}): Store {
   const home = path.resolve(options.home ?? C.HOME);
   const opus = options.opus ?? createOpusStub();
+  const services = options.services ?? createServiceStub();
   const clock = options.now ?? Date.now;
   const cache = createFileCache();
   const listeners = new Set<(e: ServerEvent) => void>();
@@ -301,6 +308,7 @@ export function createStore(options: StoreOptions = {}): Store {
   let timer: ReturnType<typeof setInterval> | null = null;
   let watcher: fs.FSWatcher | null = null;
   let unsubscribeOpus: () => void = () => {};
+  let unsubscribeServices: () => void = () => {};
   let closed = false;
   let state: BuildState;
 
@@ -438,6 +446,7 @@ export function createStore(options: StoreOptions = {}): Store {
       ) ?? [];
 
     const builders: Builder[] = [];
+    const serviceBuilders: ServiceBuilder[] = [];
     for (const [id, meta] of metas) {
       const parsed = parses.get(id) ?? emptyParse();
       const project = projectOf.get(id) ?? "";
@@ -475,6 +484,16 @@ export function createStore(options: StoreOptions = {}): Store {
       const waiting = waitingReason(meta);
       if (waiting) builder.waitingReason = waiting;
       if (str(meta.plan_step)) builder.planStep = str(meta.plan_step);
+      const session = str(meta.session);
+      serviceBuilders.push(session ? { session, state: current } : { state: current });
+      if (session) {
+        try {
+          const context = services.context(session);
+          if (context) builder.context = context;
+        } catch {
+          /* a service hiccup must not hide the builder */
+        }
+      }
       if (str(meta.branch) && str(meta.cwd)) {
         builder.branch = str(meta.branch);
         builder.worktree = str(meta.cwd);
@@ -520,8 +539,11 @@ export function createStore(options: StoreOptions = {}): Store {
     }
     plans.sort((a, b) => a.project.localeCompare(b.project));
 
+    const registered = readProjects(home);
+    const registeredKeys = new Set(registered.map((entry) => C.projectKey(entry.root)));
     const roots = new Set<string>(planRoots);
     for (const meta of metas.values()) if (meta.project) roots.add(meta.project);
+    for (const entry of registered) roots.add(entry.root);
 
     const projects: Project[] = [];
     for (const root of [...roots].sort()) {
@@ -538,12 +560,25 @@ export function createStore(options: StoreOptions = {}): Store {
         root,
         name: path.basename(root),
         branch: branchOf(root, now),
-        registered: false, // placeholder: refined by the projects task
+        registered: registeredKeys.has(key),
         active: own.some((b) => b.state === "running" || b.state === "starting" || b.state === "queued"),
         lastActivityAt,
       });
     }
     projects.sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+
+    // A live Opus process also makes a project active, even with no builders.
+    let opusStates: OpusState[] = [];
+    try {
+      opusStates = opus.states(projects.map((p) => p.key));
+    } catch {
+      opusStates = [];
+    }
+    for (const project of projects) {
+      if (!project.active && opusStates.some((state) => state.project === project.key && state.processAlive)) {
+        project.active = true;
+      }
+    }
 
     const openQuestions: Question[] = [];
     for (const list of questions.values()) for (const question of list) if (!question.answer) openQuestions.push(question);
@@ -586,14 +621,8 @@ export function createStore(options: StoreOptions = {}): Store {
       if (builder.state === "running" && builder.speed.recentTokPerSec) aggregateTokPerSec += builder.speed.recentTokPerSec;
     }
 
-    let opusStates: OpusState[] = [];
     let permissions: PermissionRequest[] = [];
     let opusUsage: Usage["opus"];
-    try {
-      opusStates = opus.states(projects.map((p) => p.key));
-    } catch {
-      opusStates = [];
-    }
     try {
       permissions = opus.permissions();
     } catch {
@@ -605,8 +634,15 @@ export function createStore(options: StoreOptions = {}): Store {
       opusUsage = zeroOpusUsage();
     }
 
+    let opencodeGo: Usage["opencodeGo"] = null;
+    try {
+      opencodeGo = services.usage();
+    } catch {
+      opencodeGo = null;
+    }
+
     const usage: Usage = {
-      opencodeGo: null, // placeholder: filled by the services task
+      opencodeGo,
       builders: {
         today,
         month: thisMonth,
@@ -619,9 +655,19 @@ export function createStore(options: StoreOptions = {}): Store {
 
     const actions = [...logActions, ...[...parses.values()].flatMap((p) => p.actions)].sort((a, b) => a.at - b.at);
 
+    let serviceState: Snapshot["services"];
+    try {
+      serviceState = services.state();
+    } catch {
+      serviceState = {
+        opencode: { state: "unknown", startedByForeman: false, idleSince: null, stopsAt: null },
+        idleMinutes: 60,
+      };
+    }
+
     const snap: Snapshot = {
       at: now,
-      services: { opencode: { state: "unknown", startedByForeman: false, idleSince: null, stopsAt: null }, idleMinutes: 60 }, // placeholder: services task
+      services: serviceState,
       projects,
       plans,
       builders,
@@ -637,6 +683,7 @@ export function createStore(options: StoreOptions = {}): Store {
       builders: new Map(builders.map((b) => [b.id, b])),
       questions,
       actionIds: new Set(actions.map((a) => a.id)),
+      serviceBuilders,
     };
   }
 
@@ -681,6 +728,10 @@ export function createStore(options: StoreOptions = {}): Store {
       events.push({ type: "usage", data: next.snap.usage });
     }
 
+    if (JSON.stringify(prev.snap.services) !== JSON.stringify(next.snap.services)) {
+      events.push({ type: "services", data: next.snap.services });
+    }
+
     return events;
   }
 
@@ -696,10 +747,16 @@ export function createStore(options: StoreOptions = {}): Store {
   }
 
   function refresh(): void {
+    if (closed) return;
     const previous = state;
     const next = build();
     state = next;
     emit(changed(previous, next));
+    try {
+      services.notifyBuilders(next.serviceBuilders);
+    } catch {
+      /* the service manager must never break a refresh */
+    }
   }
 
   function schedule(): void {
@@ -716,6 +773,16 @@ export function createStore(options: StoreOptions = {}): Store {
     unsubscribeOpus = opus.subscribe((event) => emit([event]));
   } catch {
     unsubscribeOpus = () => {};
+  }
+  try {
+    unsubscribeServices = services.subscribe(() => refresh());
+  } catch {
+    unsubscribeServices = () => {};
+  }
+  try {
+    services.notifyBuilders(state.serviceBuilders);
+  } catch {
+    /* the first snapshot still renders without the service */
   }
 
   if (options.watch !== false) {
@@ -864,6 +931,11 @@ export function createStore(options: StoreOptions = {}): Store {
         unsubscribeOpus();
       } catch {
         /* provider already gone */
+      }
+      try {
+        unsubscribeServices();
+      } catch {
+        /* service manager already gone */
       }
       listeners.clear();
       cache.clear();

@@ -8,7 +8,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import type { Action, OpusSessionInfo, Snapshot, TaskDetail } from "../shared/types.ts";
+import type { Action, OpusSessionInfo, Project, Snapshot, TaskDetail } from "../shared/types.ts";
 import type { OpusProvider } from "./opus-stub.ts";
 import { zeroOpusUsage } from "./opus-stub.ts";
 
@@ -19,6 +19,7 @@ const eventsFixture = new URL("./parse/fixtures/events.jsonl", import.meta.url);
 const root = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
 
 const C = await import("../../src/core.js");
+const { createServiceStub } = await import("./services.ts");
 const { createServer } = await import("./http.ts");
 
 function writeJson(file: string, value: unknown): void {
@@ -96,7 +97,7 @@ function fakeOpus(): OpusProvider {
   };
 }
 
-const server = await createServer({ port: 0, home, watch: false, opus: fakeOpus() });
+const server = await createServer({ port: 0, home, watch: false, opus: fakeOpus(), services: createServiceStub() });
 const key = C.projectKey(root);
 
 after(async () => {
@@ -315,12 +316,117 @@ test("a relative artifact path is 404", async () => {
   assert.equal(res.status, 404);
 });
 
+test("POST /api/projects registers a repository and DELETE forgets it without touching the folder", async () => {
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-project-")));
+  const git = (...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@localhost", ...args], {
+      cwd: repo,
+      encoding: "utf8",
+    });
+  fs.writeFileSync(path.join(repo, "app.txt"), "one\n");
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-qm", "base");
+
+  try {
+    const res = await fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "existing", path: repo }),
+    });
+    assert.equal(res.status, 200);
+    const project = (await res.json()) as Project;
+    assert.equal(project.root, repo);
+    assert.equal(project.key, C.projectKey(repo));
+    assert.equal(project.registered, true);
+    assert.equal(project.active, false);
+
+    const snapshot = (await (await fetch(`${server.url}/api/snapshot`)).json()) as Snapshot;
+    assert.ok(snapshot.projects.some((item) => item.key === project.key && item.registered));
+
+    const deleted = await fetch(`${server.url}/api/projects/${project.key}`, { method: "DELETE" });
+    assert.equal(deleted.status, 200);
+    const body = (await deleted.json()) as { ok: boolean; message: string };
+    assert.equal(body.ok, true);
+    assert.match(body.message, /Removed/);
+    assert.ok(fs.existsSync(repo), "the folder is still there");
+
+    const after = (await (await fetch(`${server.url}/api/snapshot`)).json()) as Snapshot;
+    assert.equal(after.projects.some((item) => item.key === project.key), false);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("POST /api/projects answers 409 for a folder that is not a repository", async () => {
+  const plain = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-plain-")));
+  try {
+    const res = await fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "existing", path: plain }),
+    });
+    assert.equal(res.status, 409);
+    const body = (await res.json()) as { error: string };
+    assert.match(body.error, /not a git repository yet/);
+  } finally {
+    fs.rmSync(plain, { recursive: true, force: true });
+  }
+});
+
+test("DELETE /api/projects refuses a project with running builders", async () => {
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-busy-")));
+  const git = (...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@localhost", ...args], {
+      cwd: repo,
+      encoding: "utf8",
+    });
+  fs.writeFileSync(path.join(repo, "app.txt"), "one\n");
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-qm", "base");
+
+  const busyDir = path.join(home, "tasks", "tbusy");
+  writeJson(path.join(busyDir, "meta.json"), {
+    id: "tbusy",
+    title: "Busy task",
+    mode: "build",
+    files: [],
+    project: repo,
+    depends_on: [],
+    session: "ses_busy",
+    created: new Date().toISOString(),
+    state: "running",
+    cwd: repo,
+    branch: null,
+    base: null,
+  });
+
+  try {
+    const added = await fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "existing", path: repo }),
+    });
+    assert.equal(added.status, 200);
+    const project = (await added.json()) as Project;
+
+    const deleted = await fetch(`${server.url}/api/projects/${project.key}`, { method: "DELETE" });
+    assert.equal(deleted.status, 400);
+    const body = (await deleted.json()) as { error: string };
+    assert.match(body.error, /running builders/);
+  } finally {
+    fs.rmSync(busyDir, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("index.html is revalidated while hashed assets may stay cached", async () => {
   const dist = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-dist-"));
   fs.mkdirSync(path.join(dist, "assets"), { recursive: true });
   fs.writeFileSync(path.join(dist, "index.html"), "<!doctype html><title>foreman</title>\n");
   fs.writeFileSync(path.join(dist, "assets", "app-abc12345.js"), "console.log(1);\n");
-  const staticServer = await createServer({ port: 0, home, dist, watch: false, opus: fakeOpus() });
+  const staticServer = await createServer({ port: 0, home, dist, watch: false, opus: fakeOpus(), services: createServiceStub() });
   try {
     const index = await fetch(`${staticServer.url}/`);
     assert.equal(index.status, 200);
