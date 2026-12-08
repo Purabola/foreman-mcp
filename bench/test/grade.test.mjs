@@ -14,7 +14,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const benchDir = path.resolve(here, "..");
 const repoRoot = path.resolve(benchDir, "..");
 const gradeScript = path.join(benchDir, "grade.mjs");
-const dummyDist = path.join(benchDir, "fixtures", "dummy-game", "dist");
+const dummySite = path.join(benchDir, "fixtures", "dummy-game", "site");
 const stubHidden = path.join(benchDir, "fixtures", "stub-hidden");
 const judgeStub = path.relative(repoRoot, path.join(benchDir, "fixtures", "judge-stub.mjs"));
 
@@ -88,7 +88,7 @@ after(async () => {
 test("grade run builds, runs the hidden suite and records media", { timeout: 300_000 }, async () => {
   const env = { BENCH_HIDDEN_DIR: stubHidden, BENCH_PLAY_SECONDS: "4" };
   for (const id of [RUN_F, RUN_C]) {
-    const result = await runNode([gradeScript, "run", id, "--root", root, "--dist", dummyDist], env);
+    const result = await runNode([gradeScript, "run", id, "--root", root, "--dist", dummySite], env);
     assert.equal(result.code, 0, `grade run ${id} failed:\n${result.stderr}\n${result.stdout}`);
   }
 
