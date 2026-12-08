@@ -30,6 +30,24 @@ export const opencodePath = () => process.env.FOREMAN_OPENCODE || newestCli();
 // Kept for compatibility: the path as it was at import time. Internal code uses
 // opencodePath().
 export const OPENCODE = opencodePath();
+
+// The background server is what makes steering, interrupting and the context
+// read work, so a builder must not run against a transient in-process server.
+// `opencode run` does not start the persistent service by itself; it only
+// spawns a throwaway server for that one run. Status prints the URL when the
+// service is up and "stopped" otherwise, both with exit code 0.
+export function ensureService() {
+  const cli = opencodePath();
+  if (!cli) return false;
+  const call = (args) => {
+    try {
+      return execFileSync(cli, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 20000 }).trim();
+    } catch { return ""; }
+  };
+  if (/^https?:\/\//.test(call(["service", "status"]))) return true;
+  call(["service", "start"]);
+  return /^https?:\/\//.test(call(["service", "status"]));
+}
 export const MODEL = process.env.FOREMAN_MODEL || "opencode-go/deepseek-v4.1-flash"; // DeepSeek V4.1 Flash 1017 on OpenCode Go
 // No limit unless FOREMAN_MAX_PARALLEL is set to a positive number.
 export const MAX_PARALLEL = Number(process.env.FOREMAN_MAX_PARALLEL) > 0 ? Number(process.env.FOREMAN_MAX_PARALLEL) : Infinity;
@@ -74,8 +92,9 @@ export const clip = (s, n = 4000) => (s.length > n ? s.slice(0, n / 2) + `\n…[
 export function runBuilder(id, message) {
   const m = meta(id);
   const dir = taskDir(id);
-  const args = ["run", "--format", "json", "--auto", "-m", MODEL, "--agent", m.agent,
+  const args = ["run", "--format", "json", "--thinking", "--auto", "-m", MODEL, "--agent", m.agent,
     "--session", m.session, "--title", `foreman ${id}: ${m.title}`, message];
+  try { ensureService(); } catch { /* a builder can still try; it reports the failure itself */ }
   const out = fs.openSync(path.join(dir, "events.jsonl"), "a");
   fs.rmSync(path.join(dir, "exit"), { force: true });
   const child = spawn("/bin/sh", ["-c", '"$0" "$@"; echo $? > "$FOREMAN_EXIT"', opencodePath(), ...args], {

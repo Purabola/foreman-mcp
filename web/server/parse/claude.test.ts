@@ -3,7 +3,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Action } from "../../shared/types.ts";
-import { phaseAfterTurn, phaseFor, parseClaude, streamEventInfo } from "./claude.ts";
+import { phaseAfterTurn, phaseFor, parseClaude, speedOf, streamEventInfo } from "./claude.ts";
+import type { ClaudeParse } from "./claude.ts";
 
 const ctx = { project: "p1", session: "s1" };
 
@@ -318,10 +319,50 @@ test("each turn counts once: a complete message, otherwise its result line", () 
   assert.equal(p.contextTokens, 2 + 10, "the last complete call is turn two");
 });
 
-test("generation time comes from the tStart the manager stamps", () => {
-  const stamped = { ...assistant, tStart: 1500 };
+test("generation time comes from the tFirst the manager stamps", () => {
+  // tFirst is the first streamed delta of the message, t the finished message:
+  // the time the model spent emitting, not the time the request took.
+  const stamped = { ...assistant, t: 2000, tStart: 1500, tFirst: 1800 };
   const p = parse([init, stamped]);
-  assert.equal(p.modelMs, 500);
+  assert.equal(p.genMs, 200);
+  assert.equal(p.genOutput, 12);
+  assert.equal(p.samples.length, 1);
+  assert.equal(p.samples[0].genMs, 200);
+});
+
+test("a line without tFirst is left out of the speed, not measured from tStart", () => {
+  // An older transcript has tStart (message_start) but no tFirst. Counting
+  // tStart -> t as generation would include prompt reading, so it is skipped.
+  const old = { ...assistant, tStart: 1500 };
+  const p = parse([init, old]);
+  assert.equal(p.genMs, 0);
+  assert.equal(p.genOutput, 0);
+  assert.equal(p.samples.length, 1, "the tokens are still counted");
+  assert.equal(p.samples[0].genMs, null);
+  assert.deepEqual(speedOf(p, 3000), { avgTokPerSec: null, recentTokPerSec: null });
+});
+
+test("speedOf is the generated tokens over the generation time, recent too", () => {
+  const now = 1_000_000;
+  const call = (at: number, output: number, genMs: number | null) => ({
+    at,
+    tokens: { input: 5, output, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    genMs,
+  });
+  const p: ClaudeParse = {
+    ...parse([init]),
+    genMs: 4000,
+    genOutput: 400,
+    samples: [
+      call(now - 90_000, 300, 3000), // outside the last minute
+      call(now - 20_000, 100, 1000),
+      call(now - 5_000, 50, null), // no tFirst: no time, so no rate
+    ],
+  };
+  const speed = speedOf(p, now);
+  assert.equal(speed.avgTokPerSec, 100);
+  assert.equal(speed.recentTokPerSec, 100, "100 tokens in 1 s of generation");
+  assert.deepEqual(speedOf(parse([init]), now), { avgTokPerSec: null, recentTokPerSec: null });
 });
 
 test("the rate-limit windows convert resetsAt from seconds to milliseconds", () => {
@@ -343,10 +384,25 @@ test("a user text line is your message, numbered from one", () => {
   assert.equal(mine[0].id, "opus:s1:user:1");
   assert.equal(mine[0].kind, "message");
   assert.equal(mine[0].title, "Plan the next step");
-  assert.equal(mine[0].output, "Use the plan file");
+  // Attachment names are the output; a message with none has no output.
+  assert.equal(mine[0].output, undefined);
   assert.equal(mine[1].id, "opus:s1:user:2");
   assert.equal(p.userMessages, 2);
   assert.equal(p.firstMessage, "Plan the next step");
+});
+
+test("attachment names ride in the output, one name per line", () => {
+  const sent = {
+    type: "user",
+    t: 900,
+    attachments: ["a.png", "b.pdf"],
+    message: { role: "user", content: "Look at these\nwith annotations" },
+  };
+  const p = parse([init, sent]);
+  const mine = p.actions.filter((a) => a.actor === "you");
+  assert.equal(mine.length, 1);
+  assert.equal(mine[0].title, "Look at these");
+  assert.equal(mine[0].output, "a.png\nb.pdf");
 });
 
 test("a failed result becomes an error action and a failure flag", () => {
@@ -405,9 +461,14 @@ test("streamEventInfo finds text deltas and message edges", () => {
     }),
     { kind: "delta", text: "probe ok" },
   );
-  assert.equal(
+  // Any content delta marks the start of generation, text or not.
+  assert.deepEqual(
     streamEventInfo({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "input_json_delta" } } }),
-    null,
+    { kind: "delta" },
+  );
+  assert.deepEqual(
+    streamEventInfo({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta" } } }),
+    { kind: "delta" },
   );
   assert.equal(streamEventInfo({ type: "assistant" }), null);
   assert.equal(streamEventInfo(null), null);
@@ -417,4 +478,89 @@ test("a turn that ends with a question leaves Opus asking you", () => {
   assert.equal(phaseAfterTurn("Should I merge it?"), "asking_you");
   assert.equal(phaseAfterTurn("Done."), "idle");
   assert.equal(phaseAfterTurn(""), "idle");
+});
+
+test("context diagnostics come from init, calls and compact lines", () => {
+  const initFull = {
+    ...init,
+    skills: ["foreman", "antialgorithm"],
+    mcp_servers: [
+      { name: "foreman", status: "connected" },
+      { name: "shared-memory", status: "connected" },
+      { name: "offline-server", status: "failed" },
+    ],
+  };
+  const second = {
+    ...assistant,
+    t: 5000,
+    message: {
+      ...assistant.message,
+      id: "msg_012",
+      usage: { input_tokens: 10, output_tokens: 4, cache_read_input_tokens: 20000, cache_creation_input_tokens: 0 },
+    },
+  };
+  const compact = {
+    type: "system",
+    subtype: "compact_boundary",
+    t: 5500,
+    compact_metadata: { trigger: "auto", pre_tokens: 900, post_tokens: 120 },
+  };
+  const p = parse([initFull, assistant, second, compact]);
+
+  // used is the last complete call; startupTokens the first call of the process.
+  assert.equal(p.context.used, 10 + 20000);
+  assert.equal(p.context.startupTokens, 2 + 19606 + 19074);
+  assert.equal(p.context.compactions, 1);
+  assert.equal(p.context.lastCompactAt, 5500);
+  assert.deepEqual(p.context.skills, ["foreman", "antialgorithm"]);
+  assert.equal(p.context.mcpServers.length, 2);
+  assert.deepEqual(p.context.mcpServers, ["foreman", "shared-memory"]);
+  assert.equal(p.context.toolCount, 2);
+});
+
+test("a resumed process measures its own startup cost", () => {
+  const resumed = { ...init, t: 6000, tools: ["Bash"] };
+  const call = {
+    ...assistant,
+    t: 7000,
+    message: {
+      ...assistant.message,
+      id: "msg_099",
+      usage: { input_tokens: 5, output_tokens: 2, cache_read_input_tokens: 30000, cache_creation_input_tokens: 100 },
+    },
+  };
+  const p = parse([init, assistant, resumed, call]);
+  // The last init line starts a new process; its first call is the startup cost.
+  assert.equal(p.context.startupTokens, 5 + 30000 + 100);
+  assert.equal(p.context.used, 5 + 30000 + 100);
+  assert.equal(p.context.toolCount, 1);
+});
+
+test("no context before a complete call", () => {
+  const p = parse([init]);
+  assert.equal(p.context.used, null);
+  assert.equal(p.context.startupTokens, null);
+  assert.equal(p.context.contextWindow, null);
+  assert.equal(p.context.compactions, 0);
+  assert.equal(p.context.lastCompactAt, null);
+});
+
+test("the context window comes from result.modelUsage", () => {
+  const withWindow = {
+    ...result,
+    modelUsage: {
+      "claude-opus-5-5": {
+        inputTokens: 2,
+        outputTokens: 6,
+        cacheReadInputTokens: 19606,
+        cacheCreationInputTokens: 19074,
+        contextWindow: 196608,
+        maxOutputTokens: 32000,
+      },
+    },
+  };
+  const p = parse([init, assistant, withWindow]);
+  assert.equal(p.context.contextWindow, 196608);
+  // A result without modelUsage leaves it unknown.
+  assert.equal(parse([init, assistant, result]).context.contextWindow, null);
 });

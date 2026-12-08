@@ -133,10 +133,10 @@ test("foreman tools are skipped", () => {
   assert.deepEqual(actions.map((a) => a.id), ["s1"]);
 });
 
-test("token, cost and model-time totals match a hand count", () => {
+test("token, cost and generation-time totals match a hand count", () => {
   const raw = jsonl(
     { type: "step_start", timestamp: 1000, part: { id: "s1" } },
-    tool(1200, "c1", "read", { status: "completed", input: { path: "a.ts" } }),
+    tool(1200, "c1", "read", { status: "completed", input: { path: "a.ts" }, time: { start: 1100, end: 1200 } }),
     {
       type: "step_finish",
       timestamp: 3000,
@@ -154,43 +154,137 @@ test("token, cost and model-time totals match a hand count", () => {
 
   assert.deepEqual(parsed.tokens, { input: 300, output: 30, reasoning: 3, cacheRead: 12, cacheWrite: 3 });
   assert.equal(parsed.costUsd, 0.75);
-  assert.equal(parsed.modelMs, 2500);
+  // Step one ran a tool for 100 ms of its 2 s; step two had no parts.
+  assert.equal(parsed.genMs, 1900 + 500);
+  assert.equal(parsed.genOutput, 12 + 21);
   assert.deepEqual(parsed.outputSamples, [
-    { at: 3000, output: 10 },
-    { at: 4500, output: 20 },
+    { at: 3000, output: 12, genMs: 1900 },
+    { at: 4500, output: 21, genMs: 500 },
   ]);
   assert.deepEqual(parsed.steps, [
-    { at: 3000, tokens: { input: 100, output: 10, reasoning: 2, cacheRead: 5, cacheWrite: 3 }, costUsd: 0.5 },
-    { at: 4500, tokens: { input: 200, output: 20, reasoning: 1, cacheRead: 7, cacheWrite: 0 }, costUsd: 0.25 },
+    { at: 3000, tokens: { input: 100, output: 10, reasoning: 2, cacheRead: 5, cacheWrite: 3 }, costUsd: 0.5, genMs: 1900 },
+    { at: 4500, tokens: { input: 200, output: 20, reasoning: 1, cacheRead: 7, cacheWrite: 0 }, costUsd: 0.25, genMs: 500 },
   ]);
   assert.equal(parsed.lastAt, 4500);
 });
 
-test("speedOf uses model time for the average and the last 60 s for the recent rate", () => {
+test("speedOf divides the generated tokens by the generation time of the last 60 s too", () => {
   const now = 1_000_000;
-  const p: Pick<OpencodeParse, "tokens" | "modelMs" | "outputSamples"> = {
-    tokens: { input: 0, output: 300, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
-    modelMs: 6000,
+  const p: Pick<OpencodeParse, "genMs" | "genOutput" | "outputSamples"> = {
+    genMs: 6000,
+    genOutput: 300,
     outputSamples: [
-      { at: now - 90_000, output: 100 }, // outside the window
-      { at: now - 30_000, output: 30 },
-      { at: now - 5_000, output: 30 },
+      { at: now - 90_000, output: 100, genMs: 4000 }, // outside the window
+      { at: now - 30_000, output: 30, genMs: 1_000 },
+      { at: now - 5_000, output: 30, genMs: 1_000 },
     ],
   };
 
   const speed = speedOf(p, now);
-  assert.equal(speed.avgTokPerSec, 50); // 300 output tokens in 6 s of model time
-  assert.equal(speed.recentTokPerSec, 1); // 60 tokens in the last 60 s / 60
+  assert.equal(speed.avgTokPerSec, 50); // 300 generated tokens in 6 s of generation
+  assert.equal(speed.recentTokPerSec, 30); // 60 tokens in 2 s, not 60 tokens in a minute
 });
 
-test("speedOf reports null when there is no model time or no recent output", () => {
+test("speedOf reports null when the generation time is too short to mean anything", () => {
   const now = 1_000_000;
   const base = {
-    tokens: { input: 10, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
-    modelMs: 500,
-    outputSamples: [{ at: now - 120_000, output: 100 }],
+    genMs: 500,
+    genOutput: 100,
+    outputSamples: [{ at: now - 120_000, output: 100, genMs: 500 }],
   };
   assert.deepEqual(speedOf(base, now), { avgTokPerSec: null, recentTokPerSec: null });
+});
+
+test("a long tool run does not lower the generation speed", () => {
+  // The same model call with and without a 30 s shell command in it. The tokens
+  // and the generation time must not change: only the tool's own window is
+  // taken off.
+  const step = (commandEnd: number) =>
+    jsonl(
+      { type: "step_start", timestamp: 1000, part: { id: "s1" } },
+      { type: "text", timestamp: 1200, part: { id: "p1", text: "running the suite", time: { start: 1010, end: 1200 } } },
+      tool(1300, "c1", "shell", {
+        status: "completed",
+        input: { command: "npm test" },
+        time: { start: 1300, end: commandEnd },
+      }),
+      {
+        type: "step_finish",
+        timestamp: commandEnd,
+        part: { cost: 0, tokens: { input: 10, output: 100, reasoning: 20 } },
+      },
+    );
+
+  const quick = parseOpencode(step(1500), CTX);
+  const slow = parseOpencode(step(30_000), CTX);
+  // The text window (1010 to 1200), not the step window and not the tool.
+  assert.equal(quick.genMs, 190);
+  assert.equal(slow.genMs, 190);
+  assert.deepEqual(speedOf(slow, 31_000), speedOf(quick, 31_000));
+});
+
+test("a step with reasoning parts counts their windows, not a long tool run", () => {
+  const step = (commandEnd: number) =>
+    jsonl(
+      { type: "step_start", timestamp: 1000, part: { id: "s1" } },
+      {
+        type: "reasoning",
+        timestamp: 4000,
+        part: { id: "r1", text: "checking the suite", time: { start: 1200, end: 4000 } },
+      },
+      tool(4100, "c1", "shell", {
+        status: "completed",
+        input: { command: "npm test" },
+        time: { start: 4100, end: commandEnd },
+      }),
+      {
+        type: "step_finish",
+        timestamp: commandEnd,
+        part: { cost: 0, tokens: { input: 10, output: 100, reasoning: 40 } },
+      },
+    );
+
+  const quick = parseOpencode(step(5000), CTX);
+  const slow = parseOpencode(step(60_000), CTX);
+  // The reasoning window is 1200-4000; the 56 s shell run is not model time.
+  assert.equal(quick.genMs, 2800);
+  assert.equal(slow.genMs, 2800);
+  assert.deepEqual(speedOf(slow, 61_000), speedOf(quick, 61_000));
+});
+
+test("prefill before the first reasoning part is not generation time", () => {
+  const raw = jsonl(
+    { type: "step_start", timestamp: 1000, part: { id: "s1" } },
+    {
+      type: "reasoning",
+      timestamp: 6000,
+      part: { id: "r1", text: "late thought", time: { start: 4000, end: 6000 } },
+    },
+    {
+      type: "step_finish",
+      timestamp: 6000,
+      part: { cost: 0, tokens: { input: 10, output: 20, reasoning: 30 } },
+    },
+  );
+
+  // Three seconds of prompt reading (1000-4000) are outside the part window.
+  assert.equal(parseOpencode(raw, CTX).genMs, 2000);
+});
+
+test("a step with a long prefill does not lower the generation speed", () => {
+  // A slow request (the gap from the previous step_finish to this step_start)
+  // is outside the step, so it is not model time.
+  const step = (start: number) =>
+    jsonl(
+      { type: "step_start", timestamp: start, part: { id: `s${start}` } },
+      { type: "text", timestamp: start + 2000, part: { id: `p${start}`, text: "some output", time: { start, end: start + 2000 } } },
+      { type: "step_finish", timestamp: start + 2000, part: { cost: 0, tokens: { input: 10, output: 100, reasoning: 0 } } },
+    );
+
+  const fast = parseOpencode(step(1000) + step(4500), CTX);
+  const slow = parseOpencode(step(1000) + step(90_000), CTX); // 84 s of prefill and queue
+  assert.equal(speedOf(fast, 10_000).avgTokPerSec, 50);
+  assert.equal(speedOf(slow, 200_000).avgTokPerSec, 50);
 });
 
 test("tool kinds: read, edit, write, search, web, other", () => {
@@ -262,6 +356,37 @@ test("text and reasoning parts become text and thinking rows", () => {
   assert.equal(actions[3].kind, "thinking");
 });
 
+test("a finished reasoning part carries its duration and full text", () => {
+  const raw = jsonl(
+    { type: "step_start", timestamp: 1000, part: { id: "s1" } },
+    {
+      type: "reasoning",
+      timestamp: 8000,
+      part: { id: "r1", text: "First line\nSecond line", time: { start: 1000, end: 8000 } },
+    },
+  );
+
+  const [a] = parseOpencode(raw, CTX).actions;
+  assert.equal(a.kind, "thinking");
+  assert.equal(a.title, "First line");
+  assert.equal(a.output, "First line\nSecond line", "the whole thought, not only the rest");
+  assert.equal(a.durationMs, 7000);
+});
+
+test("an empty reasoning part keeps its duration with no output", () => {
+  const raw = jsonl({
+    type: "reasoning",
+    timestamp: 8000,
+    part: { id: "r1", text: "", time: { start: 1000, end: 8000 } },
+  });
+
+  const [a] = parseOpencode(raw, CTX).actions;
+  assert.equal(a.kind, "thinking");
+  assert.equal(a.title, "Thought");
+  assert.equal(a.output, undefined, "nothing to expand");
+  assert.equal(a.durationMs, 7000);
+});
+
 test("error events become error rows", () => {
   const raw = jsonl({ type: "error", timestamp: 1000, error: { message: "rate limited\ntry later" } });
   const [a] = parseOpencode(raw, CTX).actions;
@@ -305,7 +430,8 @@ test("an empty stream parses to nothing", () => {
   const parsed = parseOpencode("", CTX);
   assert.deepEqual(parsed.actions, []);
   assert.equal(parsed.costUsd, 0);
-  assert.equal(parsed.modelMs, 0);
+  assert.equal(parsed.genMs, 0);
+  assert.equal(parsed.genOutput, 0);
   assert.equal(parsed.lastAt, null);
   assert.deepEqual(parsed.outputSamples, []);
   assert.deepEqual(parsed.steps, []);
@@ -327,7 +453,8 @@ test("the recorded fixture parses into every tool kind we found", () => {
   assert.ok(parsed.tokens.input > 0);
   assert.ok(parsed.tokens.output > 0);
   assert.ok(parsed.costUsd > 0);
-  assert.ok(parsed.modelMs > 0);
+  assert.ok(parsed.genMs > 0);
+  assert.ok(parsed.genOutput > 0);
   assert.notEqual(parsed.lastAt, null);
 
   const stepFinishes = FIXTURE.split("\n").filter((l) => l.includes('"step_finish"')).length;

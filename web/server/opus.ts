@@ -10,10 +10,14 @@
 import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import * as C from "../../src/core.js";
 import type {
   Action,
+  Attachment,
+  OpusContext,
+  OpusEffort,
   OpusPhase,
   OpusSessionInfo,
   OpusState,
@@ -25,20 +29,98 @@ import type {
   Usage,
   UsageBucket,
 } from "../shared/types.ts";
+import { OPUS_EFFORTS, OPUS_MODELS } from "../shared/types.ts";
 import { notify as defaultNotify } from "./notify.ts";
-import { phaseAfterTurn, phaseFor, parseClaude, streamEventInfo } from "./parse/claude.ts";
+import { phaseAfterTurn, phaseFor, parseClaude, speedOf as claudeSpeedOf, streamEventInfo } from "./parse/claude.ts";
 import type { ClaudeParse, RateWindows } from "./parse/claude.ts";
 import { zeroOpusUsage, zeroTokens, zeroUsageBucket } from "./opus-stub.ts";
-import type { OpusProvider } from "./opus-stub.ts";
+import type { OpusProvider, OpusSettings } from "./opus-stub.ts";
 
 const DEFAULT_MODEL = "claude-opus-5-5";
-const IDLE_KILL_MS = 30 * 60_000; // keep a live process this long after a turn
+const DEFAULT_EFFORT: OpusEffort = "high";
+const DEFAULT_IDLE_MIN = 60;
 const INIT_TIMEOUT_MS = 20_000;
 const STDERR_TAIL = 4000;
+
+// The skills Opus keeps. Everything else found in ~/.claude/skills is turned
+// off in the generated settings file. FOREMAN_OPUS_SKILLS overrides the list.
+const DEFAULT_SKILLS = ["foreman", "antialgorithm", "antislop-design", "ste80-humanizer"];
+// Claude Code 2.1.330 ships a few skills inside builtin plugins; they are not
+// covered by disableBundledSkills and have to be named one by one.
+const BUNDLED_SKILLS = ["design", "doctor", "plugin-authoring"];
+// The MCP servers Opus keeps; the rest of ~/.claude.json stays out.
+const KEEP_MCP_SERVERS = ["foreman", "shared-memory"];
+
+// Context window per model, in tokens. The result line's `modelUsage` reports
+// the real window, so this table is only the fallback for a session that has
+// not answered yet.
+const MODEL_CONTEXT: Record<string, number> = {
+  "claude-opus-5-5": 200_000,
+  "claude-fable-5-2": 200_000,
+  "claude-sonnet-5-5": 200_000,
+};
+const DEFAULT_CONTEXT = 200_000;
+
 const SYSTEM_PROMPT =
   "You are the foreman orchestrator. Follow the foreman skill at ~/.claude/skills/foreman/SKILL.md for this whole session. " +
   "The user talks to you through the foreman web dashboard; they cannot answer AskUserQuestion, so ask questions in plain text and end your turn.";
-const DISALLOWED_TOOLS = "Edit,Write,NotebookEdit,AskUserQuestion";
+
+// Tools Opus never needs. They cost tokens in the tool schema on every call.
+const DISALLOWED_TOOLS = [
+  "Edit",
+  "Write",
+  "NotebookEdit",
+  "AskUserQuestion",
+  "Artifact",
+  "ArtifactComments",
+  "ArtifactData",
+  "CronCreate",
+  "CronDelete",
+  "CronList",
+  "DesignSync",
+  "EnterWorktree",
+  "ExitWorktree",
+  "ListAgents",
+  "Monitor",
+  "PushNotification",
+  "RemoteTrigger",
+  "ReportFindings",
+  "ScheduleWakeup",
+  "SendMessage",
+  "Workflow",
+  "Task",
+  "TaskStop",
+  // The names 2.1.330 actually uses for the task list and plan mode, plus the
+  // Claude Projects pair a signed-in session gets.
+  "TaskCreate",
+  "TaskGet",
+  "TaskList",
+  "TaskUpdate",
+  "EnterPlanMode",
+  "ExitPlanMode",
+  "SendToProject",
+  "SendToProjectContext",
+].join(",");
+
+// The only environment the child gets. In particular no CLAUDE_CODE_PLUGIN_DIRS
+// and no CLAUDE_CODE_* from a desktop app parent: those leak plugins and
+// machine-specific settings into the session.
+const ENV_KEYS = ["HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "TERM"];
+
+// Opus must reach Anthropic on the user's Claude subscription, whatever the
+// env block of ~/.claude/settings.json says. That file may route Claude Code to
+// a local model (base URL, API key, model name); these values override it in
+// the generated --settings file and in the child env. An empty value clears a
+// setting: with no base URL, key or token, claude uses its own login, and with
+// no context limit it uses the model's real window.
+const ANTHROPIC_ENV: Record<string, string> = {
+  ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+  ANTHROPIC_API_KEY: "",
+  ANTHROPIC_AUTH_TOKEN: "",
+  ANTHROPIC_MODEL: "",
+  CLAUDE_CODE_MAX_CONTEXT_TOKENS: "",
+};
+
 // Commands the dashboard may run without asking, one rule each. Read-only only:
 // `find` stays out because `find -exec` and `-delete` change files.
 const BASH_RULES = [
@@ -65,10 +147,20 @@ const ALLOWED_TOOLS = [
   "Glob",
   "WebSearch",
   "WebFetch",
+  "Skill",
+  "ToolSearch",
   "TodoWrite",
   "mcp__foreman__*",
+  "mcp__shared-memory__*",
   ...BASH_RULES.map((rule) => `Bash(${rule}:*)`),
-].join(",");
+];
+
+// Uploaded files live outside the project, so the child gets them through
+// --add-dir and this one pre-allowed Read rule.
+function allowedTools(attachmentsDir: string): string {
+  const read = `Read(/${attachmentsDir.replace(/^\/+/, "")}/**)`;
+  return [...ALLOWED_TOOLS, read].join(",");
+}
 
 export interface OpusManagerOptions {
   home?: string;                          // foreman home; default C.HOME
@@ -76,6 +168,9 @@ export interface OpusManagerOptions {
   claudePath?: string;                    // default FOREMAN_CLAUDE, then "claude"
   model?: string;                         // default FOREMAN_CLAUDE_MODEL, then the tested model
   idleMs?: number;                        // kill the process after this long without a turn
+  claudeHome?: string;                    // ~ that holds .claude.json and .claude/ (tests)
+  skills?: string[];                      // skills to keep; default FOREMAN_OPUS_SKILLS
+  contextLimit?: number;                  // window size; default the settings env or the table
   notify?: (title: string, body: string) => void;
   env?: NodeJS.ProcessEnv;                // extra env for the child (tests)
   now?: () => number;
@@ -122,6 +217,8 @@ interface Runtime {
   since: number;
   activity?: string;
   model: string | null;
+  settings: ProjectSettings;             // what the next process spawns with
+  restartAfterTurn: boolean;             // a settings change waits for the turn
   lastError?: string;
   rateLimit: RateWindows | null;
   sessions: Map<string, SessionRecord>;
@@ -131,10 +228,16 @@ interface Runtime {
   lastState: string;
   stdoutBuf: string;
   stderr: string;
-  messageStart: number | null;
+  messageStart: number | null;           // message_start of the current message
+  messageFirst: number | null;           // its first content delta: when generation began
   initWaiters: InitWaiter[];
   pending: Map<string, PermissionRequest>;
   idleTimer: NodeJS.Timeout | null;
+}
+
+interface ProjectSettings {
+  model: string;
+  effort: OpusEffort;
 }
 
 interface FileParse {
@@ -171,8 +274,19 @@ function emptyParse(): ClaudeParse {
     samples: [],
     costs: [],
     costUsd: 0,
-    modelMs: 0,
+    genMs: 0,
+    genOutput: 0,
     contextTokens: null,
+    context: {
+      used: null,
+      startupTokens: null,
+      contextWindow: null,
+      compactions: 0,
+      lastCompactAt: null,
+      skills: [],
+      mcpServers: [],
+      toolCount: 0,
+    },
     lastText: "",
     stoppedWithQuestion: false,
     failed: false,
@@ -199,12 +313,175 @@ function dayOf(at: number): string {
   return new Date(at).toISOString().slice(0, 10);
 }
 
+// ── what the child process is allowed to see ──
+
+function readJson(file: string): Rec | null {
+  try {
+    const value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    return isRec(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonFile(file: string, value: unknown): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+// Every skill folder under ~/.claude/skills, minus `synced` (handled below) and
+// minus the keep list. `~/.agents/skills` is scanned too: this machine keeps a
+// second copy of some skills there, and a name left in either place still shows
+// up in the session.
+export function skillNamesToDisable(claudeHome: string, keep: string[]): string[] {
+  const keepSet = new Set(keep);
+  const off = new Set<string>();
+  for (const base of [path.join(claudeHome, ".claude", "skills"), path.join(claudeHome, ".agents", "skills")]) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(base, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name === "synced") continue;
+      if (!keepSet.has(entry.name)) off.add(entry.name);
+    }
+  }
+  // The claude.ai account bundle: ~/.claude/skills/synced/<account>/<skill>. It
+  // only loads once a session is signed in with the subscription, and its
+  // skills answer to their bare name in skillOverrides.
+  for (const account of listDirs(path.join(claudeHome, ".claude", "skills", "synced"))) {
+    for (const name of listDirs(account)) {
+      const bare = path.basename(name);
+      if (!keepSet.has(bare)) off.add(bare);
+    }
+  }
+  for (const name of BUNDLED_SKILLS) if (!keepSet.has(name)) off.add(name);
+  return [...off].sort();
+}
+
+function listDirs(base: string): string[] {
+  try {
+    return fs
+      .readdirSync(base, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(base, entry.name));
+  } catch {
+    return [];
+  }
+}
+
+// Plugins the account synced from claude.ai: ~/.claude/plugins/synced/<account>/
+// <name or a uuid>/.claude-plugin/plugin.json. They load once a session is
+// signed in, so they are turned off by "<name>@synced".
+export function syncedPluginNames(claudeHome: string): string[] {
+  const names = new Set<string>();
+  for (const account of listDirs(path.join(claudeHome, ".claude", "plugins", "synced"))) {
+    for (const dir of listDirs(account)) {
+      const manifest = readJson(path.join(dir, ".claude-plugin", "plugin.json"));
+      const name = manifest ? str(manifest.name) : "";
+      names.add(name || path.basename(dir));
+    }
+  }
+  return [...names].sort();
+}
+
+export interface SpawnConfig {
+  mcpConfig: string;   // --mcp-config file, only the kept MCP servers
+  settings: string;    // --settings file: user plugins and skills off
+  attachments: string; // --add-dir for uploaded files
+}
+
+// The two files that slim the session down, written on every spawn so a
+// changed ~/.claude.json or ~/.claude/settings.json is picked up.
+export function writeSpawnConfig(home: string, claudeHome: string, keep: string[]): SpawnConfig {
+  const dir = path.join(path.resolve(home), "opus");
+  const mcpFile = path.join(dir, "mcp.json");
+  const settingsFile = path.join(dir, "settings.json");
+
+  const claudeJson = readJson(path.join(claudeHome, ".claude.json")) ?? {};
+  const allServers = isRec(claudeJson.mcpServers) ? claudeJson.mcpServers : {};
+  const mcpServers: Rec = {};
+  for (const name of KEEP_MCP_SERVERS) {
+    if (isRec(allServers[name])) mcpServers[name] = allServers[name];
+  }
+  writeJsonFile(mcpFile, { mcpServers });
+
+  const settings = readJson(path.join(claudeHome, ".claude", "settings.json")) ?? {};
+  const enabled = isRec(settings.enabledPlugins) ? settings.enabledPlugins : {};
+  const enabledPlugins: Record<string, boolean> = {};
+  for (const key of Object.keys(enabled)) enabledPlugins[key] = false;
+  // Account-synced plugins are not keys of user settings; they are named here.
+  for (const name of syncedPluginNames(claudeHome)) enabledPlugins[`${name}@synced`] = false;
+  const skillOverrides: Record<string, "off"> = {};
+  for (const name of skillNamesToDisable(claudeHome, keep)) skillOverrides[name] = "off";
+  // The env block comes last so it overrides the user's: the subscription, not
+  // whatever local model that file routes to.
+  writeJsonFile(settingsFile, {
+    enabledPlugins,
+    disableBundledSkills: true,
+    skillOverrides,
+    env: ANTHROPIC_ENV,
+  });
+
+  return {
+    mcpConfig: mcpFile,
+    settings: settingsFile,
+    attachments: path.join(path.resolve(home), "attachments"),
+  };
+}
+
+// HOME, PATH and friends only, plus the FOREMAN_* vars, the Anthropic routing
+// above, and whatever the caller adds (tests). A desktop app parent leaks
+// CLAUDE_CODE_PLUGIN_DIRS and other CLAUDE_CODE_* values into every child, and
+// its ANTHROPIC_* may point at a local gateway; none of that may reach Opus.
+export function childEnv(extra?: NodeJS.ProcessEnv, source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of ENV_KEYS) {
+    const value = source[key];
+    if (value !== undefined) env[key] = value;
+  }
+  for (const [key, value] of Object.entries(source)) {
+    if (key.startsWith("FOREMAN_") && value !== undefined) env[key] = value;
+  }
+  for (const [key, value] of Object.entries(ANTHROPIC_ENV)) env[key] = value;
+  for (const [key, value] of Object.entries(extra ?? {})) {
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
+// FOREMAN_IDLE_MIN minutes, 60 by default; 0 turns the kill off.
+export function idleMsFrom(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.FOREMAN_IDLE_MIN;
+  if (raw === undefined || raw.trim() === "") return DEFAULT_IDLE_MIN * 60_000;
+  const minutes = Number(raw);
+  if (!Number.isFinite(minutes) || minutes < 0) return DEFAULT_IDLE_MIN * 60_000;
+  return Math.round(minutes * 60_000);
+}
+
+// FOREMAN_OPUS_SKILLS is a comma list; unset keeps the default four.
+export function skillsFromEnv(env: NodeJS.ProcessEnv = process.env): string[] {
+  const raw = env.FOREMAN_OPUS_SKILLS;
+  if (raw === undefined) return [...DEFAULT_SKILLS];
+  return raw
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+}
+
 export function createOpusManager(options: OpusManagerOptions): OpusManager {
-  const dir = path.join(path.resolve(options.home ?? C.HOME), "opus");
+  const home = path.resolve(options.home ?? C.HOME);
+  const dir = path.join(home, "opus");
   const clock = options.now ?? Date.now;
-  const idleMs = options.idleMs ?? IDLE_KILL_MS;
+  const idleMs = options.idleMs ?? idleMsFrom(options.env ?? process.env);
   const claudePath = options.claudePath ?? process.env.FOREMAN_CLAUDE ?? "claude";
   const model = options.model ?? process.env.FOREMAN_CLAUDE_MODEL ?? DEFAULT_MODEL;
+  const claudeHome = path.resolve(options.claudeHome ?? process.env.HOME ?? os.homedir());
+  const keepSkills = options.skills ?? skillsFromEnv(options.env ?? process.env);
   const notifyFn = options.notify ?? defaultNotify;
   const runtimes = new Map<ProjectKey, Runtime>();
   const listeners = new Set<(e: ServerEvent) => void>();
@@ -275,7 +552,13 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     try {
       fs.mkdirSync(dir, { recursive: true });
       const tmp = `${stateFile(rt.project)}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ current: rt.current, sessions }, null, 2));
+      const state = {
+        current: rt.current,
+        sessions,
+        model: rt.settings.model,
+        effort: rt.settings.effort,
+      };
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
       fs.renameSync(tmp, stateFile(rt.project));
     } catch {
       /* the dashboard keeps working from memory */
@@ -293,6 +576,8 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       phase: "offline",
       since: clock(),
       model: null,
+      settings: { model, effort: DEFAULT_EFFORT },
+      restartAfterTurn: false,
       rateLimit: null,
       sessions: new Map(),
       text: "",
@@ -302,14 +587,16 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       stdoutBuf: "",
       stderr: "",
       messageStart: null,
+      messageFirst: null,
       initWaiters: [],
       pending: new Map(),
       idleTimer: null,
     };
     runtimes.set(project, rt);
 
-    // The state file names the current session and remembers titles; the
-    // files on disk add any session the state file lost.
+    // The state file names the current session, remembers titles and holds the
+    // model and effort the next process spawns with; the files on disk add any
+    // session the state file lost.
     let current: string | null = null;
     let stored: Rec[] = [];
     try {
@@ -317,6 +604,9 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       if (isRec(raw)) {
         current = str(raw.current) || null;
         stored = Array.isArray(raw.sessions) ? raw.sessions.filter(isRec) : [];
+        if (str(raw.model)) rt.settings.model = str(raw.model);
+        const effort = str(raw.effort);
+        if ((OPUS_EFFORTS as readonly string[]).includes(effort)) rt.settings.effort = effort as OpusEffort;
       }
     } catch {
       current = null;
@@ -365,24 +655,43 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     return rt;
   }
 
+  // Context diagnostics for OpusState.context. Null until a model call has
+  // reported usage: the window size alone says nothing yet.
+  function contextOf(rt: Runtime, parse: ClaudeParse): OpusContext | null {
+    const measured = parse.context.used;
+    if (measured === null) return null;
+    return {
+      used: measured,
+      limit:
+        options.contextLimit ??
+        parse.context.contextWindow ??
+        MODEL_CONTEXT[parse.model ?? rt.settings.model] ??
+        DEFAULT_CONTEXT,
+      startupTokens: parse.context.startupTokens,
+      compactions: parse.context.compactions,
+      lastCompactAt: parse.context.lastCompactAt,
+      skills: parse.context.skills,
+      mcpServers: parse.context.mcpServers,
+      toolCount: parse.context.toolCount,
+    };
+  }
+
   function stateOf(rt: Runtime, now: number): OpusState {
     const parse = rt.current ? rt.parse : emptyParse();
     const tokens = parse.tokens;
-    const avgTokPerSec = parse.modelMs >= 1000 ? tokens.output / (parse.modelMs / 1000) : null;
-    const recent = parse.samples.filter((sample) => sample.at > now - 60_000);
-    const recentTokPerSec = recent.length
-      ? recent.reduce((n, sample) => n + sample.tokens.output, 0) / 60
-      : null;
     const state: OpusState = {
       project: rt.project,
       sessionId: rt.current,
       phase: rt.phase,
       since: rt.since,
-      model: rt.model,
+      model: rt.child !== null ? rt.model ?? rt.settings.model : rt.settings.model,
       tokens: { ...tokens },
       apiEquivCostUsd: parse.costUsd,
-      speed: { avgTokPerSec, recentTokPerSec },
+      speed: claudeSpeedOf(parse, now),
       contextTokens: parse.contextTokens,
+      processAlive: rt.child !== null,
+      effort: rt.settings.effort,
+      context: contextOf(rt, parse),
     };
     if (rt.activity) state.activity = rt.activity;
     if (rt.rateLimit) {
@@ -499,6 +808,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     if (rt.child !== child) return; // a newer process replaced this one
     rt.child = null;
     rt.messageStart = null;
+    rt.messageFirst = null;
     clearIdle(rt);
     clearPending(rt);
     if (reason === "interrupt") {
@@ -548,7 +858,9 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     setPhase(rt, "offline");
   }
 
-  function spawnedArgs(rt: Runtime): string[] {
+  // The slim launch: only the kept MCP servers, only the kept skills, a clean
+  // environment, and no tools Opus never uses.
+  function spawnedArgs(rt: Runtime, config: SpawnConfig): string[] {
     const args = [
       "-p",
       "--input-format",
@@ -558,17 +870,26 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       "--verbose",
       "--include-partial-messages",
       "--model",
-      model,
+      rt.settings.model,
+      "--effort",
+      rt.settings.effort,
       "--permission-prompts",
       "host",
       "--permission-prompt-tool",
       "stdio",
+      "--strict-mcp-config",
+      "--mcp-config",
+      config.mcpConfig,
+      "--settings",
+      config.settings,
+      "--add-dir",
+      config.attachments,
       "--append-system-prompt",
       SYSTEM_PROMPT,
       "--disallowedTools",
       DISALLOWED_TOOLS,
       "--allowedTools",
-      ALLOWED_TOOLS,
+      allowedTools(config.attachments),
     ];
     if (rt.current) args.push("--resume", rt.current);
     return args;
@@ -578,15 +899,23 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     if (rt.child && rt.child.exitCode === null) return rt.child;
     const root = options.projectRoot(rt.project);
     if (!root) throw new Error(`unknown project ${rt.project}`);
-    const child = spawn(claudePath, spawnedArgs(rt), {
+    const config = writeSpawnConfig(home, claudeHome, keepSkills);
+    try {
+      fs.mkdirSync(config.attachments, { recursive: true });
+    } catch {
+      /* uploads create it; a missing path just means no attachments yet */
+    }
+    const child = spawn(claudePath, spawnedArgs(rt, config), {
       cwd: root,
       stdio: "pipe",
-      env: { ...process.env, ...options.env },
+      env: childEnv(options.env),
     });
     rt.child = child;
     rt.stdoutBuf = "";
     rt.stderr = "";
     rt.rateLimit = null;
+    // A new process already carries the saved settings; no restart is pending.
+    rt.restartAfterTurn = false;
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
@@ -632,12 +961,16 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       if (!info) return;
       if (info.kind === "start") {
         rt.messageStart = receivedAt;
+        rt.messageFirst = null;
         return;
       }
       if (info.kind === "stop") {
         rt.messageStart = null;
         return;
       }
+      // The first content delta of the message (text, thinking or tool input)
+      // is when the model started emitting tokens: the generation clock.
+      if (rt.messageFirst === null) rt.messageFirst = receivedAt;
       if (info.text) {
         emit({ type: "opus_text", project: rt.project, text: info.text });
         if (rt.phase !== "needs_permission" && rt.phase !== "thinking") setPhase(rt, "thinking");
@@ -646,26 +979,39 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     }
 
     if (type === "system") {
-      if (parsed.subtype !== "init") return;
-      const id = str(parsed.session_id);
-      if (str(parsed.model)) rt.model = str(parsed.model);
-      if (id && !rt.current) {
-        rt.current = id;
-        rt.text = "";
-        rt.parse = emptyParse();
-        rt.emitted.clear();
+      if (parsed.subtype === "init") {
+        const id = str(parsed.session_id);
+        if (str(parsed.model)) rt.model = str(parsed.model);
+        if (id && !rt.current) {
+          rt.current = id;
+          rt.text = "";
+          rt.parse = emptyParse();
+          rt.emitted.clear();
+        }
+        if (id && !rt.sessions.has(id)) {
+          rt.sessions.set(id, { id, project: rt.project, startedAt: clock(), lastAt: clock(), firstMessage: "" });
+        }
+        // The init line holds the skills, MCP servers and tools of this process;
+        // the session file keeps it so a restart can still show them.
+        if (rt.current) {
+          appendLine(rt, { ...parsed, t: receivedAt });
+          syncActions(rt);
+        }
+        const waiters = rt.initWaiters;
+        rt.initWaiters = [];
+        for (const waiter of waiters) {
+          clearTimeout(waiter.timer);
+          waiter.resolve(id);
+        }
+        persistState(rt);
+        emitState(rt);
+        return;
       }
-      if (id && !rt.sessions.has(id)) {
-        rt.sessions.set(id, { id, project: rt.project, startedAt: clock(), lastAt: clock(), firstMessage: "" });
+      if (parsed.subtype === "compact_boundary") {
+        appendLine(rt, { ...parsed, t: receivedAt });
+        syncActions(rt);
+        emitState(rt);
       }
-      const waiters = rt.initWaiters;
-      rt.initWaiters = [];
-      for (const waiter of waiters) {
-        clearTimeout(waiter.timer);
-        waiter.resolve(id);
-      }
-      persistState(rt);
-      emitState(rt);
       return;
     }
 
@@ -717,6 +1063,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     if (type === "assistant") {
       const record: Rec = { ...parsed, t: receivedAt };
       if (rt.messageStart !== null) record.tStart = rt.messageStart;
+      if (rt.messageFirst !== null) record.tFirst = rt.messageFirst;
       appendLine(rt, record);
       syncActions(rt);
       const message = isRec(parsed.message) ? parsed.message : {};
@@ -748,6 +1095,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       appendLine(rt, { ...parsed, t: receivedAt });
       syncActions(rt);
       rt.messageStart = null;
+      rt.messageFirst = null;
       if (rt.parse.failed && rt.parse.lastError) rt.lastError = rt.parse.lastError;
       else rt.lastError = undefined;
       const phase = rt.parse.failed ? "error" : phaseAfterTurn(rt.parse.lastText);
@@ -765,7 +1113,14 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       }
       persistState(rt);
       emitState(rt);
-      scheduleIdle(rt);
+      if (rt.restartAfterTurn) {
+        // A settings change waited for this turn. Stop now; the next message
+        // resumes the same session with the new model and effort.
+        rt.restartAfterTurn = false;
+        killProcess(rt, "new");
+      } else {
+        scheduleIdle(rt);
+      }
       return;
     }
 
@@ -796,7 +1151,28 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     });
   }
 
-  async function send(project: ProjectKey, text: string): Promise<string> {
+  // The user turn as the CLI wants it: one image block per image, then the text
+  // with one `Attached: <path> (<type>, <size>)` line per file. Non-images are
+  // passed by path only.
+  function userContent(body: string, attachments: Attachment[]): string | Rec[] {
+    if (attachments.length === 0) return body;
+    const blocks: Rec[] = [];
+    for (const attachment of attachments) {
+      if (!attachment.isImage) continue;
+      let data: string;
+      try {
+        data = fs.readFileSync(attachment.path).toString("base64");
+      } catch {
+        continue; // the file went away; the text line still names it
+      }
+      blocks.push({ type: "image", source: { type: "base64", media_type: attachment.type, data } });
+    }
+    const lines = attachments.map((a) => `Attached: ${a.path} (${a.type}, ${a.size})`);
+    blocks.push({ type: "text", text: [body, ...lines].join("\n") });
+    return blocks;
+  }
+
+  async function send(project: ProjectKey, text: string, attachments: Attachment[] = []): Promise<string> {
     const body = text.trim();
     if (!body) throw new Error("text is required");
     const rt = ensureRuntime(project);
@@ -805,7 +1181,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     ensureProcess(rt);
     // The CLI prints its init line only after the first message, so write the
     // message first and learn the session id from init.
-    const sent = writeStdin(rt, { type: "user", message: { role: "user", content: body } });
+    const sent = writeStdin(rt, { type: "user", message: { role: "user", content: userContent(body, attachments) } });
     if (!sent) {
       rt.lastError = "could not write to the Claude Code process";
       setPhase(rt, "error");
@@ -815,7 +1191,10 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     if (!rt.current) throw new Error("Claude Code started without a session id");
 
     clearIdle(rt);
-    appendLine(rt, { type: "user", message: { role: "user", content: body }, t: at });
+    const names = attachments.map((a) => a.name);
+    const record: Rec = { type: "user", message: { role: "user", content: body }, t: at };
+    if (names.length > 0) record.attachments = names;
+    appendLine(rt, record);
     syncActions(rt);
     const action: Action = {
       id: `opus:${rt.current}:user:${rt.parse.userMessages}`,
@@ -826,12 +1205,61 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       title: firstLine(body),
       status: "ok",
     };
-    const rest = body.split("\n").slice(1).join("\n").trim();
-    if (rest) action.output = rest;
+    // The pane reads this as the attachment chips: names only, one per line.
+    if (names.length > 0) action.output = names.join("\n");
     emitAction(rt, action);
     setPhase(rt, "thinking");
     persistState(rt);
     return "Sent to Opus.";
+  }
+
+  // Model and effort per project. Offline: save for the next process. Idle: stop
+  // the process now so the next message resumes with the new flags. Mid-turn:
+  // stop when the turn ends.
+  async function setSettings(project: ProjectKey, settings: OpusSettings): Promise<string> {
+    const rt = ensureRuntime(project);
+    if (settings.model === undefined && settings.effort === undefined) {
+      throw new Error("model or effort is required");
+    }
+    if (settings.model !== undefined && !OPUS_MODELS.some((entry) => entry.id === settings.model)) {
+      throw new Error(`unknown model ${settings.model}`);
+    }
+    if (settings.effort !== undefined && !OPUS_EFFORTS.includes(settings.effort)) {
+      throw new Error(`unknown effort ${settings.effort}`);
+    }
+    if (settings.model !== undefined) rt.settings.model = settings.model;
+    if (settings.effort !== undefined) rt.settings.effort = settings.effort;
+    persistState(rt);
+    const used = `${rt.settings.model} at ${rt.settings.effort} effort`;
+    const alive = rt.child !== null && rt.child.exitCode === null;
+    if (alive && turnRunning(rt)) {
+      rt.restartAfterTurn = true;
+      emitState(rt);
+      return `${used} applies after this turn: the session restarts then and keeps its history.`;
+    }
+    if (alive) {
+      killProcess(rt, "new");
+      return `${used}: the process restarted. Your next message resumes this session.`;
+    }
+    emitState(rt);
+    return `Saved. Your next message starts this session with ${used}.`;
+  }
+
+  // A turn is running between a user message and the result line; a pending
+  // permission request belongs to that turn.
+  function turnRunning(rt: Runtime): boolean {
+    if (rt.child === null) return false;
+    switch (rt.phase) {
+      case "thinking":
+      case "tool":
+      case "waiting_builders":
+      case "reviewing":
+      case "merging":
+      case "needs_permission":
+        return true;
+      default:
+        return rt.messageStart !== null;
+    }
   }
 
   async function newSession(project: ProjectKey): Promise<string> {
@@ -843,8 +1271,10 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     rt.parse = emptyParse();
     rt.emitted.clear();
     rt.messageStart = null;
+    rt.messageFirst = null;
     rt.lastError = undefined;
     rt.activity = undefined;
+    rt.restartAfterTurn = false;
     clearIdle(rt);
     setPhase(rt, "offline");
     persistState(rt);
@@ -908,8 +1338,8 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     const byProject: Record<ProjectKey, UsageBucket> = {};
     const day = dayOf(clock());
     const month = day.slice(0, 7);
-    let totalOutput = 0;
-    let totalModelMs = 0;
+    let totalGenOutput = 0;
+    let totalGenMs = 0;
 
     let names: string[];
     try {
@@ -940,12 +1370,14 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
         if (costDay === day) result.today.costUsd += cost.costUsd;
         if (costDay.slice(0, 7) === month) result.month.costUsd += cost.costUsd;
       }
-      totalOutput += parsed.tokens.output;
-      totalModelMs += parsed.modelMs;
+      totalGenOutput += parsed.genOutput;
+      totalGenMs += parsed.genMs;
     }
 
     result.byProject = byProject;
-    result.avgTokPerSec = totalModelMs >= 1000 ? totalOutput / (totalModelMs / 1000) : null;
+    // Generation speed of every Opus call that recorded one, all-time: output
+    // tokens over the time the model spent emitting them.
+    result.avgTokPerSec = totalGenMs >= 1000 ? totalGenOutput / (totalGenMs / 1000) : null;
     return result;
   }
 
@@ -1012,6 +1444,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     sessions,
     actions,
     send,
+    setSettings,
     newSession,
     interrupt,
     resolvePermission,

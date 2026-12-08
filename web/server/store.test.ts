@@ -7,7 +7,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ServerEvent } from "../shared/types.ts";
+import type { BuilderLive, ServerEvent, ServicesState } from "../shared/types.ts";
+import { createOpusStub } from "./opus-stub.ts";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-test-"));
 process.env.FOREMAN_HOME = home;
@@ -101,7 +102,17 @@ after(() => {
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test("snapshot carries the project, its plan, both builders and the open question", () => {
+// The store asks git for the branch in the background, so a refresh never waits
+// on it (a blocked folder can hang git). Tests poll instead of assuming it landed.
+async function waitFor(check: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("condition not met in time");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+test("snapshot carries the project, its plan, both builders and the open question", async () => {
   const snapshot = store.snapshot();
   const key = C.projectKey(root);
 
@@ -110,8 +121,8 @@ test("snapshot carries the project, its plan, both builders and the open questio
   assert.equal(project.key, key);
   assert.equal(project.root, root);
   assert.equal(project.name, path.basename(root));
-  assert.equal(typeof project.branch, "string");
   assert.ok((project.lastActivityAt ?? 0) > 0);
+  await waitFor(() => typeof store.snapshot().projects[0].branch === "string");
 
   assert.equal(snapshot.plans.length, 1);
   assert.equal(snapshot.plans[0].project, key);
@@ -311,6 +322,98 @@ test("usage counts each step on the day it finished, not the day the task was cr
   }
 });
 
+test("speeds are generation speed: the tool time and the waits are not model time", () => {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-speed-"));
+  const taskDir = (id: string): string => {
+    const dir = path.join(other, "tasks", id);
+    fs.mkdirSync(dir, { recursive: true });
+    writeJson(path.join(dir, "meta.json"), {
+      id,
+      title: `Task ${id}`,
+      mode: "build",
+      files: [],
+      project: root,
+      depends_on: [],
+      created: new Date().toISOString(),
+      state: "running",
+      cwd: root,
+      branch: null,
+      base: null,
+    });
+    return dir;
+  };
+
+  const now = Date.now();
+  // One call: 2 s of generation with 200 tokens, then a 30 s shell command.
+  const line = (event: unknown): string => JSON.stringify(event) + "\n";
+  const fast = taskDir("tfast");
+  fs.writeFileSync(
+    path.join(fast, "events.jsonl"),
+    line({ type: "step_start", timestamp: now - 40_000, part: { id: "s1" } }) +
+      line({
+        type: "text",
+        timestamp: now - 38_000,
+        part: { id: "p1", text: "hello", time: { start: now - 40_000, end: now - 38_000 } },
+      }) +
+      line({
+        type: "tool_use",
+        timestamp: now - 8_000,
+        part: {
+          id: "c1",
+          tool: "shell",
+          state: {
+            status: "completed",
+            input: { command: "npm test" },
+            time: { start: now - 38_000, end: now - 8_000 },
+          },
+        },
+      }) +
+      line({
+        type: "step_finish",
+        timestamp: now - 8_000,
+        part: { cost: 0, tokens: { input: 10, output: 150, reasoning: 50 } },
+      }),
+  );
+  // A second running builder that generated 100 tokens in 4 s, so the last
+  // minute has both.
+  const slow = taskDir("tslow");
+  fs.writeFileSync(
+    path.join(slow, "events.jsonl"),
+    line({ type: "step_start", timestamp: now - 14_000, part: { id: "s1" } }) +
+      line({
+        type: "text",
+        timestamp: now - 10_000,
+        part: { id: "p1", text: "there", time: { start: now - 14_000, end: now - 10_000 } },
+      }) +
+      line({
+        type: "step_finish",
+        timestamp: now - 10_000,
+        part: { cost: 0, tokens: { input: 10, output: 100, reasoning: 0 } },
+      }),
+  );
+
+  const tempStore = createStore({ home: other, watch: false });
+  try {
+    const snapshot = tempStore.snapshot();
+    const usage = snapshot.usage.builders;
+    // tfast: 200 tokens in 2 s. tslow: 100 tokens in 4 s.
+    assert.equal(
+      Math.round(usage.avgTokPerSec ?? 0),
+      50,
+      "300 tokens over 6 s of generation, not over the 40 s the steps took",
+    );
+    const fastBuilder = snapshot.builders.find((builder) => builder.id === "tfast");
+    assert.equal(fastBuilder?.speed.recentTokPerSec, 100);
+    const slowBuilder = snapshot.builders.find((builder) => builder.id === "tslow");
+    assert.equal(slowBuilder?.speed.recentTokPerSec, 25);
+    // Both are running, so the aggregate is the combined rate of both.
+    assert.equal(usage.aggregateTokPerSec, 125);
+  } finally {
+    tempStore.close();
+    fs.rmSync(other, { recursive: true, force: true });
+  }
+});
+
 // A throwaway repo for the diff of a merged task: one commit on a task branch
 // merged with --no-ff, then unrelated work on the main line.
 function diffRepo(): { repo: string; base: string; mergeCommit: string } {
@@ -391,7 +494,7 @@ function addDiffTask(id: string, fields: { project: string; cwd: string; branch:
   });
 }
 
-test("a task with a live worktree diffs committed, uncommitted and untracked work, and changes no git state", () => {
+test("a task with a live worktree diffs committed, uncommitted and untracked work, and changes no git state", async () => {
   const { repo, worktree, base } = worktreeRepo();
   const id = "tdirty";
   addDiffTask(id, { project: repo, cwd: worktree, branch: "foreman/tdirty", base, state: "running" });
@@ -407,9 +510,9 @@ test("a task with a live worktree diffs committed, uncommitted and untracked wor
 
   try {
     // Two calls: the Diffs pane refreshes every 10 s while a task runs.
-    const diff = store.taskDiff(id);
+    const diff = await store.taskDiff(id);
     assert.ok(diff);
-    const again = store.taskDiff(id);
+    const again = await store.taskDiff(id);
     assert.ok(again);
 
     for (const got of [diff, again]) {
@@ -450,7 +553,7 @@ test("a task with a live worktree diffs committed, uncommitted and untracked wor
   }
 });
 
-test("a scout that runs in the project itself has no diff", () => {
+test("a scout that runs in the project itself has no diff", async () => {
   const { repo, base } = worktreeRepo();
   const id = "tscout";
   addDiffTask(id, { project: repo, cwd: repo, branch: "", base, state: "running" });
@@ -458,7 +561,7 @@ test("a scout that runs in the project itself has no diff", () => {
   fs.writeFileSync(path.join(repo, "app.txt"), "one\nnot the scout's change\n");
 
   try {
-    const diff = store.taskDiff(id);
+    const diff = await store.taskDiff(id);
     assert.ok(diff);
     assert.deepEqual(diff.files, []);
   } finally {
@@ -467,14 +570,14 @@ test("a scout that runs in the project itself has no diff", () => {
   }
 });
 
-test("a task whose worktree is gone still diffs its branch", () => {
+test("a task whose worktree is gone still diffs its branch", async () => {
   const { repo, worktree, base } = worktreeRepo();
   const id = "tnowt";
   addDiffTask(id, { project: repo, cwd: worktree, branch: "foreman/tdirty", base, state: "done" });
   fs.rmSync(worktree, { recursive: true, force: true });
 
   try {
-    const diff = store.taskDiff(id);
+    const diff = await store.taskDiff(id);
     assert.ok(diff);
     assert.deepEqual(diff.files.map((file) => file.path), ["committed.txt"], "the committed work survives");
   } finally {
@@ -483,7 +586,7 @@ test("a task whose worktree is gone still diffs its branch", () => {
   }
 });
 
-test("a merged task diffs its merge commit, after the branch is gone", () => {
+test("a merged task diffs its merge commit, after the branch is gone", async () => {
   const { repo, base, mergeCommit } = diffRepo();
   const id = "tmerged";
   const dir = path.join(home, "tasks", id);
@@ -504,7 +607,7 @@ test("a merged task diffs its merge commit, after the branch is gone", () => {
   });
 
   try {
-    const diff = store.taskDiff(id);
+    const diff = await store.taskDiff(id);
     assert.ok(diff);
     assert.deepEqual(diff.files.map((file) => file.path), ["app.txt"], "only the task's own change");
     assert.equal(diff.files[0].additions, 1);
@@ -529,7 +632,7 @@ test("a merged task diffs its merge commit, after the branch is gone", () => {
       branch: "foreman/tdiff",
       base,
     });
-    const fallback = store.taskDiff(old);
+    const fallback = await store.taskDiff(old);
     assert.ok(fallback);
     // The branch is gone in this repo, so base...HEAD is what is left: that
     // includes the later work, which is exactly the old behaviour.
@@ -538,5 +641,171 @@ test("a merged task diffs its merge commit, after the branch is gone", () => {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(path.join(home, "tasks", "toldmerged"), { recursive: true, force: true });
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("registered projects show without tasks, a live Opus process makes a project active, and context survives", () => {
+  const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-registered-")));
+  const registeredRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-registered-a-")));
+  const taskRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-registered-b-")));
+  const taskKey = C.projectKey(taskRoot);
+
+  writeJson(path.join(other, "projects.json"), [{ root: registeredRoot, addedAt: 1234 }]);
+  const dir = path.join(other, "tasks", "tctx");
+  fs.mkdirSync(dir, { recursive: true });
+  writeJson(path.join(dir, "meta.json"), {
+    id: "tctx",
+    title: "Task tctx",
+    mode: "build",
+    files: [],
+    project: taskRoot,
+    depends_on: [],
+    session: "ses_ctx",
+    created: new Date().toISOString(),
+    state: "done",
+    cwd: taskRoot,
+    branch: null,
+    base: null,
+  });
+
+  const stub = createOpusStub();
+  const opus = {
+    ...stub,
+    states: (keys: string[]) =>
+      keys.map((project) => {
+        const base = stub.states([project])[0];
+        return { ...base, project, processAlive: project === taskKey };
+      }),
+  };
+  const context = {
+    used: 100,
+    limit: 1000,
+    compactAt: null,
+    compactions: 0,
+    system: [],
+    toolsTokens: 12,
+    model: "test/model",
+    measuredAt: 1,
+  };
+  let serviceState: ServicesState = {
+    opencode: { state: "running", startedByForeman: true, idleSince: null, stopsAt: null },
+    idleMinutes: 60,
+  };
+  const go = {
+    rolling: { percent: 1, limited: false, resetsAt: 1 },
+    weekly: { percent: 2, limited: false, resetsAt: 2 },
+    monthly: { percent: 3, limited: false, resetsAt: 3 },
+    usageURL: null,
+    fetchedAt: 1,
+  };
+  const services = {
+    state: () => serviceState,
+    usage: () => go,
+    context: (session: string) => (session === "ses_ctx" ? context : undefined),
+    live: () => null,
+    notifyBuilders: () => {},
+    subscribe: () => () => {},
+    start: async () => {},
+    close: () => {},
+  };
+
+  const registeredStore = createStore({ home: other, opus, services, watch: false });
+  try {
+    const snapshot = registeredStore.snapshot();
+    assert.equal(snapshot.projects.length, 2);
+
+    const idle = snapshot.projects.find((project) => project.root === registeredRoot);
+    assert.ok(idle);
+    assert.equal(idle.registered, true);
+    assert.equal(idle.active, false, "no builders and no Opus process");
+
+    const live = snapshot.projects.find((project) => project.root === taskRoot);
+    assert.ok(live);
+    assert.equal(live.registered, false);
+    assert.equal(live.active, true, "the Opus process is alive");
+
+    const builder = snapshot.builders.find((item) => item.id === "tctx");
+    assert.ok(builder);
+    assert.deepEqual(builder.context, context, "the last context survives a stopped builder");
+    assert.ok(snapshot.usage.opencodeGo, "Go usage is in the snapshot");
+    assert.equal(snapshot.services.opencode.state, "running");
+
+    const seen: ServerEvent[] = [];
+    const unsubscribe = registeredStore.subscribe((event) => seen.push(event));
+    serviceState = {
+      ...serviceState,
+      opencode: { ...serviceState.opencode, state: "stopped" },
+    };
+    registeredStore.refresh();
+    unsubscribe();
+    const serviceEvent = seen.find((event) => event.type === "services");
+    assert.ok(serviceEvent, `expected a services event in ${seen.map((event) => event.type).join(",")}`);
+    if (serviceEvent && serviceEvent.type === "services") {
+      assert.equal(serviceEvent.data.opencode.state, "stopped");
+    }
+  } finally {
+    registeredStore.close();
+    fs.rmSync(other, { recursive: true, force: true });
+    fs.rmSync(registeredRoot, { recursive: true, force: true });
+    fs.rmSync(taskRoot, { recursive: true, force: true });
+  }
+});
+
+test("a running builder carries the service live status; a stopped one does not", () => {
+  const liveHome = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-live-"));
+  const addLiveTask = (id: string, session: string, state: string): void => {
+    const dir = path.join(liveHome, "tasks", id);
+    fs.mkdirSync(dir, { recursive: true });
+    writeJson(path.join(dir, "meta.json"), {
+      id,
+      title: `Task ${id}`,
+      mode: "build",
+      files: [],
+      project: root,
+      depends_on: [],
+      session,
+      agent: "builder",
+      created: createdAt,
+      state,
+      cwd: path.join(root, ".foreman", "wt", id),
+      branch: `foreman/${id}`,
+      base: null,
+    });
+    fs.writeFileSync(path.join(dir, "spec.md"), `Spec for ${id}\n`);
+    fs.copyFileSync(eventsFixture, path.join(dir, "events.jsonl"));
+  };
+  addLiveTask("tlive", "ses_live", "running");
+  addLiveTask("tstop", "ses_stop", "done");
+
+  const lives: Record<string, BuilderLive> = {
+    ses_live: { phase: "tool", tool: "shell", title: "npm test", since: 1234 },
+    ses_stop: { phase: "thinking", since: 999 },
+  };
+  const services = {
+    state: (): ServicesState => ({
+      opencode: { state: "running", startedByForeman: true, idleSince: null, stopsAt: null },
+      idleMinutes: 60,
+    }),
+    usage: () => null,
+    context: () => undefined,
+    live: (session: string): BuilderLive | null => lives[session] ?? null,
+    notifyBuilders: () => {},
+    subscribe: () => () => {},
+    start: async () => {},
+    close: () => {},
+  };
+
+  const liveStore = createStore({ home: liveHome, opus: createOpusStub(), services, watch: false });
+  try {
+    const snapshot = liveStore.snapshot();
+    const running = snapshot.builders.find((builder) => builder.id === "tlive");
+    assert.ok(running);
+    assert.deepEqual(running.live, lives.ses_live);
+    const stopped = snapshot.builders.find((builder) => builder.id === "tstop");
+    assert.ok(stopped);
+    assert.equal(stopped.live, null, "only running builders ask the service for live status");
+  } finally {
+    liveStore.close();
+    fs.rmSync(liveHome, { recursive: true, force: true });
   }
 });

@@ -52,10 +52,38 @@ function readLog() {
   return text.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
 }
 
-// A stand-in CLI: records its own path and arguments, then exits 0.
+// A stand-in CLI: records its own path and arguments, then exits 0. Service
+// checks report a running service, so runBuilder does not try to start one.
 function fakeCli(name) {
   const file = path.join(home, name);
-  fs.writeFileSync(file, `#!/bin/sh\nprintf '%s' "$0" > "$FOREMAN_EXIT.cli"\nprintf '%s' "$*" > "$FOREMAN_EXIT.argv"\n`);
+  fs.writeFileSync(file, `#!/bin/sh
+if [ "$1" = "service" ]; then
+  if [ "$2" = "status" ]; then echo "http://127.0.0.1:1"; fi
+  exit 0
+fi
+printf '%s' "$0" > "$FOREMAN_EXIT.cli"
+printf '%s' "$*" > "$FOREMAN_EXIT.argv"
+`);
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
+// A CLI that models a stopped service: status says so until start is called.
+function fakeServiceCli(name) {
+  const file = path.join(home, name);
+  fs.writeFileSync(file, `#!/bin/sh
+if [ "$1" = "service" ]; then
+  printf 'service %s\\n' "$2" >> "$FOREMAN_TEST_LOG"
+  if [ "$2" = "status" ]; then
+    if [ -f "$FOREMAN_TEST_UP" ]; then echo "http://127.0.0.1:1"; else echo "stopped"; fi
+  elif [ "$2" = "start" ]; then
+    : > "$FOREMAN_TEST_UP"
+  fi
+  exit 0
+fi
+printf 'run\\n' >> "$FOREMAN_TEST_LOG"
+printf '%s' "$*" > "$FOREMAN_EXIT.argv"
+`);
   fs.chmodSync(file, 0o755);
   return file;
 }
@@ -81,6 +109,49 @@ test("the OpenCode CLI is resolved on every run, not once at import", async () =
   await until(() => fs.existsSync(path.join(dir, "exit")), "the second run to finish");
 });
 
+test("a builder starts the OpenCode service before run when it is stopped", async () => {
+  const cli = fakeServiceCli("cli-service.sh");
+  const up = path.join(home, "service-up");
+  const log = path.join(home, "service.log");
+  fs.rmSync(up, { force: true });
+  fs.rmSync(log, { force: true });
+  process.env.FOREMAN_TEST_UP = up;
+  process.env.FOREMAN_TEST_LOG = log;
+  process.env.FOREMAN_OPENCODE = cli;
+  const dir = makeTask("tservice");
+
+  C.runBuilder("tservice", "go");
+  await until(() => fs.existsSync(path.join(dir, "exit")), "the run to finish");
+
+  assert.ok(fs.existsSync(up), "the service was started");
+  const calls = fs.readFileSync(log, "utf8").trim().split("\n");
+  assert.deepEqual(calls.slice(0, 3), ["service status", "service start", "service status"]);
+  assert.ok(calls.includes("run"), "the builder run happened after the service was up");
+  assert.match(fs.readFileSync(path.join(dir, "exit.argv"), "utf8"), /--session ses_tservice/);
+  assert.match(
+    fs.readFileSync(path.join(dir, "exit.argv"), "utf8"),
+    /--thinking/,
+    "reasoning parts reach events.jsonl only with --thinking",
+  );
+  delete process.env.FOREMAN_TEST_UP;
+  delete process.env.FOREMAN_TEST_LOG;
+});
+
+test("ensureService leaves an already running service alone", () => {
+  const cli = fakeServiceCli("cli-servicing.sh");
+  const up = path.join(home, "service-up-2");
+  const log = path.join(home, "service-2.log");
+  fs.writeFileSync(up, "");
+  fs.rmSync(log, { force: true });
+  process.env.FOREMAN_TEST_UP = up;
+  process.env.FOREMAN_TEST_LOG = log;
+  process.env.FOREMAN_OPENCODE = cli;
+
+  assert.equal(C.ensureService(), true);
+  assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), ["service status"]);
+  delete process.env.FOREMAN_TEST_UP;
+  delete process.env.FOREMAN_TEST_LOG;
+});
 // A finished run with no done.json: the exit file is there and events.jsonl
 // holds an error. sweepExits is what the planner calls to notice it.
 function dyingTask(id, message, meta = {}) {

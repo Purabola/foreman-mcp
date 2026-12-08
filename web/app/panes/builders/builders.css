@@ -300,6 +300,11 @@
   border-bottom: none;
 }
 
+.bd-live {
+  padding: var(--sp-2) 0;
+  border-top: 1px solid var(--border);
+}
+
 .bd-timeline .bd-jump {
   position: absolute;
   right: 0;
@@ -505,3 +510,111 @@
   background: var(--warn-bg);
   border-radius: var(--r-tag);
 }
+
+/* ── detail: context panel ── */
+
+.ctx-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.ctx-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: var(--sp-2) var(--sp-3);
+  margin: 0;
+}
+
+.ctx-fact {
+  min-width: 0;
+}
+
+.ctx-fact dt {
+  font-size: var(--fs-xs);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.ctx-fact dd {
+  margin: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The model id is long: give it the whole row and let it wrap. */
+.ctx-fact-wide {
+  grid-column: 1 / -1;
+}
+
+.ctx-fact-wide dd {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.ctx-table-wrap {
+  overflow-x: auto;
+}
+
+.ctx-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+}
+
+.ctx-table th,
+.ctx-table td {
+  padding: 4px 6px;
+  text-align: left;
+  vertical-align: middle;
+  border-bottom: 1px solid var(--border);
+}
+
+.ctx-table thead th {
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border-bottom-color: var(--border-strong);
+}
+
+.ctx-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.ctx-table td.is-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.ctx-col-num {
+  width: 64px;
+}
+
+.ctx-col-share {
+  width: 52px;
+}
+
+.ctx-cell-label {
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Tool definitions sit apart from the system prompt parts. */
+.ctx-tools-row td {
+  border-top: 1px solid var(--border-strong);
+  color: var(--text);
+}
+

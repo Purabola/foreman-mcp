@@ -11,11 +11,17 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as ops from "../../src/ops.js";
-import type { Action, OkResult, ServerEvent } from "../shared/types.ts";
+import type { Action, AddProjectRequest, OkResult, OpusEffort, ServerEvent } from "../shared/types.ts";
+import { OPUS_EFFORTS, OPUS_MODELS } from "../shared/types.ts";
 import { createOpusManager } from "./opus.ts";
-import type { OpusProvider } from "./opus-stub.ts";
+import type { OpusProvider, OpusSettings } from "./opus-stub.ts";
+import { createProjects } from "./projects.ts";
+import { ProjectsError } from "./projects.ts";
+import { createServiceManager } from "./services.ts";
+import type { ServiceProvider } from "./services.ts";
 import { createStore } from "./store.ts";
 import type { ActionQuery, Store } from "./store.ts";
+import { createUploads, MAX_UPLOAD_BODY, UploadsError } from "./uploads.ts";
 
 const DEFAULT_PORT = 4319;
 const MAX_BODY = 1024 * 1024;
@@ -45,6 +51,8 @@ const MIME: Record<string, string> = {
 
 const BUILD_HINT = "The foreman dashboard is not built yet.\n\nBuild the app with `cd web && npm run build`, then reload this page.\n";
 
+const ACTIVE_BUILDERS = new Set(["running", "starting", "queued"]);
+
 // Artifacts are the images a builder says it produced (done.json). Only these
 // may be read through /api/artifact: they are the one way into the file system.
 const ARTIFACT_TYPES = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
@@ -53,8 +61,10 @@ export interface ServerOptions {
   port?: number;
   home?: string;
   opus?: OpusProvider;
+  services?: ServiceProvider;
   watch?: boolean;
   dist?: string; // the built app; default web/dist (tests point it elsewhere)
+  gitTimeoutMs?: number; // deadline for one git read; tests shorten it
 }
 
 export interface ServerHandle {
@@ -166,15 +176,19 @@ function fail(res: ServerResponse, error: unknown): void {
     sendJson(res, error.status, { error: error.message });
     return;
   }
+  if (error instanceof UploadsError) {
+    sendJson(res, error.status, { error: error.message });
+    return;
+  }
   const message = error instanceof Error ? error.message : String(error);
   sendJson(res, 500, { error: message || "internal error" });
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
+// The 1 MB API limit, unless a route asks for more (uploads: 20 MB base64).
+function readBody(req: IncomingMessage, maxBytes = MAX_BODY, status = 400): Promise<string> {
   const declared = Number(req.headers["content-length"]);
-  if (Number.isFinite(declared) && declared > MAX_BODY) {
-    return Promise.reject(new HttpError(400, "request body too large (limit 1 MB)"));
-  }
+  const overLimit = new HttpError(status, `request body too large (limit ${Math.round(maxBytes / (1024 * 1024))} MB)`);
+  if (Number.isFinite(declared) && declared > maxBytes) return Promise.reject(overLimit);
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -187,7 +201,7 @@ function readBody(req: IncomingMessage): Promise<string> {
     };
     req.on("data", (chunk: Buffer) => {
       size += chunk.length;
-      if (size > MAX_BODY) {
+      if (size > maxBytes) {
         tooLarge = true;
         chunks.length = 0;
         return;
@@ -196,7 +210,7 @@ function readBody(req: IncomingMessage): Promise<string> {
     });
     req.on("end", () => {
       finish(() => {
-        if (tooLarge) reject(new HttpError(400, "request body too large (limit 1 MB)"));
+        if (tooLarge) reject(overLimit);
         else resolve(Buffer.concat(chunks).toString("utf8"));
       });
     });
@@ -204,8 +218,8 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const text = await readBody(req);
+async function readJson(req: IncomingMessage, maxBytes = MAX_BODY, status = 400): Promise<Record<string, unknown>> {
+  const text = await readBody(req, maxBytes, status);
   if (!text.trim()) return {};
   let value: unknown;
   try {
@@ -222,6 +236,51 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
 function requiredText(value: unknown, name: string): string {
   if (typeof value !== "string" || !value.trim()) throw new HttpError(400, `${name} is required`);
   return value;
+}
+
+function parseAddProject(body: Record<string, unknown>): AddProjectRequest {
+  if (body.mode === "existing") {
+    const projectPath = requiredText(body.path, "path");
+    return body.init === true
+      ? { mode: "existing", path: projectPath, init: true }
+      : { mode: "existing", path: projectPath };
+  }
+  if (body.mode === "new") {
+    const name = requiredText(body.name, "name");
+    return typeof body.parent === "string" && body.parent.trim()
+      ? { mode: "new", parent: body.parent, name }
+      : { mode: "new", name };
+  }
+  throw new HttpError(400, 'mode must be "existing" or "new"');
+}
+
+// Attachment ids from a message body; an empty or missing list is no files.
+function parseAttachmentIds(value: unknown): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || !item.trim())) {
+    throw new HttpError(400, "attachments must be a list of upload ids");
+  }
+  return [...new Set((value as string[]).map((id) => id.trim()))];
+}
+
+function parseOpusSettings(body: Record<string, unknown>): OpusSettings {
+  const settings: OpusSettings = {};
+  if (body.model !== undefined) {
+    if (typeof body.model !== "string" || !OPUS_MODELS.some((entry) => entry.id === body.model)) {
+      throw new HttpError(400, `model must be one of ${OPUS_MODELS.map((entry) => entry.id).join(", ")}`);
+    }
+    settings.model = body.model;
+  }
+  if (body.effort !== undefined) {
+    if (typeof body.effort !== "string" || !(OPUS_EFFORTS as readonly string[]).includes(body.effort)) {
+      throw new HttpError(400, `effort must be one of ${OPUS_EFFORTS.join(", ")}`);
+    }
+    settings.effort = body.effort as OpusEffort;
+  }
+  if (settings.model === undefined && settings.effort === undefined) {
+    throw new HttpError(400, "model or effort is required");
+  }
+  return settings;
 }
 
 function parseActionsQuery(params: URLSearchParams): ActionQuery {
@@ -259,8 +318,21 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
       home: options.home,
       projectRoot: (project) => storeRef?.snapshot().projects.find((p) => p.key === project)?.root ?? null,
     });
-  const store = createStore({ home: options.home, opus, watch: options.watch });
+  const services: ServiceProvider = options.services ?? createServiceManager();
+  // The store exists but reads no project data yet: server.listen comes first,
+  // so nothing on the disk can keep the dashboard from answering (a git child
+  // inside ~/Documents stayed hung forever on a real launchd run).
+  const store = createStore({
+    home: options.home,
+    opus,
+    services,
+    watch: options.watch,
+    gitTimeoutMs: options.gitTimeoutMs,
+    start: false,
+  });
   storeRef = store;
+  const projects = createProjects({ home: options.home });
+  const uploads = createUploads({ home: options.home });
   const dist = path.resolve(options.dist ?? DIST);
   const sockets = new Set<ServerResponse>();
   let port = options.port ?? DEFAULT_PORT;
@@ -449,6 +521,56 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
       return;
     }
 
+    if (area === "uploads" && parts.length === 2) {
+      if (method !== "POST") throw new HttpError(405, `method ${method} not allowed`);
+      assertPost(req);
+      const body = await readJson(req, MAX_UPLOAD_BODY, 413);
+      const project = requiredText(body.project, "project");
+      const name = requiredText(body.name, "name");
+      const type = typeof body.type === "string" && body.type.trim() ? body.type.trim() : "application/octet-stream";
+      const data = requiredText(body.data, "data");
+      sendJson(res, 200, uploads.save(project, name, type, data));
+      return;
+    }
+
+    if (area === "projects" && parts.length === 2) {
+      if (method !== "POST") throw new HttpError(405, `method ${method} not allowed`);
+      assertPost(req);
+      const body = await readJson(req);
+      const request = parseAddProject(body);
+      const entry = (() => {
+        try {
+          return projects.add(request);
+        } catch (error) {
+          if (error instanceof ProjectsError) throw new HttpError(error.status, error.message);
+          throw error;
+        }
+      })();
+      store.refresh();
+      const project = store.snapshot().projects.find((item) => item.root === entry.root);
+      if (!project) throw new HttpError(500, "the project was registered but did not appear in the snapshot");
+      sendJson(res, 200, project);
+      return;
+    }
+
+    if (area === "projects" && id) {
+      if (method !== "DELETE" || parts.length !== 3) throw new HttpError(404, "not found");
+      const busy = store
+        .snapshot()
+        .builders.some((builder) => builder.project === id && ACTIVE_BUILDERS.has(builder.state));
+      if (busy) throw new HttpError(400, "project has running builders; stop them before forgetting it");
+      const removed = projects.remove(id);
+      store.refresh();
+      const result: OkResult = {
+        ok: true,
+        message: removed
+          ? `Removed ${path.basename(removed.root)} from the registry.`
+          : "The project was not registered.",
+      };
+      sendJson(res, 200, result);
+      return;
+    }
+
     if (area === "tasks" && id) {
       if (method === "GET" && !action && parts.length === 3) {
         const detail = store.detail(id);
@@ -457,7 +579,7 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
         return;
       }
       if (method === "GET" && action === "diff" && parts.length === 4) {
-        const diff = store.taskDiff(id);
+        const diff = await store.taskDiff(id);
         if (!diff) throw new HttpError(404, `unknown task ${id}`);
         sendJson(res, 200, diff);
         return;
@@ -507,7 +629,14 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
         switch (action) {
           case "message": {
             const text = requiredText(body.text, "text");
-            sendJson(res, 200, await runOpus(() => opus.send(id, text)));
+            const ids = parseAttachmentIds(body.attachments);
+            const attachments = ids.length > 0 ? uploads.resolve(id, ids) : [];
+            sendJson(res, 200, await runOpus(() => opus.send(id, text, attachments)));
+            return;
+          }
+          case "settings": {
+            const settings = parseOpusSettings(body);
+            sendJson(res, 200, await runOpus(() => opus.setSettings(id, settings)));
             return;
           }
           case "new":
@@ -580,12 +709,27 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
   const address = server.address();
   if (address && typeof address === "object") port = (address as AddressInfo).port;
 
+  // Listening first, project data second: a refresh can take as long as one git
+  // read, but the page and the API answer from the start.
+  store.start();
+
+  // Only now that the dashboard is listening: starting the OpenCode service can
+  // take a moment and must not run for a port that was rejected above.
+  void services.start().catch(() => {
+    /* the dashboard still works while the service is unavailable */
+  });
+
   return {
     url: `http://127.0.0.1:${port}`,
     port,
     store,
     close(): Promise<void> {
       store.close();
+      try {
+        services.close();
+      } catch {
+        /* already closed */
+      }
       // The manager owns child processes; give it a chance to stop them.
       const maybeClose = (opus as { close?: () => Promise<void> }).close;
       const opusClosed = typeof maybeClose === "function" ? maybeClose.call(opus) : Promise.resolve();

@@ -9,15 +9,23 @@ export interface OpencodeParse {
   actions: Action[];          // oldest first
   tokens: Tokens;
   costUsd: number;
-  modelMs: number;            // sum of step_start -> step_finish durations
-  outputSamples: { at: number; output: number }[]; // one per step_finish
-  steps: { at: number; tokens: Tokens; costUsd: number }[]; // one per step_finish, at its end
+  genMs: number;              // sum of the per-step generation time (see speedOf)
+  genOutput: number;          // generated tokens (output + reasoning) of the steps that have one
+  // One per step_finish, at its end. `output` counts text and reasoning tokens,
+  // `genMs` is that step's generation time (never 0).
+  outputSamples: { at: number; output: number; genMs: number }[];
+  steps: { at: number; tokens: Tokens; costUsd: number; genMs: number }[]; // one per step_finish, at its end
   lastAt: number | null;
 }
 
 const TITLE_MAX = 160;
 const TOOL_TITLE_MAX = 120;
 const OUTPUT_TAIL_LINES = 40;
+// A tool whose input JSON is at least this long carried the model's own words
+// in its input (a write, an edit, a heredoc), so its window is generation time.
+// A shorter input is a path, a pattern or a command: its window is the tool
+// running. See the rule at speedOf.
+const CONTENT_INPUT_CHARS = 600;
 
 // Tool names seen in real streams, plus the aliases other agents use for the
 // same work. Matching is case-insensitive on the bare name.
@@ -257,15 +265,100 @@ function textAction(
 
 export function parseOpencode(raw: string, ctx: { task: string; project: ProjectKey; cwd?: string }): OpencodeParse {
   const tokens: Tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
-  const outputSamples: { at: number; output: number }[] = [];
-  const steps: { at: number; tokens: Tokens; costUsd: number }[] = [];
+  const outputSamples: OpencodeParse["outputSamples"] = [];
+  const steps: OpencodeParse["steps"] = [];
   const actor: Actor = `builder:${ctx.task}`;
   const byId = new Map<string, Action>();
   const order: string[] = [];
   let costUsd = 0;
-  let modelMs = 0;
+  let genMs = 0;
+  let genOutput = 0;
   let lastAt: number | null = null;
   let stepStart: number | null = null;
+
+  // Windows of the parts of the step that is open, by part id:
+  // - "text": a text or reasoning part, the model emitting tokens;
+  // - "long": a tool whose input carries the model's own words (a write, an
+  //   edit, a heredoc), so its window is generation;
+  // - "short": any other tool, whose window is mostly the tool running.
+  type PartKind = "text" | "long" | "short";
+  let stepParts = new Map<string, { start: number; end: number; open: boolean; kind: PartKind }>();
+
+  // Remember one part's window; the same part can arrive again as it changes,
+  // so the earliest start and the latest end win. `open` marks a part whose
+  // end has not arrived yet (it is still generating when the step finishes).
+  const keepPart = (id: string, start: number | null, end: number | null, kind: PartKind): void => {
+    if (start === null) return;
+    const open = end === null || end < start;
+    const stop = open ? start : end;
+    const prev = stepParts.get(id);
+    if (!prev) {
+      stepParts.set(id, { start, end: stop, open, kind });
+      return;
+    }
+    stepParts.set(id, {
+      start: Math.min(prev.start, start),
+      end: Math.max(prev.end, stop),
+      open: prev.open && open,
+      kind,
+    });
+  };
+
+  // Generation time of the step that just finished. speedOf documents why.
+  const generationMs = (finish: number): number => {
+    const parts = [...stepParts.values()];
+
+    // Old logs (no reasoning/text part times): the step window minus the short
+    // tool windows, with the latest non-exec part end counting as model time.
+    const fallback = (): number => {
+      let start = stepStart;
+      for (const part of parts) if (start === null || part.start < start) start = part.start;
+      if (start === null) return 0;
+      let exec = 0;
+      let covered: number | null = null;
+      for (const span of parts.filter((part) => part.kind === "short").sort((a, b) => a.start - b.start)) {
+        if (covered === null || span.start > covered) {
+          exec += span.end - span.start;
+          covered = span.end;
+        } else if (span.end > covered) {
+          exec += span.end - covered;
+          covered = span.end;
+        }
+      }
+      let end = Math.max(start, finish - exec);
+      // A text part that ends after the tool time was taken off is still model
+      // time (it never overlaps execution in practice).
+      for (const part of parts) if (part.kind !== "short" && part.end > end) end = part.end;
+      return Math.max(0, Math.min(end, finish) - start);
+    };
+
+    // New logs: the union of the reasoning, text and long-input windows,
+    // starting at the first reasoning/text part start. Prefill before the
+    // first delta and the time a short tool ran are outside that union.
+    const meaningful = parts.filter((part) => part.kind === "text");
+    if (!meaningful.length) return fallback();
+    const start = Math.min(...meaningful.map((part) => part.start));
+    const spans = parts
+      .filter((part) => part.kind !== "short")
+      .map((part) => ({
+        start: Math.max(part.start, start),
+        end: Math.min(part.open ? finish : part.end, finish),
+      }))
+      .filter((span) => span.end > span.start)
+      .sort((a, b) => a.start - b.start);
+    let total = 0;
+    let covered: number | null = null;
+    for (const span of spans) {
+      if (covered === null || span.start > covered) {
+        total += span.end - span.start;
+        covered = span.end;
+      } else if (span.end > covered) {
+        total += span.end - covered;
+        covered = span.end;
+      }
+    }
+    return Math.max(0, Math.min(total, finish - start));
+  };
 
   // One Action per call id: the same tool call arrives again as its state
   // changes. The first timestamp and position win; the last state wins.
@@ -300,12 +393,14 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
 
     if (type === "step_start") {
       stepStart = at;
+      stepParts = new Map();
       continue;
     }
 
     if (type === "step_finish") {
-      if (stepStart !== null && at > stepStart) modelMs += at - stepStart;
+      const stepGenMs = generationMs(at);
       stepStart = null;
+      stepParts = new Map();
       const stepCost = num(part.cost);
       costUsd += stepCost;
       const k = isRec(part.tokens) ? part.tokens : {};
@@ -322,17 +417,52 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
       tokens.reasoning += stepTokens.reasoning;
       tokens.cacheRead += stepTokens.cacheRead;
       tokens.cacheWrite += stepTokens.cacheWrite;
-      outputSamples.push({ at, output: stepTokens.output });
-      steps.push({ at, tokens: stepTokens, costUsd: stepCost });
+      const generated = stepTokens.output + stepTokens.reasoning;
+      if (stepGenMs > 0 && generated > 0) {
+        genMs += stepGenMs;
+        genOutput += generated;
+        outputSamples.push({ at, output: generated, genMs: stepGenMs });
+      }
+      steps.push({ at, tokens: stepTokens, costUsd: stepCost, genMs: stepGenMs });
       continue;
     }
 
     if (type === "text" || type === "reasoning") {
       const text = str(part.text);
-      if (!text) continue;
-      const thinking = type === "reasoning" || str(part.type) === "reasoning";
+      const time = isRec(part.time) ? part.time : null;
+      // `opencode run --format json --thinking` writes start/end; the service's
+      // own parts use created/completed. Accept both.
+      const start = time ? toMs(time.start) ?? toMs(time.created) : null;
+      const end = time ? toMs(time.end) ?? toMs(time.completed) : null;
       const id = str(part.id) || str(part.partID) || `text:${index}`;
-      put(textAction(id, at, ctx, actor, thinking ? "thinking" : "text", text));
+      keepPart(id, start, end, "text");
+      const thinking = type === "reasoning" || str(part.type) === "reasoning";
+
+      if (thinking) {
+        // An empty reasoning part is still real: the model reports thinking
+        // time with nothing to show. Keep a row with no output, so the UI
+        // shows "Thought for Xs" without an expander.
+        if (!text && start === null && end === null) continue;
+        const action: Action = {
+          id,
+          at,
+          project: ctx.project,
+          actor,
+          task: ctx.task,
+          kind: "thinking",
+          title: firstLine(text) || "Thought",
+          status: "ok",
+        };
+        // The whole reasoning text: the row shows the duration and reveals
+        // this text when expanded, so the first line must not be cut off.
+        if (text) action.output = text;
+        if (start !== null && end !== null && end >= start) action.durationMs = end - start;
+        put(action);
+        continue;
+      }
+
+      if (!text) continue;
+      put(textAction(id, at, ctx, actor, "text", text));
       continue;
     }
 
@@ -343,6 +473,13 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
       const input = isRec(state.input) ? state.input : {};
       const bits = classifyTool(tool, input, state, ctx.task, ctx.cwd);
       const id = str(part.id) || str(part.callID) || str(part.partID) || `tool:${index}`;
+      const time = isRec(state.time) ? state.time : null;
+      keepPart(
+        id,
+        time ? toMs(time.start) : null,
+        time ? toMs(time.end) : null,
+        JSON.stringify(input).length >= CONTENT_INPUT_CHARS ? "long" : "short",
+      );
       const action: Action = {
         id,
         at,
@@ -383,15 +520,46 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
     .map((id) => byId.get(id))
     .filter((a): a is Action => a !== undefined)
     .sort((a, b) => a.at - b.at); // oldest first; Array.sort is stable
-  return { actions, tokens, costUsd, modelMs, outputSamples, steps, lastAt };
+  return { actions, tokens, costUsd, genMs, genOutput, outputSamples, steps, lastAt };
 }
 
+// True generation speed, from the event stream's own part timestamps.
+//
+// What the data holds:
+// - text parts, and reasoning parts once `--thinking` is on, carry
+//   `time.start` (first streamed delta) and `time.end` (last delta). These are
+//   the windows where the model was actually emitting tokens.
+// - tool parts carry `state.time.start`/`end`. The window covers the model
+//   writing the call's input and then the tool running. A tool with a short
+//   input (a path, a pattern, a command: under CONTENT_INPUT_CHARS) is almost
+//   all execution; a tool that carries the model's words in its input (write,
+//   edit, a heredoc) is generation.
+// - `step_start` to the first delta is prompt prefill, and the gap between
+//   step_finish and the next step_start is the harness building the next
+//   request, so neither is inside a part window.
+//
+// The rule, per finished step:
+// - When the step has reasoning/text part times (new logs), generation time is
+//   the union of the reasoning, text and long-input tool windows, starting at
+//   the first reasoning/text part start. That drops the prefill and the time a
+//   short tool ran; windows that overlap count once.
+// - Without those part times (old logs, or a step that emitted no text), the
+//   fallback is the step window (step_start to step_finish) minus the short
+//   tool windows, with the latest non-exec part end counting as model time.
+//
+// A step left with no generation time (a long command and a handful of tokens)
+// is not part of the speed at all, so its tokens cannot inflate the ratio
+// either.
 export function speedOf(
-  p: Pick<OpencodeParse, "tokens" | "modelMs" | "outputSamples">,
+  p: Pick<OpencodeParse, "genMs" | "genOutput" | "outputSamples">,
   now: number,
 ): Speed {
-  const avgTokPerSec = p.modelMs >= 1000 ? p.tokens.output / (p.modelMs / 1000) : null;
+  const avgTokPerSec = p.genMs >= 1000 ? p.genOutput / (p.genMs / 1000) : null;
   const recent = p.outputSamples.filter((s) => s.at > now - 60_000);
-  const recentTokPerSec = recent.length ? recent.reduce((n, s) => n + s.output, 0) / 60 : null;
+  const recentMs = recent.reduce((n, s) => n + s.genMs, 0);
+  const recentTokPerSec =
+    recent.length && recentMs > 0
+      ? recent.reduce((n, s) => n + s.output, 0) / (recentMs / 1000)
+      : null;
   return { avgTokPerSec, recentTokPerSec };
 }

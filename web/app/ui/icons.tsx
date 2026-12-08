@@ -133,6 +133,27 @@ export function IconCircle({ size = 16, className }: IconProps) {
   );
 }
 
+export function IconPlus({ size = 16, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <line x1="8" y1="3" x2="8" y2="13" />
+      <line x1="3" y1="8" x2="13" y2="8" />
+    </svg>
+  );
+}
+
+export function IconTrash({ size = 16, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <path d="M3 4.5 h10" />
+      <path d="M6 4.5 v-1.5 h4 v1.5" />
+      <path d="M4.5 4.5 l.7 9 h5.6 l.7 -9" />
+      <line x1="6.8" y1="7" x2="6.8" y2="11" />
+      <line x1="9.2" y1="7" x2="9.2" y2="11" />
+    </svg>
+  );
+}
+
 export function IconChevron({ size = 16, className }: IconProps) {
   return (
     <svg {...base(size, className)}>
@@ -176,6 +197,14 @@ export function IconFile({ size = 16, className }: IconProps) {
     <svg {...base(size, className)}>
       <path d="M4 2 h5 l3 3 v9 h-8 z" />
       <path d="M9 2 v3 h3" />
+    </svg>
+  );
+}
+
+export function IconPaperclip({ size = 16, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <path d="M11.5 5.2 L6.2 10.5 a1.8 1.8 0 0 1 -2.6 -2.6 l5.6 -5.6 a3 3 0 0 1 4.2 4.2 l-5.9 5.9 a4.2 4.2 0 0 1 -5.9 -5.9 l5.2 -5.2" />
     </svg>
   );
 }

@@ -52,7 +52,7 @@ export function defaultSortDir(key: BuilderSortKey): SortDir {
   return NUMERIC_KEYS.includes(key) ? "desc" : "asc";
 }
 
-/** Time the builder spent in the model: started until it ended or last acted. */
+/** Wall time of the builder: started until it ended or last acted. */
 export function modelTimeMs(builder: Builder, now: number): number {
   if (builder.startedAt === undefined) return 0;
   const end = builder.endedAt ?? builder.lastActivityAt ?? now;
@@ -120,9 +120,13 @@ export function sortBuilderRows(
 }
 
 /**
- * Totals row. Token and cost columns are sums. Average speed is the output
- * over the summed model time, so parallel builders do not inflate it. Recent
- * speed is the summed rate of every builder still reporting one.
+ * Totals row. Token and cost columns are sums. The average speed is the
+ * generation speed of all the builders together: every builder's generated
+ * tokens over the generation time those tokens imply (`tokens / rate`), so a
+ * builder that spent seconds generating weighs less than one that spent
+ * minutes and parallel builders do not inflate it. A builder without a rate
+ * adds neither. Recent speed is the summed rate of every builder still
+ * reporting one, which is the combined rate of the builders running now.
  */
 export function builderTotals(rows: BuilderRow[]): BuilderTotals {
   let input = 0;
@@ -130,7 +134,8 @@ export function builderTotals(rows: BuilderRow[]): BuilderTotals {
   let cacheRead = 0;
   let costUsd = 0;
   let modelTimeMs = 0;
-  let outputWithTime = 0;
+  let ratedOutput = 0;
+  let ratedGenMs = 0;
   let recentSum = 0;
   let recentCount = 0;
 
@@ -140,7 +145,10 @@ export function builderTotals(rows: BuilderRow[]): BuilderTotals {
     cacheRead += row.cacheRead;
     costUsd += row.costUsd;
     modelTimeMs += row.modelTimeMs;
-    if (row.modelTimeMs > 0) outputWithTime += row.output;
+    if (row.avgTokPerSec !== null && row.avgTokPerSec > 0 && row.output > 0) {
+      ratedOutput += row.output;
+      ratedGenMs += (row.output / row.avgTokPerSec) * 1_000;
+    }
     if (row.recentTokPerSec !== null) {
       recentSum += row.recentTokPerSec;
       recentCount += 1;
@@ -153,7 +161,7 @@ export function builderTotals(rows: BuilderRow[]): BuilderTotals {
     cacheRead,
     costUsd,
     modelTimeMs,
-    avgTokPerSec: modelTimeMs > 0 ? outputWithTime / (modelTimeMs / 1_000) : null,
+    avgTokPerSec: ratedGenMs > 0 ? ratedOutput / (ratedGenMs / 1_000) : null,
     recentTokPerSec: recentCount > 0 ? recentSum : null,
   };
 }

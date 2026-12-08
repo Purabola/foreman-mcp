@@ -1,10 +1,15 @@
 // Typed helpers for every endpoint in web/shared/types.ts.
-// Non-2xx responses throw Error(<server's `error` text>).
+// Non-2xx responses throw ApiError: an Error with the server's `error` text as
+// its message, plus the HTTP `status` and the optional machine `code`.
 import type {
   Action,
   ActionKind,
   Actor,
+  AddProjectRequest,
+  Attachment,
   OkResult,
+  OpusEffort,
+  Project,
   OpusSessionInfo,
   ProjectKey,
   Snapshot,
@@ -16,19 +21,35 @@ const BASE = "/api";
 
 interface ErrorBody {
   error?: string;
+  code?: string;
+}
+
+/** A failed API call. `message` is the server's `error` text when it sends one. */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init);
   if (!response.ok) {
     let message = `${response.status} ${response.statusText}`;
+    let code: string | undefined;
     try {
       const body = (await response.json()) as ErrorBody;
       if (typeof body.error === "string" && body.error.length > 0) message = body.error;
+      if (typeof body.code === "string" && body.code.length > 0) code = body.code;
     } catch {
       // Not JSON. Keep the status line.
     }
-    throw new Error(message);
+    throw new ApiError(message, response.status, code);
   }
   return (await response.json()) as T;
 }
@@ -104,8 +125,42 @@ export function getOpusSessions(project: ProjectKey): Promise<OpusSessionInfo[]>
   return request<OpusSessionInfo[]>(`${BASE}/opus/${encodeURIComponent(project)}/sessions`);
 }
 
-export function messageOpus(project: ProjectKey, text: string): Promise<OkResult> {
-  return post<OkResult>(`${BASE}/opus/${encodeURIComponent(project)}/message`, { text });
+export function messageOpus(project: ProjectKey, text: string, attachments: string[] = []): Promise<OkResult> {
+  return post<OkResult>(
+    `${BASE}/opus/${encodeURIComponent(project)}/message`,
+    attachments.length > 0 ? { text, attachments } : { text },
+  );
+}
+
+export function setOpusSettings(
+  project: ProjectKey,
+  settings: { model?: string; effort?: OpusEffort },
+): Promise<OkResult> {
+  return post<OkResult>(`${BASE}/opus/${encodeURIComponent(project)}/settings`, settings);
+}
+
+// Reads the file in the browser and sends it as base64. Max 20 MB.
+export async function uploadFile(project: ProjectKey, file: File): Promise<Attachment> {
+  const buf = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < buf.length; i += 0x8000) binary += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  return post<Attachment>(`${BASE}/uploads`, {
+    project,
+    name: file.name || "pasted-image.png",
+    type: file.type || "application/octet-stream",
+    data: btoa(binary),
+  });
+}
+
+export function addProject(body: AddProjectRequest): Promise<Project> {
+  return post<Project>(`${BASE}/projects`, body);
+}
+
+export function forgetProject(key: ProjectKey): Promise<OkResult> {
+  return request<OkResult>(`${BASE}/projects/${encodeURIComponent(key)}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+  });
 }
 
 export function newOpusSession(project: ProjectKey): Promise<OkResult> {

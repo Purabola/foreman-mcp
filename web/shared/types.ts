@@ -72,6 +72,8 @@ export interface Project {
   name: string;             // basename of root
   branch: string | null;    // checked-out branch of the main checkout
   lastActivityAt: number | null;
+  registered: boolean;      // added through "Add project" (kept even with no tasks)
+  active: boolean;          // has running/starting/queued builders, or a live Opus process
 }
 
 // ── plan ──
@@ -110,8 +112,12 @@ export interface Question {
 }
 
 export interface Speed {
-  avgTokPerSec: number | null;     // output tokens / model time, whole task
-  recentTokPerSec: number | null;  // output tokens in the last 60 s / 60
+  // True generation speed: output tokens (reasoning included) over the time the
+  // model was emitting them. Prompt reading, tool runs and the waits between
+  // calls are not in the time. Null rather than a guess when no call had a
+  // measurable generation time.
+  avgTokPerSec: number | null;     // whole task (builder) or all calls (Opus, aggregates)
+  recentTokPerSec: number | null;  // the same ratio over calls that finished in the last 60 s
 }
 
 export interface Builder {
@@ -136,9 +142,37 @@ export interface Builder {
   speed: Speed;
   recent: Action[];                // last 3 actions, newest last, for the card
   openQuestion?: Question;
+  live: BuilderLive | null;        // what it is doing right now, null when not running
+  context?: BuilderContext;        // live context window, running builders only
   summary?: string;                // from done
   risks?: string;
   artifacts: string[];             // absolute paths
+}
+
+// What a running builder is doing right now, from the OpenCode service's
+// message parts. The live status line counts seconds locally from `since`.
+export interface BuilderLive {
+  phase: "thinking" | "tool";  // model generating, or a tool call running
+  tool?: string;               // tool name while a tool runs (e.g. "shell")
+  title?: string;              // short command, path or pattern, one line
+  since: number;               // when this phase began (epoch ms)
+}
+
+// Context window of one builder, from OpenCode's session context usage.
+export interface ContextPart {
+  label: string;
+  tokens: number;
+}
+
+export interface BuilderContext {
+  used: number;              // tokens in the window now (measured)
+  limit: number;             // model window size
+  compactAt: number | null;  // where OpenCode compacts automatically
+  compactions: number;
+  system: ContextPart[];     // system prompt parts (agent prompt, instructions, ...)
+  toolsTokens: number;       // tool definitions
+  model: string;
+  measuredAt: number;
 }
 
 // ── diffs ──
@@ -203,6 +237,30 @@ export interface OpusState {
   contextTokens: number | null; // input size of the last model call
   rateLimit?: { fiveHour?: RateWindow; sevenDay?: RateWindow };
   lastError?: string;
+  processAlive: boolean;         // a claude process is running for this project
+  effort: OpusEffort;            // effort the next/current process uses
+  context: OpusContext | null;   // null until the first model call
+}
+
+export type OpusEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
+export const OPUS_MODELS: readonly { id: string; label: string }[] = [
+  { id: "claude-opus-5-5", label: "Opus 5.5" },
+  { id: "claude-fable-5-2", label: "Fable 5.2" },
+  { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
+];
+export const OPUS_EFFORTS: readonly OpusEffort[] = ["low", "medium", "high", "xhigh", "max"];
+
+// Context diagnostics for the Opus session, from the stream.
+export interface OpusContext {
+  used: number;               // input + cache read + cache write of the last complete call
+  limit: number;              // window size of the model in use
+  startupTokens: number | null; // size of the first call of this process (system prompt + tools + first message)
+  compactions: number;        // compact_boundary events in this session
+  lastCompactAt: number | null;
+  skills: string[];           // from system/init
+  mcpServers: string[];       // connected servers from system/init
+  toolCount: number;
 }
 
 export interface OpusSessionInfo {
@@ -230,26 +288,53 @@ export interface UsageBucket {
   costUsd: number;       // builders: real cost. opus: API-equivalent estimate
 }
 
+export interface GoWindow {
+  percent: number;           // 0..100
+  limited: boolean;
+  resetsAt: number;
+}
+
+// The OpenCode Go subscription, from OpenCode's usage limits endpoint.
+export interface OpencodeGoUsage {
+  rolling: GoWindow;         // the 5-hour rolling window
+  weekly: GoWindow;
+  monthly: GoWindow;
+  usageURL: string | null;
+  fetchedAt: number;
+}
+
 export interface Usage {
+  opencodeGo: OpencodeGoUsage | null;  // null when the service is off or not signed in
   builders: {
     today: UsageBucket;
     month: UsageBucket;
     byProject: Record<ProjectKey, UsageBucket>;
-    aggregateTokPerSec: number;   // all running builders, last 60 s
-    avgTokPerSec: number | null;  // across all builder model time today
+    aggregateTokPerSec: number;   // combined generation speed of the builders running now
+    avgTokPerSec: number | null;  // generation speed across today's builder calls
   };
   opus: {
     today: UsageBucket;
     month: UsageBucket;
     byProject: Record<ProjectKey, UsageBucket>;
-    avgTokPerSec: number | null;
+    avgTokPerSec: number | null;  // generation speed across all Opus calls that recorded one
   };
 }
 
 // ── snapshot and live events ──
 
+export interface ServicesState {
+  opencode: {
+    state: "running" | "stopped" | "starting" | "unknown";
+    startedByForeman: boolean;
+    idleSince: number | null;     // no running builders since
+    stopsAt: number | null;       // when foreman will stop it, if it will
+  };
+  idleMinutes: number;            // idle timeout for Opus and the OpenCode service
+}
+
 export interface Snapshot {
   at: number;
+  services: ServicesState;
   projects: Project[];
   plans: Plan[];
   builders: Builder[];
@@ -271,7 +356,8 @@ export type ServerEvent =
   | { type: "permission_resolved"; id: string }
   | { type: "opus"; data: OpusState }
   | { type: "opus_text"; project: ProjectKey; text: string } // streaming delta of Opus's current reply
-  | { type: "usage"; data: Usage };
+  | { type: "usage"; data: Usage }
+  | { type: "services"; data: ServicesState };
 
 // ── HTTP API (all JSON; errors are { error: string } with a 4xx/5xx status) ──
 //
@@ -286,7 +372,11 @@ export type ServerEvent =
 // POST /api/tasks/:id/merge     { squash?: boolean }  -> OkResult
 // POST /api/tasks/:id/discard                     -> OkResult
 // GET  /api/opus/:project/sessions                -> OpusSessionInfo[]
-// POST /api/opus/:project/message { text }        -> OkResult  (starts or resumes the session)
+// POST /api/opus/:project/message { text, attachments?: string[] } -> OkResult  (attachment ids from /api/uploads; starts or resumes the session)
+// POST /api/opus/:project/settings { model?, effort? } -> OkResult (restarts a live process on the same session)
+// POST /api/uploads { project, name, type, data }  -> Attachment (data = base64; max 20 MB)
+// POST /api/projects { mode: "existing", path, init?: boolean } | { mode: "new", parent?, name } -> Project
+// DELETE /api/projects/:key                        -> OkResult (forget a registered project; never deletes files)
 // POST /api/opus/:project/new                     -> OkResult
 // POST /api/opus/:project/interrupt               -> OkResult
 // POST /api/permissions/:id     { allow: boolean, message?: string } -> OkResult
@@ -297,6 +387,19 @@ export interface TaskDetail {
   questions: Question[];
   actions: Action[];     // full history, newest last
 }
+
+export interface Attachment {
+  id: string;
+  name: string;
+  type: string;            // MIME type
+  size: number;
+  path: string;            // absolute path on disk (~/.foreman/attachments/<project>/...)
+  isImage: boolean;
+}
+
+export type AddProjectRequest =
+  | { mode: "existing"; path: string; init?: boolean }  // init: git init + first commit when the folder is not a repo yet
+  | { mode: "new"; parent?: string; name: string };     // parent defaults to ~/Documents/Projects
 
 export interface OkResult {
   ok: true;

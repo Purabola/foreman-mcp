@@ -5,7 +5,6 @@
 // src/core.js (never a copy of its logic), caches every parse by file size and
 // mtime so an unchanged refresh is almost free, and compares each new
 // snapshot with the previous one to emit only what changed.
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import * as C from "../../src/core.js";
@@ -33,13 +32,19 @@ import { parseUnifiedDiff } from "./parse/diff.ts";
 import { parseForemanLog } from "./parse/foreman.ts";
 import { parseOpencode, speedOf } from "./parse/opencode.ts";
 import type { OpencodeParse } from "./parse/opencode.ts";
+import { GIT_TIMEOUT_MS, gitAsync } from "./git.ts";
 import { createOpusStub, zeroOpusUsage, zeroTokens, zeroUsageBucket } from "./opus-stub.ts";
 import type { OpusProvider } from "./opus-stub.ts";
+import { readProjects } from "./projects.ts";
+import { createServiceStub } from "./services.ts";
+import type { ServiceBuilder, ServiceProvider } from "./services.ts";
 
 const BRANCH_TTL_MS = 10_000;
+// A branch that could not be read is not retried on every refresh: inside a
+// folder macOS blocks, each try would otherwise spawn a child every 3 s.
+const BRANCH_FAIL_TTL_MS = 60_000;
 const DIFF_MAX = 2 * 1024 * 1024;
 const DEV_NULL = "/dev/null";
-const GIT_MAX = 64 << 20;
 const TERMINAL_STATES = new Set<TaskState>(["done", "merged", "discarded", "stopped", "failed"]);
 const TASK_STATES = new Set<string>(["queued", "starting", "running", "done", "merged", "discarded", "stopped", "failed"]);
 const STEP_STATUSES = new Set<string>(["todo", "doing", "done", "blocked", "dropped"]);
@@ -52,6 +57,7 @@ interface TaskMeta {
   mode?: string;
   files?: unknown;
   project?: string;
+  session?: string;
   depends_on?: unknown;
   plan_step?: string | null;
   created?: string;
@@ -138,25 +144,13 @@ function taskState(raw: string | undefined): TaskState {
   return raw && TASK_STATES.has(raw) ? (raw as TaskState) : "queued";
 }
 
-// Git for reading only. GIT_OPTIONAL_LOCKS=0 stops `git diff` from refreshing
-// and locking the index, so a refresh of the Diffs pane never writes inside a
-// builder's worktree. Status is returned instead of thrown because
-// `git diff --no-index` exits 1 when the files differ, which is success here.
-function gitRead(cwd: string, args: string[]): { status: number; out: string } {
-  try {
-    const out = execFileSync("git", args, {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      maxBuffer: GIT_MAX,
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
-    });
-    return { status: 0, out: out.trim() };
-  } catch (error) {
-    const failed = error as { status?: number; stdout?: string | Buffer };
-    const stdout = failed.stdout;
-    return { status: typeof failed.status === "number" ? failed.status : -1, out: stdout ? String(stdout).trim() : "" };
-  }
+// Git for reading only, with a deadline and a kill (see git.ts): a blocked
+// folder must not hang the dashboard. Status is returned instead of thrown
+// because `git diff --no-index` exits 1 when the files differ, which is
+// success here.
+async function gitRead(cwd: string, args: string[], timeoutMs: number): Promise<{ status: number; out: string }> {
+  const result = await gitAsync(cwd, args, { timeoutMs });
+  return { status: result.status, out: result.stdout.trim() };
 }
 
 // Same rule as src/snapshot.js: a running builder is stalled once its last
@@ -252,8 +246,17 @@ export interface ActionQuery {
 export interface StoreOptions {
   home?: string;
   opus?: OpusProvider;
+  services?: ServiceProvider;
   watch?: boolean;
   now?: () => number;
+  /** Deadline for one git read; tests shorten it. Default 5 s. */
+  gitTimeoutMs?: number;
+  /**
+   * false: build the snapshot later with start(). The HTTP server listens
+   * first and reads project data after, so a slow disk can never delay
+   * server.listen.
+   */
+  start?: boolean;
 }
 
 export interface Store {
@@ -261,8 +264,10 @@ export interface Store {
   snapshot(): Snapshot;
   detail(taskId: string): TaskDetail | null;
   actions(query?: ActionQuery): Action[];
-  taskDiff(taskId: string): TaskDiff | null;
+  taskDiff(taskId: string): Promise<TaskDiff | null>;
   refresh(): void;
+  /** Load (or reload) project data and begin watching. Safe to call twice. */
+  start(): void;
   subscribe(fn: (e: ServerEvent) => void): () => void;
   close(): void;
 }
@@ -273,10 +278,11 @@ interface BuildState {
   builders: Map<string, Builder>;
   questions: Map<string, Question[]>;
   actionIds: Set<string>;
+  serviceBuilders: ServiceBuilder[];
 }
 
 function emptyParse(): OpencodeParse {
-  return { actions: [], tokens: zeroTokens(), costUsd: 0, modelMs: 0, outputSamples: [], steps: [], lastAt: null };
+  return { actions: [], tokens: zeroTokens(), costUsd: 0, genMs: 0, genOutput: 0, outputSamples: [], steps: [], lastAt: null };
 }
 
 function addBucket(target: UsageBucket, tokens: Tokens, costUsd: number): void {
@@ -291,17 +297,22 @@ function addBucket(target: UsageBucket, tokens: Tokens, costUsd: number): void {
 export function createStore(options: StoreOptions = {}): Store {
   const home = path.resolve(options.home ?? C.HOME);
   const opus = options.opus ?? createOpusStub();
+  const services = options.services ?? createServiceStub();
   const clock = options.now ?? Date.now;
+  const gitTimeoutMs = options.gitTimeoutMs ?? GIT_TIMEOUT_MS;
   const cache = createFileCache();
   const listeners = new Set<(e: ServerEvent) => void>();
-  const branches = new Map<string, { at: number; value: string | null }>();
+  const branches = new Map<string, { at: number; value: string | null; ttl: number }>();
+  const pendingBranches = new Set<string>();
   const sameHome = path.resolve(C.HOME) === home;
 
   let debounce: ReturnType<typeof setTimeout> | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
   let watcher: fs.FSWatcher | null = null;
   let unsubscribeOpus: () => void = () => {};
+  let unsubscribeServices: () => void = () => {};
   let closed = false;
+  let started = false;
   let state: BuildState;
 
   const taskDir = (id: string): string => path.join(home, "tasks", id);
@@ -332,18 +343,41 @@ export function createStore(options: StoreOptions = {}): Store {
       .sort();
   }
 
+  // The branch comes from git, and git can hang inside a folder macOS protects
+  // until the user allows access. So a build never waits for it: the lookup runs
+  // in the background, the project shows with branch null until the answer
+  // arrives, and that answer triggers one more refresh. A failure is remembered
+  // longer than a success, so a blocked folder is not asked again every 3 s.
   function branchOf(root: string, now: number): string | null {
     const hit = branches.get(root);
-    if (hit && now - hit.at < BRANCH_TTL_MS) return hit.value;
-    let value: string | null = null;
-    try {
-      const name = String(C.git(root, "rev-parse", "--abbrev-ref", "HEAD")).trim();
-      value = name && name !== "HEAD" ? name : null;
-    } catch {
-      value = null;
+    if (hit && now - hit.at < hit.ttl) return hit.value;
+    if (!pendingBranches.has(root)) {
+      pendingBranches.add(root);
+      void resolveBranch(root);
     }
-    branches.set(root, { at: now, value });
-    return value;
+    return hit?.value ?? null;
+  }
+
+  async function resolveBranch(root: string): Promise<void> {
+    const previous = branches.get(root)?.value ?? null;
+    let next: string | null = null;
+    let ttl = BRANCH_FAIL_TTL_MS;
+    try {
+      const result = await gitAsync(root, ["rev-parse", "--abbrev-ref", "HEAD"], { timeoutMs: gitTimeoutMs });
+      if (result.status === 0) {
+        const name = result.stdout.trim();
+        next = name && name !== "HEAD" ? name : null;
+        ttl = BRANCH_TTL_MS;
+      }
+    } catch {
+      /* the project keeps its null branch, and the failure is cached */
+    } finally {
+      branches.set(root, { at: clock(), value: next, ttl });
+      pendingBranches.delete(root);
+      // One refresh is enough to show a branch that was not known before; a
+      // repeated answer (or a repeated failure) changes nothing to emit.
+      if (next !== previous) schedule();
+    }
   }
 
   function waitingReason(meta: TaskMeta): string | undefined {
@@ -438,6 +472,7 @@ export function createStore(options: StoreOptions = {}): Store {
       ) ?? [];
 
     const builders: Builder[] = [];
+    const serviceBuilders: ServiceBuilder[] = [];
     for (const [id, meta] of metas) {
       const parsed = parses.get(id) ?? emptyParse();
       const project = projectOf.get(id) ?? "";
@@ -469,12 +504,32 @@ export function createStore(options: StoreOptions = {}): Store {
           recentTokPerSec: current === "running" ? speed.recentTokPerSec : null,
         },
         recent: own.slice(-3),
+        live: null,
         artifacts: doneArtifacts.map((p) => path.resolve(str(meta.cwd) || home, p)),
       };
 
       const waiting = waitingReason(meta);
       if (waiting) builder.waitingReason = waiting;
       if (str(meta.plan_step)) builder.planStep = str(meta.plan_step);
+      const session = str(meta.session);
+      const worktree = str(meta.cwd) || undefined;
+      serviceBuilders.push(session ? { session, state: current, cwd: worktree } : { state: current });
+      if (session) {
+        if (current === "running") {
+          try {
+            const live = services.live(session);
+            if (live) builder.live = live;
+          } catch {
+            /* a service hiccup must not hide the builder */
+          }
+        }
+        try {
+          const context = services.context(session);
+          if (context) builder.context = context;
+        } catch {
+          /* a service hiccup must not hide the builder */
+        }
+      }
       if (str(meta.branch) && str(meta.cwd)) {
         builder.branch = str(meta.branch);
         builder.worktree = str(meta.cwd);
@@ -520,8 +575,11 @@ export function createStore(options: StoreOptions = {}): Store {
     }
     plans.sort((a, b) => a.project.localeCompare(b.project));
 
+    const registered = readProjects(home);
+    const registeredKeys = new Set(registered.map((entry) => C.projectKey(entry.root)));
     const roots = new Set<string>(planRoots);
     for (const meta of metas.values()) if (meta.project) roots.add(meta.project);
+    for (const entry of registered) roots.add(entry.root);
 
     const projects: Project[] = [];
     for (const root of [...roots].sort()) {
@@ -538,10 +596,25 @@ export function createStore(options: StoreOptions = {}): Store {
         root,
         name: path.basename(root),
         branch: branchOf(root, now),
+        registered: registeredKeys.has(key),
+        active: own.some((b) => b.state === "running" || b.state === "starting" || b.state === "queued"),
         lastActivityAt,
       });
     }
     projects.sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+
+    // A live Opus process also makes a project active, even with no builders.
+    let opusStates: OpusState[] = [];
+    try {
+      opusStates = opus.states(projects.map((p) => p.key));
+    } catch {
+      opusStates = [];
+    }
+    for (const project of projects) {
+      if (!project.active && opusStates.some((state) => state.project === project.key && state.processAlive)) {
+        project.active = true;
+      }
+    }
 
     const openQuestions: Question[] = [];
     for (const list of questions.values()) for (const question of list) if (!question.answer) openQuestions.push(question);
@@ -549,15 +622,18 @@ export function createStore(options: StoreOptions = {}): Store {
 
     // Usage. "Today" and "month" count each step on the day it finished, not
     // the day the task was created, so a task that runs past midnight splits
-    // correctly. byProject stays all-time.
+    // correctly. byProject stays all-time. Speeds are generation speeds: the
+    // tokens a step generated over the time the model spent generating them
+    // (see speedOf in parse/opencode.ts); a step with no measurable generation
+    // time adds neither.
     const day = new Date(now).toISOString().slice(0, 10);
     const month = day.slice(0, 7);
     const today = zeroUsageBucket();
     const thisMonth = zeroUsageBucket();
     const byProject: Record<ProjectKey, UsageBucket> = {};
     for (const project of projects) byProject[project.key] = zeroUsageBucket();
-    let todayOutput = 0;
-    let todayModelMs = 0;
+    let todayGenerated = 0;
+    let todayGenMs = 0;
     for (const [id] of metas) {
       const parsed = parses.get(id) ?? emptyParse();
       const key = projectOf.get(id) ?? "";
@@ -565,33 +641,25 @@ export function createStore(options: StoreOptions = {}): Store {
         byProject[key] ??= zeroUsageBucket();
         addBucket(byProject[key], parsed.tokens, parsed.costUsd);
       }
-      let steppedToday = false;
       for (const step of parsed.steps) {
         const stepDay = new Date(step.at).toISOString().slice(0, 10);
         if (stepDay === day) {
           addBucket(today, step.tokens, step.costUsd);
-          todayOutput += step.tokens.output;
-          steppedToday = true;
+          if (step.genMs > 0) {
+            todayGenerated += step.tokens.output + step.tokens.reasoning;
+            todayGenMs += step.genMs;
+          }
         }
         if (stepDay.slice(0, 7) === month) addBucket(thisMonth, step.tokens, step.costUsd);
       }
-      // Model time belongs to a whole task, not a step, so a task adds its
-      // model time to today when it finished at least one step today.
-      if (steppedToday) todayModelMs += parsed.modelMs;
     }
     let aggregateTokPerSec = 0;
     for (const builder of builders) {
       if (builder.state === "running" && builder.speed.recentTokPerSec) aggregateTokPerSec += builder.speed.recentTokPerSec;
     }
 
-    let opusStates: OpusState[] = [];
     let permissions: PermissionRequest[] = [];
     let opusUsage: Usage["opus"];
-    try {
-      opusStates = opus.states(projects.map((p) => p.key));
-    } catch {
-      opusStates = [];
-    }
     try {
       permissions = opus.permissions();
     } catch {
@@ -603,13 +671,21 @@ export function createStore(options: StoreOptions = {}): Store {
       opusUsage = zeroOpusUsage();
     }
 
+    let opencodeGo: Usage["opencodeGo"] = null;
+    try {
+      opencodeGo = services.usage();
+    } catch {
+      opencodeGo = null;
+    }
+
     const usage: Usage = {
+      opencodeGo,
       builders: {
         today,
         month: thisMonth,
         byProject,
         aggregateTokPerSec,
-        avgTokPerSec: todayModelMs >= 1000 ? todayOutput / (todayModelMs / 1000) : null,
+        avgTokPerSec: todayGenMs >= 1000 ? todayGenerated / (todayGenMs / 1000) : null,
       },
       opus: opusUsage,
     };
@@ -618,6 +694,7 @@ export function createStore(options: StoreOptions = {}): Store {
 
     const snap: Snapshot = {
       at: now,
+      services: serviceStateNow(),
       projects,
       plans,
       builders,
@@ -633,6 +710,49 @@ export function createStore(options: StoreOptions = {}): Store {
       builders: new Map(builders.map((b) => [b.id, b])),
       questions,
       actionIds: new Set(actions.map((a) => a.id)),
+      serviceBuilders,
+    };
+  }
+
+  function serviceStateNow(): Snapshot["services"] {
+    try {
+      return services.state();
+    } catch {
+      return {
+        opencode: { state: "unknown", startedByForeman: false, idleSince: null, stopsAt: null },
+        idleMinutes: 60,
+      };
+    }
+  }
+
+  function emptyState(): BuildState {
+    return {
+      snap: {
+        at: clock(),
+        services: serviceStateNow(),
+        projects: [],
+        plans: [],
+        builders: [],
+        questions: [],
+        permissions: [],
+        opus: [],
+        usage: {
+          opencodeGo: null,
+          builders: {
+            today: zeroUsageBucket(),
+            month: zeroUsageBucket(),
+            byProject: {},
+            aggregateTokPerSec: 0,
+            avgTokPerSec: null,
+          },
+          opus: zeroOpusUsage(),
+        },
+      },
+      actions: [],
+      builders: new Map(),
+      questions: new Map(),
+      actionIds: new Set(),
+      serviceBuilders: [],
     };
   }
 
@@ -677,6 +797,10 @@ export function createStore(options: StoreOptions = {}): Store {
       events.push({ type: "usage", data: next.snap.usage });
     }
 
+    if (JSON.stringify(prev.snap.services) !== JSON.stringify(next.snap.services)) {
+      events.push({ type: "services", data: next.snap.services });
+    }
+
     return events;
   }
 
@@ -692,10 +816,16 @@ export function createStore(options: StoreOptions = {}): Store {
   }
 
   function refresh(): void {
+    if (closed) return;
     const previous = state;
     const next = build();
     state = next;
     emit(changed(previous, next));
+    try {
+      services.notifyBuilders(next.serviceBuilders);
+    } catch {
+      /* the service manager must never break a refresh */
+    }
   }
 
   function schedule(): void {
@@ -707,24 +837,41 @@ export function createStore(options: StoreOptions = {}): Store {
     debounce.unref?.();
   }
 
-  state = build();
-  try {
-    unsubscribeOpus = opus.subscribe((event) => emit([event]));
-  } catch {
-    unsubscribeOpus = () => {};
+  function start(): void {
+    if (started || closed) return;
+    started = true;
+    state = build();
+    try {
+      unsubscribeOpus = opus.subscribe((event) => emit([event]));
+    } catch {
+      unsubscribeOpus = () => {};
+    }
+    try {
+      unsubscribeServices = services.subscribe(() => refresh());
+    } catch {
+      unsubscribeServices = () => {};
+    }
+    try {
+      services.notifyBuilders(state.serviceBuilders);
+    } catch {
+      /* the first snapshot still renders without the service */
+    }
+
+    if (options.watch !== false) {
+      try {
+        watcher = fs.watch(home, { recursive: true }, () => schedule());
+        watcher.on("error", () => {});
+        watcher.unref?.();
+      } catch {
+        watcher = null;
+      }
+      timer = setInterval(() => refresh(), 3000);
+      timer.unref?.();
+    }
   }
 
-  if (options.watch !== false) {
-    try {
-      watcher = fs.watch(home, { recursive: true }, () => schedule());
-      watcher.on("error", () => {});
-      watcher.unref?.();
-    } catch {
-      watcher = null;
-    }
-    timer = setInterval(() => refresh(), 3000);
-    timer.unref?.();
-  }
+  state = emptyState();
+  if (options.start !== false) start();
 
   return {
     home,
@@ -760,7 +907,7 @@ export function createStore(options: StoreOptions = {}): Store {
       return list.slice(Math.max(0, list.length - limit));
     },
 
-    taskDiff(taskId: string): TaskDiff | null {
+    async taskDiff(taskId: string): Promise<TaskDiff | null> {
       const meta = metaOf(taskId);
       if (!meta) return null;
       const empty: TaskDiff = { task: taskId, files: [], truncated: false };
@@ -783,7 +930,7 @@ export function createStore(options: StoreOptions = {}): Store {
       // ^1 is the first parent, so both a --no-ff merge and a squash merge give
       // exactly the task's change.
       if (project && state === "merged" && mergeCommit) {
-        const merged = gitRead(project, ["diff", `${mergeCommit}^1..${mergeCommit}`]);
+        const merged = await gitRead(project, ["diff", `${mergeCommit}^1..${mergeCommit}`], gitTimeoutMs);
         if (merged.status === 0) return finish(merged.out);
         /* the commit is gone; fall back to the worktree or branch diff below */
       }
@@ -795,12 +942,12 @@ export function createStore(options: StoreOptions = {}): Store {
       const worktree = str(meta.cwd);
       const ownWorktree = worktree !== "" && (project === "" || path.resolve(worktree) !== path.resolve(project));
       if (base && branch && ownWorktree && state !== "merged" && state !== "discarded" && isDirectory(worktree)) {
-        const tracked = gitRead(worktree, ["diff", base]);
+        const tracked = await gitRead(worktree, ["diff", base], gitTimeoutMs);
         if (tracked.status === 0) {
           const parts = tracked.out ? [tracked.out] : [];
           let size = tracked.out.length;
           let truncated = false;
-          const listed = gitRead(worktree, ["ls-files", "--others", "--exclude-standard", "-z"]);
+          const listed = await gitRead(worktree, ["ls-files", "--others", "--exclude-standard", "-z"], gitTimeoutMs);
           const untracked = listed.status === 0 ? listed.out.split("\0").filter(Boolean) : [];
           for (const file of untracked) {
             if (size >= DIFF_MAX) {
@@ -809,7 +956,7 @@ export function createStore(options: StoreOptions = {}): Store {
             }
             // --no-index exits 1 when the files differ, which is the normal
             // case; anything else is a file too big to read.
-            const one = gitRead(worktree, ["diff", "--no-index", "--", DEV_NULL, file]);
+            const one = await gitRead(worktree, ["diff", "--no-index", "--", DEV_NULL, file], gitTimeoutMs);
             if (one.status !== 0 && one.status !== 1) {
               truncated = true;
               continue;
@@ -825,13 +972,15 @@ export function createStore(options: StoreOptions = {}): Store {
       if (!project || !branch || !base) return empty;
       // No worktree left (a merged or removed one): the branch still holds the
       // committed work. base...HEAD is the old fallback for a deleted branch.
-      const committed = gitRead(project, ["diff", `${base}..${branch}`]);
+      const committed = await gitRead(project, ["diff", `${base}..${branch}`], gitTimeoutMs);
       if (committed.status === 0) return finish(committed.out);
-      const reached = gitRead(project, ["diff", `${base}...HEAD`]);
+      const reached = await gitRead(project, ["diff", `${base}...HEAD`], gitTimeoutMs);
       return reached.status === 0 ? finish(reached.out) : empty;
     },
 
     refresh,
+
+    start,
 
     subscribe(fn: (e: ServerEvent) => void): () => void {
       listeners.add(fn);
@@ -860,6 +1009,11 @@ export function createStore(options: StoreOptions = {}): Store {
         unsubscribeOpus();
       } catch {
         /* provider already gone */
+      }
+      try {
+        unsubscribeServices();
+      } catch {
+        /* service manager already gone */
       }
       listeners.clear();
       cache.clear();

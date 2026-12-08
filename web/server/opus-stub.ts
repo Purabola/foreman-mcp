@@ -6,6 +6,8 @@
 // task) implements the same interface, so neither store.ts nor http.ts
 // changes when it lands.
 import type {
+  Attachment,
+  OpusEffort,
   OpusSessionInfo,
   OpusState,
   PermissionRequest,
@@ -16,12 +18,19 @@ import type {
   UsageBucket,
 } from "../shared/types.ts";
 
+// What POST /api/opus/:project/settings accepts.
+export interface OpusSettings {
+  model?: string;
+  effort?: OpusEffort;
+}
+
 export interface OpusProvider {
   states(projects: ProjectKey[]): OpusState[];
   permissions(): PermissionRequest[];
   usage(): Usage["opus"];
   sessions(project: ProjectKey): OpusSessionInfo[];
-  send(project: ProjectKey, text: string): Promise<string>;
+  send(project: ProjectKey, text: string, attachments?: Attachment[]): Promise<string>;
+  setSettings(project: ProjectKey, settings: OpusSettings): Promise<string>;
   newSession(project: ProjectKey): Promise<string>;
   interrupt(project: ProjectKey): Promise<string>;
   resolvePermission(id: string, allow: boolean, message?: string): Promise<string>;
@@ -75,11 +84,15 @@ export function createOpusStub(): OpusProvider {
         apiEquivCostUsd: 0,
         speed: { avgTokPerSec: null, recentTokPerSec: null },
         contextTokens: null,
+        processAlive: false,
+        effort: "high",
+        context: null,
       })),
     permissions: () => [],
     usage: zeroOpusUsage,
     sessions: () => [],
     send: unavailable,
+    setSettings: unavailable,
     newSession: unavailable,
     interrupt: unavailable,
     resolvePermission: unavailable,

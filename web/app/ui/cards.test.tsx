@@ -57,6 +57,7 @@ function makeBuilder(overrides: Partial<Builder> = {}): Builder {
     costUsd: 0.0187,
     speed: { avgTokPerSec: 48.1, recentTokPerSec: 54.3 },
     recent: [makeAction("a-1", "npm test"), makeAction("a-2", "npx vitest run")],
+    live: null,
     artifacts: [],
     ...overrides,
   };
@@ -105,6 +106,23 @@ describe("BuilderCard", () => {
     expect(screen.queryByText("npx vitest run")).toBeNull();
   });
 
+  it("adds the one-line live status while the builder works", () => {
+    const live = { phase: "tool" as const, tool: "shell", title: "npm test", since: Date.now() - 12_000 };
+    const { unmount } = render(
+      <BuilderCard builder={makeBuilder({ live })} onOpen={() => {}} />,
+    );
+    expect(screen.getByText(/Waiting for output · shell npm test · \d+s/)).toBeTruthy();
+    unmount();
+
+    render(
+      <BuilderCard
+        builder={makeBuilder({ live: { phase: "thinking", since: Date.now() - 4000 } })}
+        onOpen={() => {}}
+      />,
+    );
+    expect(screen.getByText(/Thinking · \d+s/)).toBeTruthy();
+  });
+
   it("links the title to the builder detail route", () => {
     render(<BuilderCard builder={makeBuilder()} onOpen={() => {}} />);
 
@@ -112,6 +130,30 @@ describe("BuilderCard", () => {
       name: "Dashboard pane: plan bar and builders grid",
     });
     expect(link.getAttribute("href")).toBe(`#/p/${PROJECT}/builders/tm2`);
+  });
+
+  it("adds the context percent to the footer, in the warn tone near the limit", () => {
+    const builder = makeBuilder({
+      context: {
+        used: 870_000,
+        limit: 1_000_000,
+        compactAt: 900_000,
+        compactions: 0,
+        system: [],
+        toolsTokens: 0,
+        model: "anthropic/claude-sonnet-4-5",
+        measuredAt: AT,
+      },
+    });
+    render(<BuilderCard builder={builder} onOpen={() => {}} />);
+
+    const ctx = screen.getByText("ctx 87%");
+    expect(ctx.className).toContain("is-warn");
+  });
+
+  it("leaves the footer without a context figure when nothing is measured", () => {
+    render(<BuilderCard builder={makeBuilder()} onOpen={() => {}} />);
+    expect(screen.queryByText(/^ctx /)).toBeNull();
   });
 });
 

@@ -14,3 +14,19 @@
 .opus-meta {
   flex-wrap: nowrap;
 }
+
+/* Compact context meter: a short bar, then the numbers and percent. */
+.opus-context {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  white-space: nowrap;
+}
+
+.opus-context .meter {
+  width: 46px;
+}
+
+.opus-context-text {
+  font-variant-numeric: tabular-nums;
+}

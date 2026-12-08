@@ -8,7 +8,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import type { Action, OpusSessionInfo, Snapshot, TaskDetail } from "../shared/types.ts";
+import type { Action, Attachment, OpusSessionInfo, Project, Snapshot, TaskDetail } from "../shared/types.ts";
 import type { OpusProvider } from "./opus-stub.ts";
 import { zeroOpusUsage } from "./opus-stub.ts";
 
@@ -19,6 +19,7 @@ const eventsFixture = new URL("./parse/fixtures/events.jsonl", import.meta.url);
 const root = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
 
 const C = await import("../../src/core.js");
+const { createServiceStub } = await import("./services.ts");
 const { createServer } = await import("./http.ts");
 
 function writeJson(file: string, value: unknown): void {
@@ -77,7 +78,8 @@ writeJson(path.join(taskDir, "done.json"), {
 
 // A quiet provider: this file tests the HTTP surface, and no Claude Code
 // process may ever start from a test.
-const sent: string[] = [];
+const sent: { project: string; text: string; attachments: Attachment[] }[] = [];
+const settingsChanges: { project: string; settings: { model?: string; effort?: string } }[] = [];
 
 function fakeOpus(): OpusProvider {
   return {
@@ -85,9 +87,13 @@ function fakeOpus(): OpusProvider {
     permissions: () => [],
     usage: zeroOpusUsage,
     sessions: (): OpusSessionInfo[] => [],
-    send: async (project, text) => {
-      sent.push(`${project}:${text}`);
+    send: async (project, text, attachments) => {
+      sent.push({ project, text, attachments: attachments ?? [] });
       return "Sent to Opus.";
+    },
+    setSettings: async (project, settings) => {
+      settingsChanges.push({ project, settings });
+      return "Saved. Your next message starts this session with a new model.";
     },
     newSession: async () => "New session.",
     interrupt: async () => "Interrupted.",
@@ -96,7 +102,7 @@ function fakeOpus(): OpusProvider {
   };
 }
 
-const server = await createServer({ port: 0, home, watch: false, opus: fakeOpus() });
+const server = await createServer({ port: 0, home, watch: false, opus: fakeOpus(), services: createServiceStub() });
 const key = C.projectKey(root);
 
 after(async () => {
@@ -230,7 +236,11 @@ test("Opus endpoints reach the provider through the real API", async () => {
   });
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { ok: true, message: "Sent to Opus." });
-  assert.deepEqual(sent, [`${key}:hello`]);
+  assert.deepEqual(
+    sent.map((item) => `${item.project}:${item.text}`),
+    [`${key}:hello`],
+  );
+  assert.deepEqual(sent[0].attachments, []);
 
   const sessions = await fetch(`${server.url}/api/opus/${key}/sessions`);
   assert.equal(sessions.status, 200);
@@ -242,6 +252,116 @@ test("Opus endpoints reach the provider through the real API", async () => {
     body: JSON.stringify({ allow: true }),
   });
   assert.equal(unknown.status, 200);
+});
+
+test("POST /api/uploads stores the file and a message id resolves to it", async () => {
+  const png = Buffer.from("89504e470d0a1a0a0000000d4948445200000001", "hex");
+  const upload = await fetch(`${server.url}/api/uploads`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      project: key,
+      name: "../../Screen Shot.png",
+      type: "image/png",
+      data: png.toString("base64"),
+    }),
+  });
+  assert.equal(upload.status, 200);
+  const attachment = (await upload.json()) as Attachment;
+  assert.equal(attachment.isImage, true);
+  assert.equal(attachment.size, png.length);
+  assert.equal(attachment.type, "image/png");
+  // Path parts are stripped, the rest is a safe charset.
+  assert.equal(attachment.name, "Screen-Shot.png");
+  assert.equal(path.dirname(attachment.path), path.join(home, "attachments", key));
+  assert.ok(path.basename(attachment.path).startsWith(`${attachment.id}-`));
+  assert.deepEqual(fs.readFileSync(attachment.path), png);
+
+  const message = await fetch(`${server.url}/api/opus/${key}/message`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "look", attachments: [attachment.id] }),
+  });
+  assert.equal(message.status, 200);
+  const last = sent[sent.length - 1];
+  assert.equal(last.text, "look");
+  assert.equal(last.attachments.length, 1);
+  assert.equal(last.attachments[0].id, attachment.id);
+  assert.equal(last.attachments[0].path, attachment.path);
+
+  // The id belongs to one project: from another one it is unknown.
+  const elsewhere = await fetch(`${server.url}/api/opus/ffffffffffff/message`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "look", attachments: [attachment.id] }),
+  });
+  assert.equal(elsewhere.status, 400);
+  assert.match(((await elsewhere.json()) as { error: string }).error, /unknown attachment/);
+
+  const unknown = await fetch(`${server.url}/api/opus/${key}/message`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "look", attachments: ["nosuchid"] }),
+  });
+  assert.equal(unknown.status, 400);
+});
+
+test("the upload route takes more than the 1 MB API limit, and not more than 20 MB", async () => {
+  const big = Buffer.alloc(1536 * 1024, 0x41);
+  const upload = await fetch(`${server.url}/api/uploads`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ project: key, name: "big.pdf", type: "application/pdf", data: big.toString("base64") }),
+  });
+  assert.equal(upload.status, 200, "1.5 MB passes the route's own limit");
+  const attachment = (await upload.json()) as Attachment;
+  assert.equal(attachment.size, big.length);
+  assert.equal(attachment.isImage, false, "a pdf is not an image");
+
+  // A decoded payload over 20 MB is a 413 even when it fits the body limit.
+  const tooBig = Buffer.alloc(20 * 1024 * 1024 + 1, 0x41);
+  const refused = await fetch(`${server.url}/api/uploads`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ project: key, name: "huge.bin", type: "application/octet-stream", data: tooBig.toString("base64") }),
+  });
+  assert.equal(refused.status, 413);
+  assert.match(((await refused.json()) as { error: string }).error, /20 MB/);
+});
+
+test("POST /api/opus/:project/settings validates the model and the effort", async () => {
+  const ok = await fetch(`${server.url}/api/opus/${key}/settings`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "claude-opus-5-5", effort: "max" }),
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(settingsChanges.at(-1)?.project, key);
+  assert.deepEqual(settingsChanges.at(-1)?.settings, { model: "claude-opus-5-5", effort: "max" });
+
+  const badModel = await fetch(`${server.url}/api/opus/${key}/settings`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "gpt-9" }),
+  });
+  assert.equal(badModel.status, 400);
+  assert.match(((await badModel.json()) as { error: string }).error, /model must be one of/);
+
+  const badEffort = await fetch(`${server.url}/api/opus/${key}/settings`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ effort: "extreme" }),
+  });
+  assert.equal(badEffort.status, 400);
+  assert.match(((await badEffort.json()) as { error: string }).error, /effort must be one of/);
+
+  const empty = await fetch(`${server.url}/api/opus/${key}/settings`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  assert.equal(empty.status, 400);
+  assert.equal(settingsChanges.length, 1, "a rejected change never reaches the provider");
 });
 
 test("GET /api/tasks/:id returns the detail, unknown ids 404", async () => {
@@ -315,12 +435,117 @@ test("a relative artifact path is 404", async () => {
   assert.equal(res.status, 404);
 });
 
+test("POST /api/projects registers a repository and DELETE forgets it without touching the folder", async () => {
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-project-")));
+  const git = (...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@localhost", ...args], {
+      cwd: repo,
+      encoding: "utf8",
+    });
+  fs.writeFileSync(path.join(repo, "app.txt"), "one\n");
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-qm", "base");
+
+  try {
+    const res = await fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "existing", path: repo }),
+    });
+    assert.equal(res.status, 200);
+    const project = (await res.json()) as Project;
+    assert.equal(project.root, repo);
+    assert.equal(project.key, C.projectKey(repo));
+    assert.equal(project.registered, true);
+    assert.equal(project.active, false);
+
+    const snapshot = (await (await fetch(`${server.url}/api/snapshot`)).json()) as Snapshot;
+    assert.ok(snapshot.projects.some((item) => item.key === project.key && item.registered));
+
+    const deleted = await fetch(`${server.url}/api/projects/${project.key}`, { method: "DELETE" });
+    assert.equal(deleted.status, 200);
+    const body = (await deleted.json()) as { ok: boolean; message: string };
+    assert.equal(body.ok, true);
+    assert.match(body.message, /Removed/);
+    assert.ok(fs.existsSync(repo), "the folder is still there");
+
+    const after = (await (await fetch(`${server.url}/api/snapshot`)).json()) as Snapshot;
+    assert.equal(after.projects.some((item) => item.key === project.key), false);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("POST /api/projects answers 409 for a folder that is not a repository", async () => {
+  const plain = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-plain-")));
+  try {
+    const res = await fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "existing", path: plain }),
+    });
+    assert.equal(res.status, 409);
+    const body = (await res.json()) as { error: string };
+    assert.match(body.error, /not a git repository yet/);
+  } finally {
+    fs.rmSync(plain, { recursive: true, force: true });
+  }
+});
+
+test("DELETE /api/projects refuses a project with running builders", async () => {
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-busy-")));
+  const git = (...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@localhost", ...args], {
+      cwd: repo,
+      encoding: "utf8",
+    });
+  fs.writeFileSync(path.join(repo, "app.txt"), "one\n");
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-qm", "base");
+
+  const busyDir = path.join(home, "tasks", "tbusy");
+  writeJson(path.join(busyDir, "meta.json"), {
+    id: "tbusy",
+    title: "Busy task",
+    mode: "build",
+    files: [],
+    project: repo,
+    depends_on: [],
+    session: "ses_busy",
+    created: new Date().toISOString(),
+    state: "running",
+    cwd: repo,
+    branch: null,
+    base: null,
+  });
+
+  try {
+    const added = await fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "existing", path: repo }),
+    });
+    assert.equal(added.status, 200);
+    const project = (await added.json()) as Project;
+
+    const deleted = await fetch(`${server.url}/api/projects/${project.key}`, { method: "DELETE" });
+    assert.equal(deleted.status, 400);
+    const body = (await deleted.json()) as { error: string };
+    assert.match(body.error, /running builders/);
+  } finally {
+    fs.rmSync(busyDir, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("index.html is revalidated while hashed assets may stay cached", async () => {
   const dist = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-dist-"));
   fs.mkdirSync(path.join(dist, "assets"), { recursive: true });
   fs.writeFileSync(path.join(dist, "index.html"), "<!doctype html><title>foreman</title>\n");
   fs.writeFileSync(path.join(dist, "assets", "app-abc12345.js"), "console.log(1);\n");
-  const staticServer = await createServer({ port: 0, home, dist, watch: false, opus: fakeOpus() });
+  const staticServer = await createServer({ port: 0, home, dist, watch: false, opus: fakeOpus(), services: createServiceStub() });
   try {
     const index = await fetch(`${staticServer.url}/`);
     assert.equal(index.status, 200);

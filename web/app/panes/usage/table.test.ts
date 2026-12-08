@@ -39,6 +39,7 @@ function makeBuilder(input: MakeBuilder): Builder {
       recentTokPerSec: input.recentTokPerSec ?? null,
     },
     recent: [],
+    live: null,
     artifacts: [],
   };
 }
@@ -116,17 +117,20 @@ describe("builderTotals", () => {
     expect(totals.costUsd).toBeCloseTo(0.08, 10);
   });
 
-  it("weights the average speed by model time", () => {
+  it("weights the generation speed by the tokens each builder generated", () => {
+    // tm1 made 100 tokens at 50 tok/s (2 s of generation) and tm2 300 at 25 tok/s
+    // (12 s): together 400 tokens in 14 s. A builder without a rate adds nothing.
     const rows = builderRows(
       [
-        makeBuilder({ id: "tm1", tokens: tokens(0, 100, 0), startedAt: 0, lastActivityAt: 10_000 }),
-        makeBuilder({ id: "tm2", tokens: tokens(0, 300, 0), startedAt: 0, lastActivityAt: 30_000 }),
+        makeBuilder({ id: "tm1", tokens: tokens(0, 100, 0), startedAt: 0, lastActivityAt: 10_000, avgTokPerSec: 50 }),
+        makeBuilder({ id: "tm2", tokens: tokens(0, 300, 0), startedAt: 0, lastActivityAt: 30_000, avgTokPerSec: 25 }),
+        makeBuilder({ id: "tm3", tokens: tokens(0, 900, 0), startedAt: 0, lastActivityAt: 40_000 }),
       ],
       0,
     );
     const totals = builderTotals(rows);
-    expect(totals.modelTimeMs).toBe(40_000);
-    expect(totals.avgTokPerSec).toBe(10);
+    expect(totals.modelTimeMs).toBe(80_000);
+    expect(totals.avgTokPerSec).toBeCloseTo(400 / 14, 10);
   });
 
   it("sums recent speeds and leaves both rates empty without data", () => {

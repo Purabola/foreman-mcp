@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { Action, ActionKind, ActionStatus } from "../../shared/types.ts";
-import { ACTION_TAGS, ActionRow } from "./ActionRow.tsx";
+import { ACTION_TAGS, ActionRow, liveStatusText } from "./ActionRow.tsx";
 
 afterEach(() => {
   cleanup();
@@ -79,6 +79,50 @@ describe("ActionRow", () => {
   it("does not show a show-more button when the output fits", () => {
     render(<ActionRow action={makeAction("read", "ok", "file.ts")} maxLines={2} />);
     expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("collapses a finished thought and expands it from the row button", () => {
+    const thought = makeAction("thinking");
+    render(
+      <ActionRow
+        action={{
+          ...thought,
+          title: "First line",
+          output: "First line\nsecond line",
+          durationMs: 7000,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Thought for 7s")).toBeTruthy();
+    expect(screen.queryByText(/second line/)).toBeNull();
+
+    const row = screen.getByRole("button", { name: /Thought for 7s/ });
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(row);
+    expect(screen.getByText(/second line/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Thought for 7s/ }).getAttribute("aria-expanded")).toBe(
+      "true",
+    );
+  });
+
+  it("shows a thought with no text and no expander", () => {
+    const thought = makeAction("thinking");
+    render(<ActionRow action={{ ...thought, title: "Thought", durationMs: 7000 }} />);
+
+    expect(screen.getByText("Thought for 7s")).toBeTruthy();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("writes the live line for thinking and for a running tool", () => {
+    const since = Date.UTC(2026, 11, 8, 17, 20, 0);
+    expect(liveStatusText({ phase: "thinking", since }, since + 4000)).toBe("Thinking · 4s");
+    expect(
+      liveStatusText(
+        { phase: "tool", tool: "shell", title: "npm test", since },
+        since + 12_000,
+      ),
+    ).toBe("Waiting for output · shell npm test · 12s");
   });
 
   it("shows the actor label only when asked, and reads builder ids", () => {

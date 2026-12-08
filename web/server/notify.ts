@@ -7,6 +7,8 @@
 import { execFile } from "node:child_process";
 
 const SCRIPT = ["on run argv", "  display notification (item 2 of argv) with title (item 1 of argv)", "end run"].join("\n");
+// A notification is never worth a stuck child.
+const NOTIFY_TIMEOUT_MS = 5_000;
 
 // FOREMAN_NOTIFY=0 silences notifications; tests set it.
 export function notificationsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -16,9 +18,14 @@ export function notificationsEnabled(env: NodeJS.ProcessEnv = process.env): bool
 export function notify(title: string, body: string): void {
   if (!notificationsEnabled()) return;
   try {
-    const child = execFile("osascript", ["-e", SCRIPT, title, body], () => {
-      /* a notification that fails is not worth reporting */
-    });
+    const child = execFile(
+      "osascript",
+      ["-e", SCRIPT, title, body],
+      { timeout: NOTIFY_TIMEOUT_MS, killSignal: "SIGKILL" },
+      () => {
+        /* a notification that fails is not worth reporting */
+      },
+    );
     child.on("error", () => {});
     child.unref();
   } catch {
