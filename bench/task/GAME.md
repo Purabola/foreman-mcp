@@ -199,7 +199,7 @@ The default difficulty is normal.
 
 **Reacting.** When the player hits, or serves, or calls `launch` with `by: "player"`, the CPU starts its reaction timer. Until the timer runs out the CPU keeps doing what it was doing.
 
-**Predicting.** When the timer runs out, the CPU predicts once for that flight. It runs the section 5 integrator forward from the shuttle's current state and applies the section 10 calls to that path. If the result is not `"in"` with the landing on the CPU half, the CPU does not chase and never hits that shuttle. Otherwise its target `x` is where the predicted path first descends through `y = 1.5` on the CPU half (`x > 0`, `vy < 0`), clamped to `[0.2, 6.7]`. The CPU moves toward the target at its speed, stopping on it and never overshooting.
+**Predicting.** When the timer runs out, the CPU predicts once for that flight. It runs the section 5 integrator forward from the shuttle's current state and applies the section 10 calls to that path. If the result is not `"in"` with the landing on the CPU half, the CPU does not chase and never hits that shuttle. Otherwise its target `x` is where the predicted path first descends through `y = 1.5` on the CPU half (`x > 0`, `vy < 0`), clamped to `[0.2, 6.7]`. If the path never descends through `y = 1.5` on the CPU half (for example a launch that starts below 1.5 there), the target `x` is the predicted landing `x`, clamped to `[0.2, 6.7]`. The CPU moves toward the target at its speed, stopping on it and never overshooting.
 
 **Returning.** After the CPU hits, it moves back toward `x = 3.5` at its speed, stopping on it and never overshooting.
 
