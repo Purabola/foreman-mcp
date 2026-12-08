@@ -11,8 +11,8 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as ops from "../../src/ops.js";
-import type { OkResult, ServerEvent } from "../shared/types.ts";
-import { createOpusStub, isOpusUnavailable, OPUS_NOT_BUILT } from "./opus-stub.ts";
+import type { Action, OkResult, ServerEvent } from "../shared/types.ts";
+import { createOpusManager } from "./opus.ts";
 import type { OpusProvider } from "./opus-stub.ts";
 import { createStore } from "./store.ts";
 import type { ActionQuery, Store } from "./store.ts";
@@ -101,10 +101,6 @@ function fail(res: ServerResponse, error: unknown): void {
     sendJson(res, error.status, { error: error.message });
     return;
   }
-  if (isOpusUnavailable(error)) {
-    sendJson(res, 501, { error: OPUS_NOT_BUILT });
-    return;
-  }
   const message = error instanceof Error ? error.message : String(error);
   sendJson(res, 500, { error: message || "internal error" });
 }
@@ -189,8 +185,17 @@ function parseActionsQuery(params: URLSearchParams): ActionQuery {
 }
 
 export async function createServer(options: ServerOptions = {}): Promise<ServerHandle> {
-  const opus = options.opus ?? createOpusStub();
+  // The Opus manager resolves a project key to its root through the store, so
+  // the store is created first and handed in through this holder.
+  let storeRef: Store | null = null;
+  const opus: OpusProvider =
+    options.opus ??
+    createOpusManager({
+      home: options.home,
+      projectRoot: (project) => storeRef?.snapshot().projects.find((p) => p.key === project)?.root ?? null,
+    });
   const store = createStore({ home: options.home, opus, watch: options.watch });
+  storeRef = store;
   const sockets = new Set<ServerResponse>();
   let port = options.port ?? DEFAULT_PORT;
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
@@ -213,13 +218,17 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
     try {
       return { ok: true, message: await fn() };
     } catch (error) {
-      if (isOpusUnavailable(error)) throw error;
       throw new HttpError(400, error instanceof Error ? error.message : String(error));
     }
   }
 
+  // Opus failures (no claude, no project, no process) are the manager's words.
   async function runOpus(fn: () => Promise<string>): Promise<OkResult> {
-    return { ok: true, message: await fn() };
+    try {
+      return { ok: true, message: await fn() };
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : String(error));
+    }
   }
 
   function serveEvents(req: IncomingMessage, res: ServerResponse): void {
@@ -341,7 +350,28 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
 
     if (area === "actions" && parts.length === 2) {
       if (method !== "GET") throw new HttpError(405, `method ${method} not allowed`);
-      sendJson(res, 200, store.actions(parseActionsQuery(url.searchParams)));
+      const query = parseActionsQuery(url.searchParams);
+      const fromStore = store.actions(query);
+      // Opus actions live only in the manager (its session files). A fresh
+      // page gets them here; live ones arrive on the event stream.
+      const maybeActions = (opus as { actions?: (q: ActionQuery) => Action[] }).actions;
+      const fromOpus =
+        typeof maybeActions === "function"
+          ? (() => {
+              try {
+                return maybeActions.call(opus, query);
+              } catch {
+                return [];
+              }
+            })()
+          : [];
+      const seen = new Set(fromStore.map((action) => action.id));
+      const merged = [...fromStore, ...fromOpus.filter((action) => !seen.has(action.id))].sort(
+        (a, b) => a.at - b.at,
+      );
+      const wanted = Math.trunc(query.limit ?? 200);
+      const limit = Math.min(Math.max(Number.isFinite(wanted) ? wanted : 200, 1), 1000);
+      sendJson(res, 200, merged.slice(-limit));
       return;
     }
 
@@ -482,6 +512,9 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
     store,
     close(): Promise<void> {
       store.close();
+      // The manager owns child processes; give it a chance to stop them.
+      const maybeClose = (opus as { close?: () => Promise<void> }).close;
+      const opusClosed = typeof maybeClose === "function" ? maybeClose.call(opus) : Promise.resolve();
       for (const res of sockets) {
         try {
           res.end();
@@ -490,13 +523,14 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
         }
       }
       sockets.clear();
-      return new Promise<void>((resolve, reject) => {
+      const serverClosed = new Promise<void>((resolve, reject) => {
         server.close((error) => {
           if (error) reject(error);
           else resolve();
         });
         server.closeAllConnections();
       });
+      return Promise.all([opusClosed, serverClosed]).then(() => undefined);
     },
   };
 }
