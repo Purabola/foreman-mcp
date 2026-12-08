@@ -4,6 +4,7 @@ import { ActionRow } from "./ActionRow.tsx";
 import { Tag } from "./Tag.tsx";
 import type { TagTone } from "./Tag.tsx";
 import { StatusDot } from "./StatusDot.tsx";
+import { contextRatio, contextTone } from "./ContextMeter.tsx";
 import { IconAlert } from "./icons.tsx";
 
 const STATE_TONE: Record<TaskState, TagTone> = {
@@ -76,6 +77,11 @@ export function BuilderCard({ builder, onOpen }: BuilderCardProps) {
   const speed = builder.speed.avgTokPerSec ?? builder.speed.recentTokPerSec;
   const recent = builder.recent.slice(-2);
   const href = buildHash({ kind: "builder", project: builder.project, taskId: builder.id });
+  const context = builder.context;
+  const contextPct =
+    context === undefined ? null : Math.round(contextRatio(context.used, context.limit) * 100);
+  const contextToneClass =
+    context === undefined ? null : contextTone(contextRatio(context.used, context.limit));
 
   return (
     <article className="builder-card">
@@ -126,6 +132,19 @@ export function BuilderCard({ builder, onOpen }: BuilderCardProps) {
         <span>
           {builder.files.length} {builder.files.length === 1 ? "file" : "files"}
         </span>
+        {context !== undefined && contextPct !== null && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span
+              className={`builder-ctx is-${contextToneClass}`}
+              title={`${context.used.toLocaleString("en-US")} / ${context.limit.toLocaleString(
+                "en-US",
+              )} context tokens`}
+            >
+              ctx {contextPct}%
+            </span>
+          </>
+        )}
       </footer>
     </article>
   );

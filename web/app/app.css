@@ -1154,6 +1154,16 @@ textarea {
   border-top: 1px solid var(--border);
 }
 
+/* Context window fill on the card: the number carries the tone, the colour
+   only repeats it. */
+.builder-ctx.is-warn {
+  color: var(--warn);
+}
+
+.builder-ctx.is-err {
+  color: var(--err);
+}
+
 .builders-footer-link {
   display: inline-block;
   margin-top: var(--sp-2);

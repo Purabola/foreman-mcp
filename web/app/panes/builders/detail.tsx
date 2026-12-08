@@ -27,6 +27,7 @@ import { Tag } from "../../ui/Tag.tsx";
 import type { TagTone } from "../../ui/Tag.tsx";
 import { IconMerge, IconStop } from "../../ui/icons.tsx";
 import { mergeActions, mergeQuestions, openQuestionKey } from "./lib.ts";
+import { ContextPanel } from "./ContextPanel.tsx";
 import { sampleSpecFor } from "./sample.ts";
 
 const EMPTY_ACTIONS: Action[] = [];
@@ -502,6 +503,8 @@ export function BuilderDetail({ taskId }: BuilderDetailProps) {
         </Panel>
 
         <div className="bd-side">
+          <ContextPanel context={builder.context} now={now} />
+
           <Panel title="Spec">
             <SpecBlock spec={spec} />
           </Panel>

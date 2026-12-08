@@ -1,7 +1,10 @@
 /* Usage pane. Colours, sizes and radii come from tokens.css only. */
 
-.usage-panel + .usage-panel {
-  margin-top: var(--sp-3);
+.usage-pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
 }
 
 /* ── stat tiles ── */
@@ -25,7 +28,7 @@
   }
 }
 
-@media (min-width: 1000px) {
+@media (min-width: 1200px) {
   .usage-stats {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
@@ -33,36 +36,135 @@
 
 @media (min-width: 1400px) {
   .usage-stats {
-    grid-template-columns: repeat(7, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 }
 
-/* ── month totals line ── */
+.usage-stats-estimates {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
 
-.usage-month {
-  margin: var(--sp-4) 0 0;
-  padding-top: var(--sp-3);
+@media (min-width: 1000px) {
+  .usage-stats-estimates {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+/* ── OpenCode Go ── */
+
+.usage-go {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.usage-windows.usage-go-windows {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (max-width: 860px) {
+  .usage-windows.usage-go-windows {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.usage-go-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--sp-2);
+  padding-top: var(--sp-2);
   border-top: 1px solid var(--border);
+}
+
+.usage-link {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--accent);
+}
+
+.usage-link:hover {
+  text-decoration: underline;
+}
+
+.usage-go-fetched {
+  margin-left: auto;
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
   color: var(--muted);
 }
 
-.usage-month > span {
-  margin-right: var(--sp-2);
-  white-space: nowrap;
+/* ── services line ── */
+
+.usage-services {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1);
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--muted);
 }
 
-.usage-month-label {
-  text-transform: uppercase;
+.usage-services-label {
+  margin-right: var(--sp-1);
   letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-family: var(--font-ui);
+  font-size: var(--fs-xs);
 }
 
-.usage-month-strong {
+.usage-services > .usage-sep {
+  margin-right: 0;
+}
+
+/* ── API-equivalent estimates, collapsed by default ── */
+
+.usage-estimates {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+}
+
+.usage-estimates-summary {
+  padding: var(--sp-2) var(--sp-3);
+  font-family: var(--font-ui);
+  font-size: var(--fs-md);
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  list-style-position: inside;
+  transition: color var(--motion);
+}
+
+.usage-estimates-summary:hover {
   color: var(--text);
 }
 
-.usage-month-sep {
+.usage-estimates[open] .usage-estimates-summary {
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+}
+
+.usage-estimates-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-3);
+}
+
+.usage-estimates-note {
+  margin: 0;
+  max-width: 72ch;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+
+/* ── separators in mono lines ── */
+
+.usage-sep {
   color: var(--faint);
 }
 
