@@ -1,0 +1,16 @@
+/*
+  One row in every phase. The activity line takes the slack and truncates;
+  the phase tag, the numbers and the button stay inline instead of wrapping
+  onto a second row.
+*/
+.opus-strip-row {
+  flex-wrap: nowrap;
+}
+
+.opus-activity {
+  flex: 1 1 0;
+}
+
+.opus-meta {
+  flex-wrap: nowrap;
+}

@@ -1,0 +1,290 @@
+/* Usage pane. Colours, sizes and radii come from tokens.css only. */
+
+.usage-panel + .usage-panel {
+  margin-top: var(--sp-3);
+}
+
+/* ── stat tiles ── */
+
+.usage-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-4);
+}
+
+@media (min-width: 760px) {
+  .usage-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 760px) {
+  /* Two lines of label everywhere, so the values sit on one line. */
+  .usage-stats .stat-label {
+    min-height: 32px;
+  }
+}
+
+@media (min-width: 1000px) {
+  .usage-stats {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1400px) {
+  .usage-stats {
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+  }
+}
+
+/* ── month totals line ── */
+
+.usage-month {
+  margin: var(--sp-4) 0 0;
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.usage-month > span {
+  margin-right: var(--sp-2);
+  white-space: nowrap;
+}
+
+.usage-month-label {
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.usage-month-strong {
+  color: var(--text);
+}
+
+.usage-month-sep {
+  color: var(--faint);
+}
+
+/* ── subscription windows ── */
+
+.usage-windows {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-4) var(--sp-6);
+}
+
+@media (max-width: 700px) {
+  .usage-windows {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.usage-window {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.usage-window-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.usage-window-name {
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+
+.usage-window-pct {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+
+.usage-window-reset {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.usage-muted {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+
+.usage-muted-inline {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+/* ── tables ── */
+
+.usage-table-wrap {
+  overflow-x: auto;
+}
+
+.usage-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+}
+
+.usage-table th,
+.usage-table td {
+  padding: 5px 6px;
+  text-align: left;
+  vertical-align: middle;
+  border-bottom: 1px solid var(--border);
+}
+
+.usage-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.usage-table thead th {
+  padding: 0;
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.usage-table td.is-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Sortable header: a real button that fills the cell. */
+
+.usage-sort {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+  min-height: 30px;
+  padding: var(--sp-1) 6px;
+  background: none;
+  border: none;
+  border-radius: 0;
+  font-family: var(--font-ui);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: 0.06em;
+  text-align: left;
+  text-transform: uppercase;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.usage-sort:hover {
+  color: var(--text);
+}
+
+.usage-table th.is-num .usage-sort {
+  justify-content: flex-end;
+  text-align: right;
+}
+
+.usage-sort-arrow {
+  font-family: var(--font-mono);
+  color: var(--accent);
+}
+
+/* Plain header labels for the table that is not sortable. */
+
+.usage-head-label {
+  display: block;
+  min-height: 30px;
+  padding: var(--sp-2) 6px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.usage-table th.is-num .usage-head-label {
+  text-align: right;
+}
+
+.usage-builders {
+  table-layout: fixed;
+}
+
+.usage-col-id {
+  width: 96px;
+}
+
+.usage-col-state {
+  width: 74px;
+}
+
+.usage-col-num {
+  width: 56px;
+}
+
+.usage-col-cache {
+  width: 66px;
+}
+
+.usage-col-rate {
+  width: 60px;
+}
+
+.usage-col-time {
+  width: 62px;
+}
+
+.usage-cell-title,
+.usage-cell-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usage-cell-id {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+
+.usage-cell-title {
+  color: var(--text);
+}
+
+.usage-table tfoot th,
+.usage-table tfoot td {
+  border-top: 1px solid var(--border-strong);
+  border-bottom: none;
+  font-weight: 500;
+}
+
+.usage-total-label {
+  font-size: var(--fs-xs);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.usage-table-empty {
+  padding: var(--sp-4) var(--sp-2);
+  color: var(--muted);
+}
+
+/* ── scope toggle ── */
+
+.usage-scope {
+  display: inline-flex;
+  gap: var(--sp-1);
+}
+
+.usage-scope .btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}

@@ -1,0 +1,140 @@
+// Planner operations shared by the MCP server (src/server.js) and the web
+// dashboard server: answer, reply, note, message, merge, discard, stop.
+// Each function returns a plain result string on success and throws an Error
+// whose message is what the planner tools show on failure. `by` is the actor
+// that caused the action ("OPUS" or "USER"); it becomes the log `from` field,
+// is stored with answers, and gets an inbox user_action event for the user.
+import fs from "node:fs";
+import path from "node:path";
+import { execSync } from "node:child_process";
+import * as C from "./core.js";
+
+export const need = (id) => { const m = C.meta(id); if (!m) throw new Error(`unknown task ${id}`); return m; };
+
+// Tell Opus what the user did, so it learns about the action from its inbox.
+function userDid(task, by, text) {
+  if (by === "USER") C.inbox(task, "user_action", { text });
+}
+
+export async function answer({ task, questionId, text, by }) {
+  need(task);
+  const dir = path.join(C.taskDir(task), "answers");
+  fs.mkdirSync(dir, { recursive: true });
+  C.writeJSON(path.join(dir, `${questionId}.json`), { text, t: C.now(), by });
+  C.log(by, task, "answer", text, { qid: questionId });
+  userDid(task, by, `USER answered ${questionId}: ${text}`);
+  return "Answer sent.";
+}
+
+export async function reply({ task, text, by }) {
+  let m = need(task);
+  if (m.state === "merged") throw new Error(`${task} is merged. Use reopen(task_id, message) to continue it on a fresh branch.`);
+  if (["queued", "discarded"].includes(m.state)) throw new Error(`${task} is ${m.state}.`);
+  if (m.state === "running") {
+    const hasDone = fs.existsSync(path.join(C.taskDir(task), "done.json"));
+    for (let i = 0; hasDone && m.state === "running" && i < 20; i++) { await C.sleep(1000); C.sweepExits(); m = need(task); }
+  }
+  C.log(by, task, "reply", text);
+  userDid(task, by, `USER replied: ${text}`);
+  if (m.state === "running") {
+    C.addNote(task, text, "reply");
+    return `${task} is still running, so the follow-up is queued and goes to it as soon as this run ends. For something it must know now, use note().`;
+  }
+  fs.rmSync(path.join(C.taskDir(task), "done.json"), { force: true });
+  if (m.files?.length) { const c = C.claim(task, m.files); if (c.length) throw new Error(`File conflict: ${c.join(", ")}`); }
+  C.setMeta(task, { stopReason: null, stallReported: null });
+  const queued = C.takeNotes(task);
+  C.runBuilder(task, `FOREMAN TASK ${task} — follow-up from the architect:\n${text}${queued ? `\n\n${queued}` : ""}\n\nCall \`done\` again when finished.`);
+  return `Sent to ${task}; it is running again. Call wait_any.`;
+}
+
+export async function note({ task, text, by }) {
+  const m = need(task);
+  if (m.state !== "running") throw new Error(`${task} is ${m.state}, not running. Use reply().`);
+  C.log(by, task, "note", text);
+  userDid(task, by, `USER sent a note: ${text}`);
+  const msg = `ARCHITECT NOTE for task ${task} (read it, adjust your work, then carry on): ${text}`;
+  if (C.steer(m.session, msg)) return "Note delivered; the builder sees it before its next step.";
+  C.addNote(task, text, "note");
+  return "Could not reach the session directly, so the note is queued: the builder gets it with its next foreman tool call, or when this run ends.";
+}
+
+// The web dashboard's one "message" action: a note while it runs, a reply otherwise.
+export async function message({ task, text, by }) {
+  const m = need(task);
+  return m.state === "running" ? note({ task, text, by }) : reply({ task, text, by });
+}
+
+function cleanup(m) {
+  try { C.git(m.project, "worktree", "remove", "--force", m.cwd); } catch {}
+  try { C.git(m.project, "branch", "-D", m.branch); } catch {}
+}
+
+async function mergeOne(task_id, squash, by) {
+  let m = need(task_id);
+  if (m.mode !== "build") throw new Error(`${task_id}: scout tasks have nothing to merge`);
+  if (m.state === "merged") return `${task_id} already merged`;
+  // done() arrives a few seconds before the OpenCode process exits.
+  const hasDone = fs.existsSync(path.join(C.taskDir(task_id), "done.json"));
+  for (let i = 0; m.state === "running" && hasDone && i < 60; i++) { await C.sleep(1000); C.sweepExits(); m = need(task_id); }
+  if (["running", "queued", "starting"].includes(m.state)) throw new Error(`${task_id} is ${m.state}`);
+  C.commitWorktree(task_id);
+  try {
+    if (squash) {
+      C.git(m.project, "merge", "--squash", "-q", m.branch);
+      C.git(m.project, "commit", "-q", "-m", m.title, "-m", `foreman task ${task_id}`);
+    } else C.git(m.project, "merge", "--no-ff", "-q", "-m", `Merge foreman ${task_id}: ${m.title}`, m.branch);
+  }
+  catch (e) {
+    try { C.git(m.project, "merge", "--abort"); } catch { try { C.git(m.project, "reset", "-q", "--merge"); } catch {} }
+    throw new Error(`${task_id}: merge conflict, merge aborted. Reply to the builder to rebase on the current branch, or merge by hand.\n${String(e.stderr || e.message).slice(0, 1200)}`);
+  }
+  // The merge commit is the task's diff from now on: the branch and worktree
+  // are removed below. A squash merge is still one commit, so ^1.. works for both.
+  let mergeCommit = "";
+  try { mergeCommit = C.git(m.project, "rev-parse", "HEAD"); } catch {}
+  cleanup(m);
+  C.setMeta(task_id, { state: "merged", ...(mergeCommit ? { mergeCommit } : {}) });
+  C.log(by, task_id, "merged", m.title);
+  const planNote = C.advancePlan(m.project, m.plan_step, "merged");
+  return `${task_id} merged (${m.title})${planNote ? ` — ${planNote}` : ""}`;
+}
+
+export async function merge({ taskIds, squash = false, testCmd, by }) {
+  const out = [];
+  const merged = [];
+  for (const id of taskIds) {
+    try { out.push(await mergeOne(id, squash, by)); merged.push(id); }
+    catch (e) { out.push(`STOPPED: ${e.message}`); break; }
+    if (testCmd) {
+      const m = need(id);
+      try { execSync(testCmd, { cwd: m.project, stdio: "pipe", timeout: 600000 }); out.push(`  tests pass after ${id}`); }
+      catch (e) { out.push(`  TESTS FAIL after ${id} (exit ${e.status}). Stopped merging.\n${C.clip(`${e.stdout || ""}${e.stderr || ""}`, 2500)}`); break; }
+    }
+  }
+  const started = C.scheduleQueue();
+  if (started.length) out.push(`Started queued: ${started.map((i) => `${i} (${C.meta(i).title})`).join(", ")}`);
+  for (const id of merged) userDid(id, by, `USER merged ${id}`);
+  return out.join("\n");
+}
+
+export async function discard({ task, by }) {
+  const m = need(task);
+  if (m.state === "running") await C.stopTask(task, "discarded");
+  else C.killOrphans(m.cwd);
+  if (m.mode === "build" && m.branch) cleanup(m);
+  C.releaseClaims(task); C.setMeta(task, { state: "discarded" }); C.log(by, task, "discarded", m.title);
+  userDid(task, by, `USER discarded ${task}`);
+  const waiting = C.allTasks().filter((t) => t.state === "queued" && (t.depends_on || []).includes(task));
+  C.scheduleQueue();
+  return `Discarded ${task}.${waiting.length ? ` These queued tasks depend on it and will never start until you discard or re-delegate them: ${waiting.map((t) => t.id).join(", ")}` : ""}`;
+}
+
+export async function stop({ task, by }) {
+  const m = need(task);
+  const wasRunning = m.state === "running";
+  const msg = await C.stopTask(task, "stopped");
+  C.sweepExits();
+  if (wasRunning) userDid(task, by, `USER stopped ${task}`);
+  return msg;
+}

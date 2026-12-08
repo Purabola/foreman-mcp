@@ -1,0 +1,241 @@
+/* The Talk pane only. Colours, radii, fonts and sizes come from tokens.css. */
+
+.talk-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: calc(100vh - var(--statusbar-h) - var(--sp-4) * 2);
+  min-height: 360px;
+  overflow: hidden;
+}
+
+.talk-pane > .panel-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+}
+
+/* ── filter bar ── */
+
+.talk-filters {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3);
+  border-bottom: 1px solid var(--border);
+}
+
+.talk-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.talk-filter-label {
+  flex: none;
+  width: 40px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.talk-chip {
+  height: 24px;
+  padding: 0 var(--sp-2);
+  font-family: var(--font-ui);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  cursor: pointer;
+  transition:
+    color var(--motion),
+    background-color var(--motion),
+    border-color var(--motion);
+}
+
+.talk-chip:hover {
+  color: var(--text);
+  border-color: var(--muted);
+}
+
+.talk-chip[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--accent-bg);
+  border-color: var(--accent);
+}
+
+/* ── scroll area ── */
+
+.talk-scroll-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.talk-scroll {
+  height: 100%;
+  padding: var(--sp-3) var(--sp-3) var(--sp-6);
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.talk-older {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  padding-bottom: var(--sp-2);
+}
+
+.talk-note {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.talk-error {
+  margin: 0 0 var(--sp-2);
+  font-size: var(--fs-sm);
+  color: var(--err);
+  overflow-wrap: anywhere;
+}
+
+/* ── day divider ── */
+
+.talk-day {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: var(--sp-4) 0 var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.talk-day:first-child {
+  margin-top: 0;
+}
+
+.talk-day::before,
+.talk-day::after {
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--border);
+  content: "";
+}
+
+/* ── actor group ── */
+
+.talk-group {
+  min-width: 0;
+  padding-bottom: var(--sp-2);
+}
+
+.talk-group + .talk-group {
+  margin-top: var(--sp-2);
+}
+
+.talk-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: 2px 0;
+}
+
+.talk-actor {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--text);
+}
+
+.talk-group-body {
+  margin-left: 2px;
+  padding-left: var(--sp-3);
+  border-left: 1px solid var(--border);
+}
+
+/* ── conversation message ── */
+
+.talk-msg {
+  min-width: 0;
+  padding: 2px 0;
+}
+
+.talk-msg + .talk-msg {
+  margin-top: var(--sp-1);
+}
+
+.talk-msg-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.talk-msg-from {
+  color: var(--text);
+}
+
+.talk-msg-to {
+  color: var(--muted);
+}
+
+.talk-sep {
+  color: var(--faint);
+}
+
+.talk-msg-body {
+  margin: 2px 0 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.talk-msg-more {
+  margin: 2px 0 0;
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--accent);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.talk-msg-more:hover {
+  color: var(--text);
+}
+
+/* ── new actions ── */
+
+.talk-new {
+  position: absolute;
+  right: 0;
+  bottom: var(--sp-3);
+  left: 0;
+  width: fit-content;
+  margin: 0 auto;
+}

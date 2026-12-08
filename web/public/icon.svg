@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Foreman">
+  <!-- The bridge: a deck over two piers. Foreman is the bridge between Opus
+       and the builders. One flat colour, no gradient, no text, bold enough
+       to read at 32px. -->
+  <rect width="512" height="512" fill="#141413"/>
+  <path fill="#D97757" d="M64 132H448V204H384L400 380H312V204H200V380H112L128 204H64Z"/>
+</svg>

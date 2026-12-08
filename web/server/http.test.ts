@@ -1,0 +1,350 @@
+// End-to-end checks for the dashboard server: a temp FOREMAN_HOME is seeded
+// before core.js is imported, then the server listens on an ephemeral port on
+// 127.0.0.1. No real builder is ever started.
+import { after, test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import type { Action, OpusSessionInfo, Snapshot, TaskDetail } from "../shared/types.ts";
+import type { OpusProvider } from "./opus-stub.ts";
+import { zeroOpusUsage } from "./opus-stub.ts";
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-test-"));
+process.env.FOREMAN_HOME = home;
+
+const eventsFixture = new URL("./parse/fixtures/events.jsonl", import.meta.url);
+const root = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
+
+const C = await import("../../src/core.js");
+const { createServer } = await import("./http.ts");
+
+function writeJson(file: string, value: unknown): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(value, null, 2));
+}
+
+const taskDir = path.join(home, "tasks", "thttp");
+fs.mkdirSync(taskDir, { recursive: true });
+writeJson(path.join(taskDir, "meta.json"), {
+  id: "thttp",
+  title: "HTTP task",
+  mode: "build",
+  files: [],
+  project: root,
+  depends_on: [],
+  plan_step: null,
+  session: "ses_http",
+  agent: "builder",
+  created: new Date(Date.now() - 60_000).toISOString(),
+  state: "done",
+  cwd: root,
+  branch: null,
+  base: null,
+});
+fs.writeFileSync(path.join(taskDir, "spec.md"), "Spec for thttp\n");
+fs.copyFileSync(eventsFixture, path.join(taskDir, "events.jsonl"));
+writeJson(path.join(taskDir, "questions", "qhttp.json"), {
+  question: "Ship it?",
+  options: ["yes", "no"],
+  my_default: "yes",
+  t: new Date(Date.now() - 30_000).toISOString(),
+});
+fs.writeFileSync(
+  path.join(home, "log.jsonl"),
+  JSON.stringify({ t: new Date(Date.now() - 50_000).toISOString(), from: "OPUS", to: "thttp", kind: "spec", text: "HTTP task\nDo it" }) + "\n",
+);
+
+// Artifacts: only images named in a task's done.json may be read back, so the
+// seed lists one image and one text file and leaves another image out.
+const artifactDir = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-artifacts-"));
+const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+const shot = path.join(artifactDir, "shot.png");
+fs.writeFileSync(shot, pngBytes);
+const shotLink = path.join(artifactDir, "shot-link.png");
+fs.symlinkSync(shot, shotLink);
+const unlisted = path.join(artifactDir, "unlisted.png");
+fs.writeFileSync(unlisted, pngBytes);
+const notes = path.join(artifactDir, "notes.txt");
+fs.writeFileSync(notes, "plain text\n");
+writeJson(path.join(taskDir, "done.json"), {
+  summary: "Built it",
+  artifacts: [shot, notes],
+  t: new Date(Date.now() - 5_000).toISOString(),
+});
+
+// A quiet provider: this file tests the HTTP surface, and no Claude Code
+// process may ever start from a test.
+const sent: string[] = [];
+
+function fakeOpus(): OpusProvider {
+  return {
+    states: () => [],
+    permissions: () => [],
+    usage: zeroOpusUsage,
+    sessions: (): OpusSessionInfo[] => [],
+    send: async (project, text) => {
+      sent.push(`${project}:${text}`);
+      return "Sent to Opus.";
+    },
+    newSession: async () => "New session.",
+    interrupt: async () => "Interrupted.",
+    resolvePermission: async () => "Allowed.",
+    subscribe: () => () => {},
+  };
+}
+
+const server = await createServer({ port: 0, home, watch: false, opus: fakeOpus() });
+const key = C.projectKey(root);
+
+after(async () => {
+  await server.close();
+  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(artifactDir, { recursive: true, force: true });
+});
+
+// node:http request helper, because fetch manages some headers itself.
+function rawRequest(url: string, headers: Record<string, string>, method = "GET"): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method, headers }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk: string) => {
+        body += chunk;
+      });
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+test("GET /api/snapshot returns the snapshot as JSON", async () => {
+  const res = await fetch(`${server.url}/api/snapshot`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type") ?? "", /application\/json/);
+  const snapshot = (await res.json()) as Snapshot;
+  assert.equal(snapshot.projects.length, 1);
+  assert.equal(snapshot.projects[0].key, key);
+  assert.equal(snapshot.builders.length, 1);
+  assert.equal(snapshot.builders[0].id, "thttp");
+  assert.equal(snapshot.builders[0].openQuestion?.id, "qhttp");
+});
+
+test("the first SSE event is the full snapshot", async () => {
+  const ac = new AbortController();
+  const res = await fetch(`${server.url}/api/events`, { signal: ac.signal });
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type") ?? "", /text\/event-stream/);
+  const reader = res.body?.getReader();
+  assert.ok(reader);
+
+  let text = "";
+  const decoder = new TextDecoder();
+  while (!text.includes("\n\n") && text.length < 100_000) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    text += decoder.decode(chunk.value, { stream: true });
+  }
+  ac.abort();
+
+  assert.ok(text.startsWith("data: "), `first chunk starts with data: (${text.slice(0, 40)})`);
+  const payload = JSON.parse(text.slice("data: ".length, text.indexOf("\n\n"))) as { type: string; data: Snapshot };
+  assert.equal(payload.type, "snapshot");
+  assert.equal(payload.data.builders.length, 1);
+});
+
+test("a foreign Host header is rejected with 403", async () => {
+  const { status } = await rawRequest(`${server.url}/api/snapshot`, { host: "evil.example:4319" });
+  assert.equal(status, 403);
+});
+
+test("a POST without a JSON Content-Type is 415", async () => {
+  const res = await fetch(`${server.url}/api/tasks/thttp/stop`, { method: "POST" });
+  assert.equal(res.status, 415);
+  const body = (await res.json()) as { error: string };
+  assert.match(body.error, /Content-Type/);
+});
+
+test("a request body over 1 MB is refused", async () => {
+  const body = JSON.stringify({ text: "x".repeat(1024 * 1024 + 64) });
+  const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const req = http.request(
+      `${server.url}/api/tasks/thttp/message`,
+      { method: "POST", headers: { "content-type": "application/json" } },
+      (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          text += chunk;
+        });
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text }));
+      },
+    );
+    req.on("error", reject);
+    req.end(body);
+  });
+  assert.equal(result.status, 400);
+  assert.match(result.body, /too large/);
+});
+
+test("a POST from a foreign Origin is rejected with 403", async () => {
+  const { status } = await rawRequest(
+    `${server.url}/api/tasks/thttp/stop`,
+    { "content-type": "application/json", origin: "http://evil.example" },
+    "POST",
+  );
+  assert.equal(status, 403);
+});
+
+test("a known task action calls ops and returns ok", async () => {
+  const res = await fetch(`${server.url}/api/tasks/thttp/stop`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { ok: boolean; message: string };
+  assert.equal(body.ok, true);
+  assert.match(body.message, /done/);
+});
+
+test("an unknown task is a 400 with a message", async () => {
+  const res = await fetch(`${server.url}/api/tasks/nosuchtask/stop`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(res.status, 400);
+  const body = (await res.json()) as { error: string };
+  assert.match(body.error, /unknown task/);
+});
+
+test("Opus endpoints reach the provider through the real API", async () => {
+  const res = await fetch(`${server.url}/api/opus/${key}/message`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "hello" }),
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true, message: "Sent to Opus." });
+  assert.deepEqual(sent, [`${key}:hello`]);
+
+  const sessions = await fetch(`${server.url}/api/opus/${key}/sessions`);
+  assert.equal(sessions.status, 200);
+  assert.deepEqual(await sessions.json(), []);
+
+  const unknown = await fetch(`${server.url}/api/permissions/nope`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ allow: true }),
+  });
+  assert.equal(unknown.status, 200);
+});
+
+test("GET /api/tasks/:id returns the detail, unknown ids 404", async () => {
+  const res = await fetch(`${server.url}/api/tasks/thttp`);
+  assert.equal(res.status, 200);
+  const detail = (await res.json()) as TaskDetail;
+  assert.equal(detail.builder.id, "thttp");
+  assert.match(detail.spec, /Spec for thttp/);
+  assert.equal(detail.questions.length, 1);
+
+  const missing = await fetch(`${server.url}/api/tasks/nosuchtask`);
+  assert.equal(missing.status, 404);
+});
+
+test("GET /api/actions filters and keeps the newest last", async () => {
+  const res = await fetch(`${server.url}/api/actions?limit=2`);
+  assert.equal(res.status, 200);
+  const list = (await res.json()) as Action[];
+  assert.equal(list.length, 2);
+  assert.ok(list[0].at <= list[1].at);
+
+  const byKind = await fetch(`${server.url}/api/actions?kind=spec`);
+  const specs = (await byKind.json()) as Action[];
+  assert.ok(specs.length > 0);
+  assert.ok(specs.every((action) => action.kind === "spec"));
+});
+
+test("unknown API paths are 404 JSON", async () => {
+  const res = await fetch(`${server.url}/api/nope`);
+  assert.equal(res.status, 404);
+  const body = (await res.json()) as { error: string };
+  assert.equal(typeof body.error, "string");
+});
+
+function artifactUrl(file: string): string {
+  return `${server.url}/api/artifact?path=${encodeURIComponent(file)}`;
+}
+
+test("GET /api/artifact serves an artifact image with its own content type", async () => {
+  const res = await fetch(artifactUrl(shot));
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-type"), "image/png");
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.match(res.headers.get("content-length") ?? "", /^\d+$/);
+  assert.deepEqual(Buffer.from(await res.arrayBuffer()), pngBytes);
+});
+
+test("a symlink counts as the artifact it points at", async () => {
+  const res = await fetch(artifactUrl(shotLink));
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-type"), "image/png");
+});
+
+test("an image that no task lists is 404 JSON", async () => {
+  const res = await fetch(artifactUrl(unlisted));
+  assert.equal(res.status, 404);
+  assert.match(res.headers.get("content-type") ?? "", /application\/json/);
+  const body = (await res.json()) as { error: string };
+  assert.match(body.error, /artifact/);
+});
+
+test("a listed file that is not an image is 404", async () => {
+  const res = await fetch(artifactUrl(notes));
+  assert.equal(res.status, 404);
+  const body = (await res.json()) as { error: string };
+  assert.match(body.error, /artifact/);
+});
+
+test("a relative artifact path is 404", async () => {
+  const res = await fetch(artifactUrl("shot.png"));
+  assert.equal(res.status, 404);
+});
+
+test("index.html is revalidated while hashed assets may stay cached", async () => {
+  const dist = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-dist-"));
+  fs.mkdirSync(path.join(dist, "assets"), { recursive: true });
+  fs.writeFileSync(path.join(dist, "index.html"), "<!doctype html><title>foreman</title>\n");
+  fs.writeFileSync(path.join(dist, "assets", "app-abc12345.js"), "console.log(1);\n");
+  const staticServer = await createServer({ port: 0, home, dist, watch: false, opus: fakeOpus() });
+  try {
+    const index = await fetch(`${staticServer.url}/`);
+    assert.equal(index.status, 200);
+    assert.match(index.headers.get("content-type") ?? "", /text\/html/);
+    assert.equal(index.headers.get("cache-control"), "no-cache");
+
+    // An unknown app route gets the same entry point, so the same rule.
+    const route = await fetch(`${staticServer.url}/panes/builders`);
+    assert.equal(route.status, 200);
+    assert.equal(route.headers.get("cache-control"), "no-cache");
+
+    const asset = await fetch(`${staticServer.url}/assets/app-abc12345.js`);
+    assert.equal(asset.status, 200);
+    assert.match(asset.headers.get("content-type") ?? "", /javascript/);
+    assert.match(asset.headers.get("cache-control") ?? "", /max-age=31536000/);
+  } finally {
+    await staticServer.close();
+    fs.rmSync(dist, { recursive: true, force: true });
+  }
+});
+
+test("GET / without a built app shows the build hint", { skip: fs.existsSync(new URL("../dist", import.meta.url)) }, async () => {
+  const res = await fetch(`${server.url}/`);
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.match(text, /npm run build/);
+});

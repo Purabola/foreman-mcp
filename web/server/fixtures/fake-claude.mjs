@@ -1,0 +1,222 @@
+#!/usr/bin/env node
+// A stand-in for `claude` in the manager's tests. It speaks the same
+// stream-json protocol as the real CLI (docs/opus-headless.md): an init line,
+// a rate-limit line, streamed assistant text, tool calls, a permission
+// request that waits for a control_response, and a result line per turn.
+//
+// It never calls a model and never reads ~/.foreman. Two env vars let a test
+// watch it from outside:
+//   FAKE_CLAUDE_ARGS  file that gets one JSON array of argv per spawn
+//   FAKE_CLAUDE_LOG   file that gets every stdin line as it arrives
+import fs from "node:fs";
+import readline from "node:readline";
+
+const argv = process.argv.slice(2);
+
+function recordArgs() {
+  const file = process.env.FAKE_CLAUDE_ARGS;
+  if (!file) return;
+  fs.appendFileSync(file, JSON.stringify({ argv, cwd: process.cwd() }) + "\n");
+}
+recordArgs();
+
+const resumeAt = argv.indexOf("--resume");
+const resumeId = resumeAt >= 0 ? argv[resumeAt + 1] : null;
+const sessionId = resumeId ?? process.env.FAKE_CLAUDE_SESSION ?? "fake-session-1";
+
+const send = (line) => {
+  process.stdout.write(JSON.stringify(line) + "\n");
+};
+
+send({
+  type: "system",
+  subtype: "init",
+  session_id: sessionId,
+  model: "claude-opus-5-5",
+  tools: ["Bash", "Read", "Grep", "Glob", "mcp__foreman__wait_any"],
+});
+
+send({
+  type: "rate_limit_event",
+  session_id: sessionId,
+  rate_limit_info: {
+    status: "allowed",
+    unifiedWindows: {
+      five_hour: { utilization: 0.04, resetsAt: 1796764800 },
+      seven_day: { utilization: 0.24, resetsAt: 1796821200 },
+    },
+  },
+});
+
+let turnNo = 0;
+let pending = null; // { requestId, resolve }
+
+const usage = (input, output, cacheRead, cacheWrite) => ({
+  input_tokens: input,
+  output_tokens: output,
+  cache_read_input_tokens: cacheRead,
+  cache_creation_input_tokens: cacheWrite,
+});
+
+function delta(text) {
+  send({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } } });
+}
+
+function messageStart(id) {
+  send({ type: "stream_event", event: { type: "message_start", message: { id } } });
+}
+
+function messageStop() {
+  send({ type: "stream_event", event: { type: "message_stop" } });
+}
+
+function assistant(id, content, tokens) {
+  send({
+    type: "assistant",
+    session_id: sessionId,
+    message: { id, model: "claude-opus-5-5", role: "assistant", content, usage: tokens, stop_reason: "tool_use" },
+  });
+}
+
+function textBlock(text) {
+  return { type: "text", text };
+}
+
+function waitForPermission() {
+  return new Promise((resolve) => {
+    pending = { resolve };
+  });
+}
+
+async function runTurn(text) {
+  turnNo += 1;
+  const turn = turnNo;
+
+  if (/\bfail\b/.test(text)) {
+    process.stderr.write("fake claude: the model rejected the request\n");
+    process.exit(3);
+  }
+
+  const reply = `Fake Opus heard you: ${text}`;
+  messageStart(`msg_${turn}_1`);
+  delta("Fake Opus ");
+  delta(`heard you: ${text}`);
+  assistant(`msg_${turn}_1`, [textBlock(reply)], usage(100, 12, 1000, 40));
+  messageStop();
+
+  let finalText = "Done.";
+
+  if (/needs-permission/.test(text)) {
+    const input = { command: "touch spike-file.txt", description: "Create empty spike file" };
+    assistant(
+      `msg_${turn}_2`,
+      [{ type: "tool_use", id: "toolu_perm", name: "Bash", input }],
+      usage(120, 9, 1100, 0),
+    );
+    const requestId = "req-perm-1";
+    const answer = waitForPermission();
+    send({
+      type: "control_request",
+      request_id: requestId,
+      session_id: sessionId,
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Bash",
+        display_name: "Bash",
+        input,
+        description: "Create empty spike file",
+        permission_suggestions: [],
+      },
+    });
+    const response = await answer;
+    const behavior = response?.response?.response?.behavior === "allow" ? "allow" : "deny";
+    send({
+      type: "user",
+      session_id: sessionId,
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "toolu_perm",
+            content: behavior === "allow" ? "created spike-file.txt" : "Denied from dashboard",
+            is_error: behavior !== "allow",
+          },
+        ],
+      },
+    });
+    finalText = behavior === "allow" ? "Created the file." : "I did not create the file.";
+  } else if (/\btool\b/.test(text)) {
+    assistant(
+      `msg_${turn}_2`,
+      [{ type: "tool_use", id: "toolu_status", name: "Bash", input: { command: "git status --short" } }],
+      usage(120, 8, 1100, 0),
+    );
+    send({
+      type: "user",
+      session_id: sessionId,
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "toolu_status", content: " M web/server/opus.ts", is_error: false }],
+      },
+    });
+    finalText = "Read the status.";
+  } else if (/question/.test(text)) {
+    finalText = "Should I merge it?";
+  }
+
+  messageStart(`msg_${turn}_9`);
+  delta(finalText);
+  assistant(`msg_${turn}_9`, [textBlock(finalText)], usage(140, 6, 1200, 0));
+  messageStop();
+
+  send({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    session_id: sessionId,
+    result: finalText,
+    total_cost_usd: 0.0123,
+    duration_ms: 900,
+    usage: usage(140, 35, 1200, 40),
+  });
+}
+
+let queue = Promise.resolve();
+
+function onLine(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const log = process.env.FAKE_CLAUDE_LOG;
+  if (log) fs.appendFileSync(log, trimmed + "\n");
+
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+
+  if (parsed?.type === "control_response") {
+    if (pending) {
+      const { resolve } = pending;
+      pending = null;
+      resolve(parsed);
+    }
+    return;
+  }
+
+  if (parsed?.type === "user") {
+    const content = parsed.message?.content;
+    const text = typeof content === "string" ? content : "";
+    if (!text) return;
+    queue = queue.then(() => runTurn(text)).catch(() => {});
+  }
+}
+
+const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+input.on("line", onLine);
+input.on("close", () => {
+  // A closed stdin means the manager is done; let queued turns finish first.
+  queue.then(() => process.exit(0), () => process.exit(0));
+});

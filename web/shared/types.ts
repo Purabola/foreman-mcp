@@ -1,0 +1,304 @@
+// The contract between the foreman web server and the browser app.
+// Every pane renders these types. Nothing in the app reads raw OpenCode,
+// Claude Code or ~/.foreman data directly: the server turns it into these.
+//
+// Rules: erasable TypeScript only (no enums, no namespaces, no parameter
+// properties), because the server runs .ts files directly on Node 26.
+// Times are epoch milliseconds. Money is US dollars.
+
+// ── actions: one row in any timeline ──
+
+export type Actor = "you" | "opus" | "foreman" | `builder:${string}`;
+
+export type ActionKind =
+  // tool work (builders and Opus)
+  | "command"    // shell command; title = the command, output = tail of stdout/stderr
+  | "read"       // title = path
+  | "edit"       // title = path; output = short +/- summary
+  | "write"      // title = path
+  | "search"     // grep / glob / list; title = pattern
+  | "web"        // web search or fetch; title = query or URL
+  | "tool"       // any other tool; title = tool name + short input
+  // conversation between agents and you
+  | "spec"       // Opus -> builder: a new task
+  | "question"   // builder -> Opus (or you): ask_architect
+  | "answer"     // Opus or you -> builder
+  | "reply"      // follow-up instruction to a builder
+  | "note"       // steer message to a running builder
+  | "progress"   // builder's one-line progress report
+  | "done"       // builder finished; output = summary
+  | "review"     // Opus reads a result or diff
+  | "merge"
+  | "discard"
+  | "stop"
+  | "message"    // you <-> Opus chat text
+  | "text"       // an agent's plain prose between tool calls
+  | "thinking"   // reasoning summary, shown dimmed and collapsed
+  | "permission" // Opus asked to use a tool; see PermissionRequest
+  | "error";
+
+export type ActionStatus = "running" | "ok" | "error" | "waiting";
+
+export interface Tokens {
+  input: number;
+  output: number;
+  reasoning: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+export interface Action {
+  id: string;               // stable across snapshots (source id, or source file + line)
+  at: number;
+  project: string;          // ProjectKey
+  actor: Actor;
+  target?: Actor;           // who it was sent to, for conversation kinds
+  task?: string;            // task id this belongs to, if any
+  kind: ActionKind;
+  title: string;            // one line, plain text
+  output?: string;          // may be long; the UI clips it
+  status: ActionStatus;
+  durationMs?: number;
+  tokens?: Tokens;
+}
+
+// ── projects ──
+
+export type ProjectKey = string; // 12 hex chars, from core.projectKey(root)
+
+export interface Project {
+  key: ProjectKey;
+  root: string;             // absolute path of the main checkout
+  name: string;             // basename of root
+  branch: string | null;    // checked-out branch of the main checkout
+  lastActivityAt: number | null;
+}
+
+// ── plan ──
+
+export type PlanStepStatus = "todo" | "doing" | "done" | "blocked" | "dropped";
+
+export interface PlanStep {
+  id: string;
+  title: string;
+  status: PlanStepStatus;
+  note?: string;
+}
+
+export interface Plan {
+  project: ProjectKey;
+  goal: string;
+  steps: PlanStep[];
+  updatedAt: number;
+}
+
+// ── builders (one foreman task each) ──
+
+export type TaskState =
+  | "queued" | "starting" | "running" | "done" | "merged"
+  | "discarded" | "stopped" | "failed";
+
+export interface Question {
+  id: string;
+  task: string;
+  project: ProjectKey;
+  text: string;
+  options: string[];
+  builderDefault?: string;  // what the builder will do if nobody answers
+  askedAt: number;
+  answer?: { text: string; by: "opus" | "you"; at: number };
+}
+
+export interface Speed {
+  avgTokPerSec: number | null;     // output tokens / model time, whole task
+  recentTokPerSec: number | null;  // output tokens in the last 60 s / 60
+}
+
+export interface Builder {
+  id: string;
+  project: ProjectKey;
+  title: string;
+  mode: "build" | "scout";
+  state: TaskState;
+  waitingReason?: string;          // why a queued task has not started
+  stalled: boolean;
+  planStep?: string;
+  dependsOn: string[];
+  files: string[];
+  branch?: string;
+  worktree?: string;
+  createdAt: number;
+  startedAt?: number;
+  endedAt?: number;
+  lastActivityAt?: number;
+  tokens: Tokens;
+  costUsd: number;
+  speed: Speed;
+  recent: Action[];                // last 3 actions, newest last, for the card
+  openQuestion?: Question;
+  summary?: string;                // from done
+  risks?: string;
+  artifacts: string[];             // absolute paths
+}
+
+// ── diffs ──
+
+export interface DiffLine {
+  kind: "add" | "del" | "ctx";
+  text: string;
+  oldNo?: number;
+  newNo?: number;
+}
+
+export interface DiffHunk {
+  header: string;           // the @@ line
+  lines: DiffLine[];
+}
+
+export interface FileDiff {
+  path: string;
+  oldPath?: string;
+  status: "added" | "modified" | "deleted" | "renamed";
+  additions: number;
+  deletions: number;
+  binary: boolean;
+  hunks: DiffHunk[];
+}
+
+export interface TaskDiff {
+  task: string;
+  files: FileDiff[];
+  truncated: boolean;
+}
+
+// ── Opus (the orchestrator, run by the server through headless Claude Code) ──
+
+export type OpusPhase =
+  | "offline"            // no session process running for this project
+  | "idle"               // waiting for your message
+  | "thinking"           // model is generating
+  | "tool"               // running a tool (see activity)
+  | "waiting_builders"   // inside foreman wait_any
+  | "reviewing"          // foreman result / diff
+  | "merging"            // foreman merge
+  | "needs_permission"   // a PermissionRequest is open
+  | "asking_you"         // ended its turn with a question for you
+  | "error";
+
+export interface RateWindow {
+  utilization: number;   // 0..1
+  resetsAt: number;
+}
+
+export interface OpusState {
+  project: ProjectKey;
+  sessionId: string | null;
+  phase: OpusPhase;
+  activity?: string;     // one line, e.g. "foreman.merge tm3, tm4"
+  since: number;         // when the phase started
+  model: string | null;
+  tokens: Tokens;        // this session
+  apiEquivCostUsd: number; // estimate, from Claude Code's own cost figure
+  speed: Speed;
+  contextTokens: number | null; // input size of the last model call
+  rateLimit?: { fiveHour?: RateWindow; sevenDay?: RateWindow };
+  lastError?: string;
+}
+
+export interface OpusSessionInfo {
+  id: string;
+  project: ProjectKey;
+  startedAt: number;
+  lastAt: number;
+  firstMessage: string;  // first user message, clipped, as a title
+  current: boolean;
+}
+
+export interface PermissionRequest {
+  id: string;            // Claude Code's request_id
+  project: ProjectKey;
+  tool: string;
+  input: unknown;
+  description?: string;
+  askedAt: number;
+}
+
+// ── usage ──
+
+export interface UsageBucket {
+  tokens: Tokens;
+  costUsd: number;       // builders: real cost. opus: API-equivalent estimate
+}
+
+export interface Usage {
+  builders: {
+    today: UsageBucket;
+    month: UsageBucket;
+    byProject: Record<ProjectKey, UsageBucket>;
+    aggregateTokPerSec: number;   // all running builders, last 60 s
+    avgTokPerSec: number | null;  // across all builder model time today
+  };
+  opus: {
+    today: UsageBucket;
+    month: UsageBucket;
+    byProject: Record<ProjectKey, UsageBucket>;
+    avgTokPerSec: number | null;
+  };
+}
+
+// ── snapshot and live events ──
+
+export interface Snapshot {
+  at: number;
+  projects: Project[];
+  plans: Plan[];
+  builders: Builder[];
+  questions: Question[];         // open ones only
+  permissions: PermissionRequest[];
+  opus: OpusState[];
+  usage: Usage;
+}
+
+export type ServerEvent =
+  | { type: "snapshot"; data: Snapshot }
+  | { type: "project"; data: Project }
+  | { type: "plan"; data: Plan }
+  | { type: "builder"; data: Builder }
+  | { type: "action"; data: Action }
+  | { type: "question"; data: Question }
+  | { type: "question_resolved"; id: string; task: string }
+  | { type: "permission"; data: PermissionRequest }
+  | { type: "permission_resolved"; id: string }
+  | { type: "opus"; data: OpusState }
+  | { type: "opus_text"; project: ProjectKey; text: string } // streaming delta of Opus's current reply
+  | { type: "usage"; data: Usage };
+
+// ── HTTP API (all JSON; errors are { error: string } with a 4xx/5xx status) ──
+//
+// GET  /api/snapshot                              -> Snapshot
+// GET  /api/events                                -> text/event-stream of ServerEvent (first event: snapshot)
+// GET  /api/actions?project=&task=&actor=&kind=&before=&limit=   -> Action[] (newest last, default limit 200)
+// GET  /api/tasks/:id                             -> TaskDetail
+// GET  /api/tasks/:id/diff                        -> TaskDiff
+// POST /api/tasks/:id/stop                        -> OkResult
+// POST /api/tasks/:id/message   { text }          -> OkResult  (note if running, reply otherwise)
+// POST /api/tasks/:id/answer    { questionId, text } -> OkResult
+// POST /api/tasks/:id/merge     { squash?: boolean }  -> OkResult
+// POST /api/tasks/:id/discard                     -> OkResult
+// GET  /api/opus/:project/sessions                -> OpusSessionInfo[]
+// POST /api/opus/:project/message { text }        -> OkResult  (starts or resumes the session)
+// POST /api/opus/:project/new                     -> OkResult
+// POST /api/opus/:project/interrupt               -> OkResult
+// POST /api/permissions/:id     { allow: boolean, message?: string } -> OkResult
+
+export interface TaskDetail {
+  builder: Builder;
+  spec: string;
+  questions: Question[];
+  actions: Action[];     // full history, newest last
+}
+
+export interface OkResult {
+  ok: true;
+  message: string;
+}

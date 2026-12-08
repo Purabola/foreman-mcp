@@ -1,0 +1,245 @@
+/* Diffs pane: task list on the left, one diff card per file on the right.
+   Colours come from tokens.css only. The pane never scrolls sideways: every
+   wide element scrolls inside itself. */
+
+.diffs-grid {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: var(--sp-3);
+  align-items: start;
+}
+
+/* ── task list ── */
+
+.diffs-tasks {
+  position: sticky;
+  top: var(--sp-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  /* Long task lists scroll in their own column and stay beside the diff. */
+  max-height: calc(100vh - var(--statusbar-h) - 5 * var(--sp-4));
+  overflow-y: auto;
+  padding-right: var(--sp-3);
+  border-right: 1px solid var(--border);
+}
+
+.diffs-subhead {
+  margin: 0;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.diffs-tasks-empty {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+
+.diffs-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.diffs-task {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  padding: var(--sp-1) var(--sp-2);
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-btn);
+  cursor: pointer;
+  transition:
+    background-color var(--motion),
+    border-color var(--motion);
+}
+
+.diffs-task:hover {
+  background: var(--panel-2);
+}
+
+.diffs-task[aria-current="true"] {
+  background: var(--panel-2);
+  border-color: var(--border-strong);
+}
+
+.diffs-task-top {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.diffs-task-id {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.diffs-task[aria-current="true"] .diffs-task-id {
+  color: var(--accent);
+}
+
+.diffs-task-counts {
+  display: inline-flex;
+  flex: none;
+  gap: var(--sp-1);
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+
+.diffs-task-title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── main column ── */
+
+.diffs-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.diffs-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+}
+
+.diffs-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.diffs-title {
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--fs-lg);
+  font-weight: 500;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diffs-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.diffs-updated {
+  color: var(--muted);
+}
+
+.diffs-failure {
+  margin: 0;
+  padding: var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--warn);
+  background: var(--warn-bg);
+  border-radius: var(--r-btn);
+}
+
+.diffs-head .btn {
+  flex: none;
+  margin-left: auto;
+}
+
+/* ── file index ── */
+
+.diffs-index {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 2px var(--sp-3);
+  padding: var(--sp-2) 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.diffs-index-item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  height: 22px;
+  padding: 0 var(--sp-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-btn);
+  cursor: pointer;
+  transition:
+    color var(--motion),
+    border-color var(--motion);
+}
+
+.diffs-index-item:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.diffs-index-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diffs-index-bar {
+  display: inline-flex;
+  flex: none;
+  gap: 1px;
+  width: 36px;
+  height: 4px;
+  margin-left: auto;
+  overflow: hidden;
+  background: var(--border);
+}
+
+.diff-bar-add {
+  background: var(--ok);
+}
+
+.diff-bar-del {
+  background: var(--err);
+}
+
+/* ── file cards ── */
+
+.diffs-files {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.diffs-anchor {
+  min-width: 0;
+  scroll-margin-top: var(--sp-1);
+}

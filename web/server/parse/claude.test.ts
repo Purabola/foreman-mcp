@@ -1,0 +1,420 @@
+// The Claude Code stream parser, on lines shaped like the recorded ones in
+// docs/opus-headless.md. No process and no file is involved.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import type { Action } from "../../shared/types.ts";
+import { phaseAfterTurn, phaseFor, parseClaude, streamEventInfo } from "./claude.ts";
+
+const ctx = { project: "p1", session: "s1" };
+
+function stream(lines: unknown[]): string {
+  return lines.map((line) => JSON.stringify(line)).join("\n") + "\n";
+}
+
+function parse(lines: unknown[]) {
+  return parseClaude(stream(lines), ctx);
+}
+
+function find(actions: Action[], kind: string): Action {
+  const action = actions.find((a) => a.kind === kind);
+  assert.ok(action, `an action of kind ${kind}`);
+  return action;
+}
+
+const init = {
+  type: "system",
+  subtype: "init",
+  session_id: "bea6d833-6658-4995-b52a-19967523ac3d",
+  model: "claude-opus-5-5",
+  tools: ["Bash", "Read"],
+  t: 1000,
+};
+
+const assistant = {
+  type: "assistant",
+  t: 2000,
+  message: {
+    id: "msg_011",
+    model: "claude-opus-5-5",
+    role: "assistant",
+    content: [
+      { type: "text", text: "Reading the tree.\nThen I will report." },
+      { type: "thinking", thinking: "The project is small." },
+      { type: "tool_use", id: "toolu_git", name: "Bash", input: { command: "git status --short" } },
+    ],
+    usage: {
+      input_tokens: 2,
+      output_tokens: 12,
+      cache_read_input_tokens: 19606,
+      cache_creation_input_tokens: 19074,
+    },
+    // A complete message, as the CLI sends it. Partial messages (streaming
+    // snapshots) have no stop_reason; their usage is a placeholder.
+    stop_reason: "tool_use",
+  },
+};
+
+const toolResult = {
+  type: "user",
+  t: 2500,
+  message: {
+    role: "user",
+    content: [{ type: "tool_result", tool_use_id: "toolu_git", content: " M web/server/opus.ts", is_error: false }],
+  },
+};
+
+const rateLimit = {
+  type: "rate_limit_event",
+  t: 2600,
+  rate_limit_info: {
+    status: "allowed",
+    unifiedWindows: {
+      five_hour: { utilization: 0.04, resetsAt: 1796764800 },
+      seven_day: { utilization: 0.24, resetsAt: 1796821200 },
+    },
+  },
+};
+
+const result = {
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  t: 3000,
+  session_id: "bea6d833-6658-4995-b52a-19967523ac3d",
+  result: "Read the status.",
+  total_cost_usd: 0.1566412,
+  usage: { input_tokens: 2, output_tokens: 6, cache_read_input_tokens: 19606, cache_creation_input_tokens: 19074 },
+};
+
+test("the init line names the session and the model", () => {
+  const p = parse([init]);
+  assert.equal(p.sessionId, "bea6d833-6658-4995-b52a-19967523ac3d");
+  assert.equal(p.model, "claude-opus-5-5");
+  assert.equal(p.actions.length, 0);
+});
+
+test("an assistant message becomes text, thinking and tool actions", () => {
+  const p = parse([init, assistant]);
+  assert.equal(p.actions.length, 3);
+
+  const message = p.actions[0];
+  assert.equal(message.id, "opus:s1:msg_011:0");
+  assert.equal(message.actor, "opus");
+  assert.equal(message.kind, "message");
+  assert.equal(message.title, "Reading the tree.");
+  assert.equal(message.output, "Then I will report.");
+  assert.equal(message.status, "ok");
+  assert.equal(message.at, 2000);
+
+  const thinking = p.actions[1];
+  assert.equal(thinking.id, "opus:s1:msg_011:1");
+  assert.equal(thinking.kind, "thinking");
+  assert.equal(thinking.title, "The project is small.");
+
+  // A tool_use block with an id uses that id.
+  const command = p.actions[2];
+  assert.equal(command.id, "opus:s1:toolu_git");
+  assert.equal(command.kind, "command");
+  assert.equal(command.title, "git status --short");
+  assert.equal(command.status, "running");
+});
+
+test("a tool result closes the action and keeps the tail of its output", () => {
+  const p = parse([init, assistant, toolResult]);
+  const command = find(p.actions, "command");
+  assert.equal(command.status, "ok");
+  assert.equal(command.output, " M web/server/opus.ts");
+  assert.equal(command.durationMs, 500);
+});
+
+test("an error tool result marks the action as an error", () => {
+  const failed = {
+    ...toolResult,
+    message: {
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "toolu_git", content: "fatal: not a git repo", is_error: true }],
+    },
+  };
+  const action = find(parse([init, assistant, failed]).actions, "command");
+  assert.equal(action.status, "error");
+  assert.equal(action.output, "fatal: not a git repo");
+});
+
+test("tool output is clipped to the last 40 lines", () => {
+  const many = Array.from({ length: 60 }, (_, i) => `line ${i + 1}`).join("\n");
+  const big = {
+    ...toolResult,
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_git", content: many }] },
+  };
+  const action = find(parse([init, assistant, big]).actions, "command");
+  assert.ok(action.output);
+  const lines = action.output.split("\n");
+  assert.equal(lines.length, 40);
+  assert.equal(lines[0], "line 21");
+  assert.equal(lines[39], "line 60");
+});
+
+test("tool names map to their action kinds", () => {
+  const tool = (id: string, name: string, input: Record<string, unknown>) => ({
+    type: "assistant",
+    t: 2000,
+    message: { id: `msg_${id}`, content: [{ type: "tool_use", id, name, input }], usage: {} },
+  });
+  const p = parse([
+    init,
+    tool("t_read", "Read", { file_path: "web/server/opus.ts" }),
+    tool("t_grep", "Grep", { pattern: "projectKey", path: "src" }),
+    tool("t_glob", "Glob", { pattern: "**/*.ts" }),
+    tool("t_search", "WebSearch", { query: "claude code stream json" }),
+    tool("t_fetch", "WebFetch", { url: "https://example.com/doc" }),
+    tool("t_wait", "mcp__foreman__wait_any", { tasks: ["t1"] }),
+    tool("t_result", "mcp__foreman__result", { task_id: "t1" }),
+    tool("t_diff", "mcp__foreman__diff", { task_id: "t2" }),
+    tool("t_merge", "mcp__foreman__merge", { task_ids: ["t1", "t2"] }),
+    tool("t_delegate", "mcp__foreman__delegate_batch", { tasks: [{}, {}] }),
+    tool("t_reply", "mcp__foreman__reply", { task_id: "t3", text: "keep going" }),
+    tool("t_unknown", "mcp__foreman__status", { detail: "all" }),
+    tool("t_other", "mcp__foreman__answer", { task_id: "t4" }),
+    tool("t_tool", "TodoWrite", { todos: [] }),
+  ]);
+
+  const byId = new Map(p.actions.map((a) => [a.id, a]));
+  const get = (id: string): Action => {
+    const action = byId.get(`opus:s1:${id}`);
+    assert.ok(action, `action ${id}`);
+    return action;
+  };
+
+  assert.equal(get("t_read").kind, "read");
+  assert.equal(get("t_read").title, "web/server/opus.ts");
+  assert.equal(get("t_grep").kind, "search");
+  assert.equal(get("t_grep").title, "projectKey in src");
+  assert.equal(get("t_glob").kind, "search");
+  assert.equal(get("t_glob").title, "**/*.ts");
+  assert.equal(get("t_search").kind, "web");
+  assert.equal(get("t_search").title, "claude code stream json");
+  assert.equal(get("t_fetch").kind, "web");
+  assert.equal(get("t_fetch").title, "https://example.com/doc");
+
+  assert.equal(get("t_wait").kind, "tool");
+  assert.equal(get("t_wait").title, "waiting for builders");
+  assert.equal(get("t_result").kind, "review");
+  assert.equal(get("t_result").title, "review t1");
+  assert.equal(get("t_result").task, "t1");
+  assert.equal(get("t_diff").kind, "review");
+  assert.equal(get("t_diff").title, "review t2");
+  assert.equal(get("t_merge").kind, "merge");
+  assert.equal(get("t_merge").title, "merge t1, t2");
+  assert.equal(get("t_delegate").kind, "spec");
+  assert.equal(get("t_delegate").title, "delegate 2 tasks");
+  assert.equal(get("t_reply").kind, "reply");
+  assert.equal(get("t_reply").task, "t3");
+  assert.equal(get("t_other").kind, "answer");
+  assert.equal(get("t_unknown").kind, "tool");
+  assert.equal(get("t_unknown").title, "status all");
+  assert.equal(get("t_tool").kind, "tool");
+});
+
+test("the foreman tool kinds the spec names are all covered", () => {
+  const tool = (id: string, name: string, input: Record<string, unknown> = {}) => ({
+    type: "assistant",
+    t: 2000,
+    message: { id: `msg_${id}`, content: [{ type: "tool_use", id, name, input }] },
+  });
+  const p = parse([
+    init,
+    tool("n", "mcp__foreman__note", { task_id: "t1", text: "heads up" }),
+    tool("s", "mcp__foreman__stop", { task_id: "t1" }),
+    tool("d", "mcp__foreman__discard", { task_id: "t1" }),
+    tool("one", "mcp__foreman__delegate", { id: "t9" }),
+  ]);
+  const kinds = p.actions.map((a) => a.kind);
+  assert.deepEqual(kinds, ["note", "stop", "discard", "spec"]);
+  assert.equal(p.actions[3].title, "delegate 1 task");
+});
+
+test("usage is per assistant message and counted once", () => {
+  // The same message id twice (a replay) must not count twice, and the turn's
+  // result line (output_tokens 6) is not added on top of the message (12).
+  const p = parse([init, assistant, assistant, result]);
+  assert.deepEqual(p.tokens, { input: 2, output: 12, reasoning: 0, cacheRead: 19606, cacheWrite: 19074 });
+  assert.equal(p.samples.length, 1);
+  assert.equal(p.samples[0].at, 2000);
+  assert.deepEqual(p.samples[0].tokens, { input: 2, output: 12, reasoning: 0, cacheRead: 19606, cacheWrite: 19074 });
+  // Context is the input size of the last call: uncached + both cache kinds.
+  assert.equal(p.contextTokens, 2 + 19606 + 19074);
+  assert.equal(p.costUsd, 0.1566412);
+  assert.equal(p.costs.length, 1);
+  assert.equal(p.costs[0].at, 3000);
+});
+
+test("a partial message is not counted; its turn is counted from the result line", () => {
+  // Real shape of a streamed turn: the assistant line carries the partial
+  // message (no stop_reason, usage still the message_start placeholder) and the
+  // result line carries the turn's real usage.
+  const partial = {
+    type: "assistant",
+    t: 2000,
+    message: {
+      id: "msg_partial",
+      content: [{ type: "text", text: "I'm ready." }],
+      stop_reason: null,
+      usage: {
+        input_tokens: 2,
+        output_tokens: 1,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 40741,
+      },
+    },
+  };
+  const finished = {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    t: 3000,
+    result: "I'm ready.",
+    total_cost_usd: 0.32,
+    usage: {
+      input_tokens: 2,
+      output_tokens: 8,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 40741,
+      output_tokens_details: { thinking_tokens: 3 },
+    },
+  };
+
+  const p = parse([init, partial, finished]);
+  assert.deepEqual(p.tokens, { input: 2, output: 8, reasoning: 3, cacheRead: 0, cacheWrite: 40741 });
+  assert.equal(p.samples.length, 1, "one sample for the turn");
+  assert.equal(p.samples[0].at, 3000);
+  assert.equal(p.contextTokens, 2 + 0 + 40741);
+  assert.ok(p.actions.some((a) => a.kind === "message" && a.title === "I'm ready."), "the text still shows");
+});
+
+test("each turn counts once: a complete message, otherwise its result line", () => {
+  const partial = (id: string) => ({
+    type: "assistant",
+    t: 5000,
+    message: {
+      id,
+      content: [{ type: "text", text: "second turn" }],
+      stop_reason: null,
+      usage: { input_tokens: 2, output_tokens: 1 },
+    },
+  });
+  const secondResult = {
+    type: "result",
+    subtype: "success",
+    t: 6000,
+    result: "second turn",
+    total_cost_usd: 0.01,
+    usage: { input_tokens: 2, output_tokens: 5, cache_creation_input_tokens: 10 },
+  };
+  const p = parse([init, assistant, result, partial("msg_p2"), secondResult]);
+  // Turn one from its complete message, turn two from its result line.
+  assert.deepEqual(p.tokens, { input: 4, output: 17, reasoning: 0, cacheRead: 19606, cacheWrite: 19084 });
+  assert.equal(p.samples.length, 2);
+  assert.equal(p.samples[1].at, 6000);
+  assert.equal(p.contextTokens, 2 + 10, "the last complete call is turn two");
+});
+
+test("generation time comes from the tStart the manager stamps", () => {
+  const stamped = { ...assistant, tStart: 1500 };
+  const p = parse([init, stamped]);
+  assert.equal(p.modelMs, 500);
+});
+
+test("the rate-limit windows convert resetsAt from seconds to milliseconds", () => {
+  const p = parse([init, rateLimit]);
+  assert.ok(p.rateLimit?.fiveHour);
+  assert.equal(p.rateLimit.fiveHour.utilization, 0.04);
+  assert.equal(p.rateLimit.fiveHour.resetsAt, 1796764800 * 1000);
+  assert.ok(p.rateLimit.sevenDay);
+  assert.equal(p.rateLimit.sevenDay.utilization, 0.24);
+  assert.equal(p.rateLimit.sevenDay.resetsAt, 1796821200 * 1000);
+});
+
+test("a user text line is your message, numbered from one", () => {
+  const first = { type: "user", t: 900, message: { role: "user", content: "Plan the next step\nUse the plan file" } };
+  const second = { type: "user", t: 3500, message: { role: "user", content: "Do it" } };
+  const p = parse([init, first, assistant, second]);
+  const mine = p.actions.filter((a) => a.actor === "you");
+  assert.equal(mine.length, 2);
+  assert.equal(mine[0].id, "opus:s1:user:1");
+  assert.equal(mine[0].kind, "message");
+  assert.equal(mine[0].title, "Plan the next step");
+  assert.equal(mine[0].output, "Use the plan file");
+  assert.equal(mine[1].id, "opus:s1:user:2");
+  assert.equal(p.userMessages, 2);
+  assert.equal(p.firstMessage, "Plan the next step");
+});
+
+test("a failed result becomes an error action and a failure flag", () => {
+  const failed = {
+    type: "result",
+    subtype: "error_during_execution",
+    is_error: true,
+    t: 4000,
+    result: "the model rejected the request",
+    total_cost_usd: 0.01,
+  };
+  const p = parse([init, assistant, failed]);
+  assert.equal(p.failed, true);
+  assert.equal(p.lastError, "the model rejected the request");
+  const error = find(p.actions, "error");
+  assert.equal(error.title, "the model rejected the request");
+  assert.equal(error.status, "error");
+});
+
+test("an answered permission stays in the history", () => {
+  const line = { type: "opus_permission", request_id: "req-1", tool: "Bash", allow: true, t: 4200 };
+  const p = parse([init, line]);
+  const action = find(p.actions, "permission");
+  assert.equal(action.title, "allowed Bash");
+  assert.equal(action.id, "opus:s1:permission:req-1");
+  assert.equal(action.status, "ok");
+});
+
+test("an empty or broken stream parses to nothing", () => {
+  const p = parseClaude("", ctx);
+  assert.equal(p.actions.length, 0);
+  assert.equal(p.tokens.output, 0);
+  assert.equal(p.lastAt, null);
+
+  const broken = parseClaude("not json\n{\"type\":\"assistant\"\n\n", ctx);
+  assert.equal(broken.actions.length, 0);
+  assert.equal(broken.lastAt, null);
+});
+
+test("phaseFor maps the foreman tools to their phase", () => {
+  assert.equal(phaseFor("mcp__foreman__wait_any"), "waiting_builders");
+  assert.equal(phaseFor("mcp__foreman__result"), "reviewing");
+  assert.equal(phaseFor("mcp__foreman__diff"), "reviewing");
+  assert.equal(phaseFor("mcp__foreman__merge"), "merging");
+  assert.equal(phaseFor("Bash"), "tool");
+  assert.equal(phaseFor("mcp__foreman__delegate"), "tool");
+});
+
+test("streamEventInfo finds text deltas and message edges", () => {
+  assert.deepEqual(streamEventInfo({ type: "stream_event", event: { type: "message_start" } }), { kind: "start" });
+  assert.deepEqual(streamEventInfo({ type: "stream_event", event: { type: "message_stop" } }), { kind: "stop" });
+  assert.deepEqual(
+    streamEventInfo({
+      type: "stream_event",
+      event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "probe ok" } },
+    }),
+    { kind: "delta", text: "probe ok" },
+  );
+  assert.equal(
+    streamEventInfo({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "input_json_delta" } } }),
+    null,
+  );
+  assert.equal(streamEventInfo({ type: "assistant" }), null);
+  assert.equal(streamEventInfo(null), null);
+});
+
+test("a turn that ends with a question leaves Opus asking you", () => {
+  assert.equal(phaseAfterTurn("Should I merge it?"), "asking_you");
+  assert.equal(phaseAfterTurn("Done."), "idle");
+  assert.equal(phaseAfterTurn(""), "idle");
+});

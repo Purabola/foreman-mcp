@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Foreman">
+  <!-- Maskable variant: full-bleed ground, the bridge mark scaled to 60% of
+       the canvas so it stays inside the 80% safe circle on every launcher. -->
+  <rect width="512" height="512" fill="#141413"/>
+  <g transform="translate(256 256) scale(0.8) translate(-256 -256)">
+    <path fill="#D97757" d="M64 132H448V204H384L400 380H312V204H200V380H112L128 204H64Z"/>
+  </g>
+</svg>

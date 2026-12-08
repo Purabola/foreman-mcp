@@ -16,12 +16,21 @@ for (const d of [TASKS, INBOX, CLAIMS]) fs.mkdirSync(d, { recursive: true });
 
 const CLI_DIR = path.join(os.homedir(), "Library/Application Support/ai.opencode.desktop/cli");
 const newestCli = () => {
-  const v = fs.readdirSync(CLI_DIR).filter((d) => fs.existsSync(path.join(CLI_DIR, d, "opencode-cli")))
+  let versions = [];
+  try { versions = fs.readdirSync(CLI_DIR); } catch { return ""; }
+  const v = versions.filter((d) => fs.existsSync(path.join(CLI_DIR, d, "opencode-cli")))
     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).pop();
-  return path.join(CLI_DIR, v, "opencode-cli");
+  return v ? path.join(CLI_DIR, v, "opencode-cli") : "";
 };
-export const OPENCODE = process.env.FOREMAN_OPENCODE || newestCli();
-export const MODEL = process.env.FOREMAN_MODEL || "openrouter/deepseek/deepseek-v4.1-flash-1017";
+// The CLI to run right now: FOREMAN_OPENCODE wins, then the newest install. An
+// OpenCode update deletes the version folder a long-running process started
+// with, so every run resolves the path again instead of keeping one from import
+// (which spawned a deleted binary and exited 127).
+export const opencodePath = () => process.env.FOREMAN_OPENCODE || newestCli();
+// Kept for compatibility: the path as it was at import time. Internal code uses
+// opencodePath().
+export const OPENCODE = opencodePath();
+export const MODEL = process.env.FOREMAN_MODEL || "opencode-go/deepseek-v4.1-flash"; // DeepSeek V4.1 Flash 1017 on OpenCode Go
 // No limit unless FOREMAN_MAX_PARALLEL is set to a positive number.
 export const MAX_PARALLEL = Number(process.env.FOREMAN_MAX_PARALLEL) > 0 ? Number(process.env.FOREMAN_MAX_PARALLEL) : Infinity;
 
@@ -69,7 +78,7 @@ export function runBuilder(id, message) {
     "--session", m.session, "--title", `foreman ${id}: ${m.title}`, message];
   const out = fs.openSync(path.join(dir, "events.jsonl"), "a");
   fs.rmSync(path.join(dir, "exit"), { force: true });
-  const child = spawn("/bin/sh", ["-c", '"$0" "$@"; echo $? > "$FOREMAN_EXIT"', OPENCODE, ...args], {
+  const child = spawn("/bin/sh", ["-c", '"$0" "$@"; echo $? > "$FOREMAN_EXIT"', opencodePath(), ...args], {
     cwd: m.cwd, detached: true, stdio: ["ignore", out, out],
     env: { ...process.env, FOREMAN_EXIT: path.join(dir, "exit") },
   });
@@ -79,7 +88,7 @@ export function runBuilder(id, message) {
 
 // ── talking to the OpenCode service directly ──
 function ocApi(args, input) {
-  return execFileSync(OPENCODE, ["api", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15000, input });
+  return execFileSync(opencodePath(), ["api", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15000, input });
 }
 export function interruptSession(session) {
   try { ocApi(["session.interrupt", "--param", `sessionID=${session}`]); return true; } catch { return false; }
@@ -250,6 +259,25 @@ export function scheduleQueue() {
 
 // Turn finished builder processes into inbox events (called by the planner).
 export const STALL_MS = Number(process.env.FOREMAN_STALL_MIN || 5) * 60_000;
+
+// A run that died on a network error is worth restarting: nothing was the
+// builder's fault and the files it wrote are already on disk. Retry at most
+// twice per task; anything else keeps today's behaviour.
+const NETWORK_ERROR = /ECONNRESET|ETIMEDOUT|socket connection was closed|fetch failed|network/i;
+const MAX_AUTO_RETRIES = 2;
+const RETRY_MESSAGE = "Your run was cut off by a network error, not by anything you did. Continue from where you were; check the files you already wrote first.";
+function lastErrorMessage(id) {
+  const steps = events(id).steps;
+  for (let i = steps.length - 1; i >= 0; i--) if (steps[i].kind === "error") return steps[i].text || "";
+  return "";
+}
+// The log line when this exit deserves a retry, or "" when it does not.
+function retryReason(m) {
+  const used = Number(m.autoRetries) || 0;
+  if (used >= MAX_AUTO_RETRIES) return "";
+  if (!NETWORK_ERROR.test(lastErrorMessage(m.id))) return "";
+  return `network error, restarting in the same session (auto-retry ${used + 1}/${MAX_AUTO_RETRIES})`;
+}
 function openQuestion(id) {
   const qd = path.join(taskDir(id), "questions"); if (!fs.existsSync(qd)) return false;
   return fs.readdirSync(qd).some((f) => !fs.existsSync(path.join(taskDir(id), "answers", f)));
@@ -282,6 +310,15 @@ export function sweepExits() {
       continue;
     }
     const done = readJSON(path.join(taskDir(m.id), "done.json"));
+    if (!done && m.stopReason !== "stopped") {
+      const why = retryReason(m);
+      if (why) {
+        setMeta(m.id, { autoRetries: (Number(m.autoRetries) || 0) + 1 });
+        log("FOREMAN", m.id, "retry", why);
+        try { runBuilder(m.id, RETRY_MESSAGE); continue; }
+        catch (e) { log("FOREMAN", m.id, "retry", `could not restart: ${String(e.message).slice(0, 300)}`); }
+      }
+    }
     const state = done ? "done" : "stopped";
     setMeta(m.id, { state, exitReported: true, exitCode: code });
     if (!done) {

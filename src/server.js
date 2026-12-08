@@ -3,22 +3,84 @@
 // (OpenCode / DeepSeek). Run as `foreman-mcp planner` or `foreman-mcp builder`.
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { execSync } from "node:child_process";
 import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as C from "./core.js";
+import * as ops from "./ops.js";
+import { need } from "./ops.js";
 
 const role = process.argv[2] || "planner";
 const server = new McpServer({ name: `foreman-${role}`, version: "0.1.0" });
 const ok = (text) => ({ content: [{ type: "text", text }] });
 const fail = (text) => ({ content: [{ type: "text", text }], isError: true });
-const need = (id) => { const m = C.meta(id); if (!m) throw new Error(`unknown task ${id}`); return m; };
 const wrap = (fn) => async (a) => { try { return await fn(a); } catch (e) { return fail(String(e.message || e)); } };
 
-if (role === "planner") planner(); else builder();
-await server.connect(new StdioServerTransport());
+// Start the MCP server only when this file is the program being run (by path or
+// through the bin symlink). A test imports the helpers below without starting it.
+const isEntry = (() => {
+  try { return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+})();
+if (isEntry) {
+  if (role === "planner") planner(); else builder();
+  await server.connect(new StdioServerTransport());
+}
+
+// ─────────────────────── wait_any output helpers ───────────────────────
+function fmtEvent(e) {
+  const m = C.meta(e.task) || {};
+  if (e.kind === "user_action") return `USER ACTION on ${e.task} (${m.title}): ${e.text}`;
+  if (e.kind === "question") return `QUESTION from ${e.task} (${m.title}) — question_id ${e.qid}\n${e.question}\nOptions: ${(e.options || []).join(" | ") || "-"}\nBuilder's default: ${e.my_default}\n→ answer(task_id="${e.task}", question_id="${e.qid}", text=...)`;
+  if (e.kind === "done") return `DONE ${e.task} (${m.title})\nSummary: ${e.summary}\nRisks: ${e.risks || "-"}\nDefaults taken without your answer: ${(e.defaults || []).join("; ") || "none"}${m.branch ? `\nWorktree: ${m.cwd}` : ""}${e.artifacts?.length ? `\nArtifacts: ${e.artifacts.map((a) => path.resolve(m.cwd, a)).join(", ")}` : ""}\n→ call result("${e.task}") to review.`;
+  return `${e.kind.toUpperCase()} ${e.task} (${m.title}): ${e.text}`;
+}
+
+const runningTasks = () => C.allTasks().filter((t) => t.state === "running");
+
+// Questions with no answer yet, across the tasks that are running, oldest first.
+// A question file tasks/<id>/questions/<qid>.json with no matching
+// tasks/<id>/answers/<qid>.json is still waiting for the planner.
+export function openQuestions(tasks = runningTasks()) {
+  const out = [];
+  for (const m of tasks) {
+    const qd = path.join(C.taskDir(m.id), "questions");
+    let files = [];
+    try { files = fs.readdirSync(qd).filter((f) => f.endsWith(".json")); } catch { continue; }
+    for (const f of files) {
+      if (fs.existsSync(path.join(C.taskDir(m.id), "answers", f))) continue;
+      const q = C.readJSON(path.join(qd, f), {});
+      out.push({ kind: "question", task: m.id, qid: f.replace(/\.json$/, ""),
+        question: q.question || "", options: q.options || [], my_default: q.my_default || "", t: q.t || "" });
+    }
+  }
+  return out.sort((a, b) => String(a.t).localeCompare(String(b.t)));
+}
+
+// The OPEN QUESTIONS block for a wait_any result, or "". Questions already in the
+// same result as inbox events are not listed twice.
+export function openQuestionsText(events = [], open = openQuestions()) {
+  const shown = new Set(events.filter((e) => e.kind === "question").map((e) => `${e.task}/${e.qid}`));
+  const rest = open.filter((q) => !shown.has(`${q.task}/${q.qid}`));
+  return rest.length ? `OPEN QUESTIONS (not answered yet):\n\n${rest.map(fmtEvent).join("\n\n---\n\n")}` : "";
+}
+
+// wait_any's timeout line: a builder sitting on an unanswered question says so
+// instead of showing stale progress text.
+export function waitingLine(running, open = []) {
+  const newest = new Map();
+  for (const q of open) newest.set(q.task, q); // oldest first, so the newest wins
+  const parts = running.map((t) => {
+    const q = newest.get(t.id);
+    const what = q ? `waiting for your answer to ${q.qid}`
+      : t.state === "queued" ? "queued: " + t.waiting : t.progress || "no progress note";
+    return `${t.id} (${t.title}, ${what})`;
+  });
+  return `No events yet. Still running: ${parts.join("; ")}. Call wait_any again.`;
+}
 
 // ───────────────────────── planner face (Claude Code) ─────────────────────────
 function planner() {
@@ -126,32 +188,27 @@ function planner() {
       while (true) {
         C.sweepExits();
         const files = fs.readdirSync(C.INBOX).filter((f) => f.endsWith(".json")).sort();
+        const running = C.allTasks().filter((t) => ["running", "queued"].includes(t.state));
+        const open = openQuestions(running.filter((t) => t.state === "running"));
         if (files.length) {
           const evs = files.map((f) => { const e = C.readJSON(path.join(C.INBOX, f)); fs.rmSync(path.join(C.INBOX, f)); return e; });
-          return ok(evs.map(fmtEvent).join("\n\n---\n\n"));
+          const text = evs.map(fmtEvent).join("\n\n---\n\n");
+          const block = openQuestionsText(evs, open);
+          return ok(block ? `${text}\n\n${block}` : text);
         }
-        const running = C.allTasks().filter((t) => ["running", "queued"].includes(t.state));
         if (!running.length) return ok("No builders running and no events.");
-        if (Date.now() > end) return ok(`No events yet. Still running: ${running.map((t) => `${t.id} (${t.title}, ${t.state === "queued" ? "queued: " + t.waiting : t.progress || "no progress note"})`).join("; ")}. Call wait_any again.`);
+        if (Date.now() > end) {
+          const text = waitingLine(running, open);
+          const block = openQuestionsText([], open);
+          return ok(block ? `${text}\n\n${block}` : text);
+        }
         await C.sleep(1500);
       }
     }));
 
-  function fmtEvent(e) {
-    const m = C.meta(e.task) || {};
-    if (e.kind === "question") return `QUESTION from ${e.task} (${m.title}) — question_id ${e.qid}\n${e.question}\nOptions: ${(e.options || []).join(" | ") || "-"}\nBuilder's default: ${e.my_default}\n→ answer(task_id="${e.task}", question_id="${e.qid}", text=...)`;
-    if (e.kind === "done") return `DONE ${e.task} (${m.title})\nSummary: ${e.summary}\nRisks: ${e.risks || "-"}\nDefaults taken without your answer: ${(e.defaults || []).join("; ") || "none"}${m.branch ? `\nWorktree: ${m.cwd}` : ""}${e.artifacts?.length ? `\nArtifacts: ${e.artifacts.map((a) => path.resolve(m.cwd, a)).join(", ")}` : ""}\n→ call result("${e.task}") to review.`;
-    return `${e.kind.toUpperCase()} ${e.task} (${m.title}): ${e.text}`;
-  }
-
   server.tool("answer", "Answer a builder's question. Unblocks it at once.",
     { task_id: z.string(), question_id: z.string(), text: z.string() },
-    wrap(async ({ task_id, question_id, text }) => {
-      need(task_id);
-      C.writeJSON(path.join(C.taskDir(task_id), "answers", `${question_id}.json`), { text, t: C.now() });
-      C.log("OPUS", task_id, "answer", text, { qid: question_id });
-      return ok("Answer sent.");
-    }));
+    wrap(async ({ task_id, question_id, text }) => ok(await ops.answer({ task: task_id, questionId: question_id, text, by: "OPUS" }))));
 
   server.tool("status", "List all tasks, or show one task's recent steps and cost.",
     { task_id: z.string().optional() },
@@ -197,38 +254,11 @@ function planner() {
 
   server.tool("reply", "Send a follow-up instruction to a builder in its same session (review fixes, next step). If the builder is still running (for example it just sent DONE and is closing), the message is queued and delivered the moment its run ends. Restarts a stopped builder.",
     { task_id: z.string(), message: z.string() },
-    wrap(async ({ task_id, message }) => {
-      let m = need(task_id);
-      if (m.state === "merged") return fail(`${task_id} is merged. Use reopen(task_id, message) to continue it on a fresh branch.`);
-      if (["queued", "discarded"].includes(m.state)) return fail(`${task_id} is ${m.state}.`);
-      if (m.state === "running") {
-        const hasDone = fs.existsSync(path.join(C.taskDir(task_id), "done.json"));
-        for (let i = 0; hasDone && m.state === "running" && i < 20; i++) { await C.sleep(1000); C.sweepExits(); m = need(task_id); }
-      }
-      C.log("OPUS", task_id, "reply", message);
-      if (m.state === "running") {
-        C.addNote(task_id, message, "reply");
-        return ok(`${task_id} is still running, so the follow-up is queued and goes to it as soon as this run ends. For something it must know now, use note().`);
-      }
-      fs.rmSync(path.join(C.taskDir(task_id), "done.json"), { force: true });
-      if (m.files?.length) { const c = C.claim(task_id, m.files); if (c.length) return fail(`File conflict: ${c.join(", ")}`); }
-      C.setMeta(task_id, { stopReason: null, stallReported: null });
-      const queued = C.takeNotes(task_id);
-      C.runBuilder(task_id, `FOREMAN TASK ${task_id} — follow-up from the architect:\n${message}${queued ? `\n\n${queued}` : ""}\n\nCall \`done\` again when finished.`);
-      return ok(`Sent to ${task_id}; it is running again. Call wait_any.`);
-    }));
+    wrap(async ({ task_id, message }) => ok(await ops.reply({ task: task_id, text: message, by: "OPUS" }))));
 
   server.tool("note", "Tell a RUNNING builder something now, without stopping it (a bug you found in its scope, a changed requirement). It reaches the builder before its next model call. For a stopped or finished builder use reply().",
     { task_id: z.string(), text: z.string() },
-    wrap(async ({ task_id, text }) => {
-      const m = need(task_id);
-      if (m.state !== "running") return fail(`${task_id} is ${m.state}, not running. Use reply().`);
-      C.log("OPUS", task_id, "note", text);
-      const msg = `ARCHITECT NOTE for task ${task_id} (read it, adjust your work, then carry on): ${text}`;
-      if (C.steer(m.session, msg)) return ok("Note delivered; the builder sees it before its next step.");
-      C.addNote(task_id, text, "note");
-      return ok("Could not reach the session directly, so the note is queued: the builder gets it with its next foreman tool call, or when this run ends.");
-    }));
+    wrap(async ({ task_id, text }) => ok(await ops.note({ task: task_id, text, by: "OPUS" }))));
 
   server.tool("reopen", "Continue a MERGED task in its same builder session (it keeps its context) on a fresh branch from the current HEAD. Use for follow-up rounds instead of a new task with the spec re-sent.",
     { task_id: z.string(), message: z.string().describe("What to do in this round") },
@@ -250,72 +280,18 @@ function planner() {
       return ok(`Reopened ${task_id} as round ${round} in ${cwd}. Call wait_any.`);
     }));
 
-  async function mergeOne(task_id, squash = false) {
-    let m = need(task_id);
-    if (m.mode !== "build") throw new Error(`${task_id}: scout tasks have nothing to merge`);
-    if (m.state === "merged") return `${task_id} already merged`;
-    // done() arrives a few seconds before the OpenCode process exits.
-    const hasDone = fs.existsSync(path.join(C.taskDir(task_id), "done.json"));
-    for (let i = 0; m.state === "running" && hasDone && i < 60; i++) { await C.sleep(1000); C.sweepExits(); m = need(task_id); }
-    if (["running", "queued", "starting"].includes(m.state)) throw new Error(`${task_id} is ${m.state}`);
-    C.commitWorktree(task_id);
-    try {
-      if (squash) {
-        C.git(m.project, "merge", "--squash", "-q", m.branch);
-        C.git(m.project, "commit", "-q", "-m", m.title, "-m", `foreman task ${task_id}`);
-      } else C.git(m.project, "merge", "--no-ff", "-q", "-m", `Merge foreman ${task_id}: ${m.title}`, m.branch);
-    }
-    catch (e) {
-      try { C.git(m.project, "merge", "--abort"); } catch { try { C.git(m.project, "reset", "-q", "--merge"); } catch {} }
-      throw new Error(`${task_id}: merge conflict, merge aborted. Reply to the builder to rebase on the current branch, or merge by hand.\n${String(e.stderr || e.message).slice(0, 1200)}`);
-    }
-    cleanup(m); C.setMeta(task_id, { state: "merged" }); C.log("OPUS", task_id, "merged", m.title);
-    const planNote = C.advancePlan(m.project, m.plan_step, "merged");
-    return `${task_id} merged (${m.title})${planNote ? ` — ${planNote}` : ""}`;
-  }
-
   server.tool("merge", "Merge one or more reviewed tasks into the main checkout's current branch, in the order given, removing their worktrees. With test_cmd, runs it after each merge and stops at the first failure. Starts any queued tasks that were waiting on these.",
     { task_ids: z.array(z.string()).min(1), test_cmd: z.string().optional().describe("Project test command to run after each merge"),
       squash: z.boolean().default(false).describe("One commit per task, titled with the task title, instead of the branch commit plus a merge commit") },
-    wrap(async ({ task_ids, test_cmd, squash }) => {
-      const out = [];
-      for (const id of task_ids) {
-        try { out.push(await mergeOne(id, squash)); }
-        catch (e) { out.push(`STOPPED: ${e.message}`); break; }
-        if (test_cmd) {
-          const m = need(id);
-          try { execSync(test_cmd, { cwd: m.project, stdio: "pipe", timeout: 600000 }); out.push(`  tests pass after ${id}`); }
-          catch (e) { out.push(`  TESTS FAIL after ${id} (exit ${e.status}). Stopped merging.\n${C.clip(`${e.stdout || ""}${e.stderr || ""}`, 2500)}`); break; }
-        }
-      }
-      const started = C.scheduleQueue();
-      if (started.length) out.push(`Started queued: ${started.map((i) => `${i} (${C.meta(i).title})`).join(", ")}`);
-      return ok(out.join("\n"));
-    }));
+    wrap(async ({ task_ids, test_cmd, squash }) => ok(await ops.merge({ taskIds: task_ids, squash, testCmd: test_cmd, by: "OPUS" }))));
 
   server.tool("discard", "Throw away a task: stop it, delete its worktree and branch.",
     { task_id: z.string() },
-    wrap(async ({ task_id }) => {
-      const m = need(task_id);
-      if (m.state === "running") await C.stopTask(task_id, "discarded");
-      else C.killOrphans(m.cwd);
-      if (m.mode === "build" && m.branch) cleanup(m);
-      C.releaseClaims(task_id); C.setMeta(task_id, { state: "discarded" }); C.log("OPUS", task_id, "discarded", m.title);
-      const waiting = C.allTasks().filter((t) => t.state === "queued" && (t.depends_on || []).includes(task_id));
-      C.scheduleQueue();
-      return ok(`Discarded ${task_id}.${waiting.length ? ` These queued tasks depend on it and will never start until you discard or re-delegate them: ${waiting.map((t) => t.id).join(", ")}` : ""}`);
-    }));
+    wrap(async ({ task_id }) => ok(await ops.discard({ task: task_id, by: "OPUS" }))));
 
   server.tool("stop", "Stop a running builder but keep its work (you can reply later to continue).",
     { task_id: z.string() },
-    wrap(async ({ task_id }) => {
-      need(task_id); const msg = await C.stopTask(task_id, "stopped"); C.sweepExits();
-      return ok(msg);
-    }));
-  function cleanup(m) {
-    try { C.git(m.project, "worktree", "remove", "--force", m.cwd); } catch {}
-    try { C.git(m.project, "branch", "-D", m.branch); } catch {}
-  }
+    wrap(async ({ task_id }) => ok(await ops.stop({ task: task_id, by: "OPUS" }))));
 }
 
 // ───────────────────────── builder face (OpenCode) ─────────────────────────

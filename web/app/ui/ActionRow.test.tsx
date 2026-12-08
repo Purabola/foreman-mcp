@@ -1,0 +1,92 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { Action, ActionKind, ActionStatus } from "../../shared/types.ts";
+import { ACTION_TAGS, ActionRow } from "./ActionRow.tsx";
+
+afterEach(() => {
+  cleanup();
+});
+
+function makeAction(
+  kind: ActionKind,
+  status: ActionStatus = "ok",
+  output?: string,
+): Action {
+  return {
+    id: `test-${kind}`,
+    at: Date.UTC(2026, 11, 8, 17, 20, 31),
+    project: "a1b2c3d4e5f6",
+    actor: "builder:tm1",
+    task: "tm1",
+    kind,
+    title: "npm test",
+    ...(output === undefined ? {} : { output }),
+    status,
+  };
+}
+
+describe("ActionRow", () => {
+  it("shows the right mono tag for every kind", () => {
+    const kinds = Object.keys(ACTION_TAGS) as ActionKind[];
+    for (const kind of kinds) {
+      const { getByText, unmount } = render(<ActionRow action={makeAction(kind)} />);
+      expect(getByText(ACTION_TAGS[kind])).toBeTruthy();
+      unmount();
+    }
+  });
+
+  it("maps known kinds to their CLI tags", () => {
+    expect(ACTION_TAGS.command).toBe("CMD");
+    expect(ACTION_TAGS.search).toBe("FIND");
+    expect(ACTION_TAGS.progress).toBe("PROG");
+    expect(ACTION_TAGS.permission).toBe("PERM");
+    expect(ACTION_TAGS.error).toBe("ERR");
+    expect(ACTION_TAGS.message).toBe("MSG");
+  });
+
+  it("labels the status dot for screen readers", () => {
+    render(<ActionRow action={makeAction("command", "running")} />);
+    const running = screen.getByRole("img", { name: "running" });
+    expect(running).toBeTruthy();
+    expect(running.className).toContain("status-running");
+    cleanup();
+
+    render(<ActionRow action={makeAction("command", "error")} />);
+    expect(screen.getByRole("img", { name: "error" })).toBeTruthy();
+  });
+
+  it("clips output to maxLines and expands with the show-more button", () => {
+    render(
+      <ActionRow
+        action={makeAction("command", "ok", "line 1\nline 2\nline 3\nline 4")}
+        maxLines={2}
+      />,
+    );
+
+    expect(screen.queryByText(/line 3/)).toBeNull();
+    const showMore = screen.getByRole("button", { name: "show more" });
+    expect(showMore.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(showMore);
+    expect(screen.getByText(/line 3/)).toBeTruthy();
+    const showLess = screen.getByRole("button", { name: "show less" });
+    expect(showLess.getAttribute("aria-expanded")).toBe("true");
+
+    fireEvent.click(showLess);
+    expect(screen.queryByText(/line 3/)).toBeNull();
+  });
+
+  it("does not show a show-more button when the output fits", () => {
+    render(<ActionRow action={makeAction("read", "ok", "file.ts")} maxLines={2} />);
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("shows the actor label only when asked, and reads builder ids", () => {
+    const { unmount } = render(<ActionRow action={makeAction("spec")} showActor />);
+    expect(screen.getByText("builder tm1")).toBeTruthy();
+    unmount();
+
+    render(<ActionRow action={makeAction("spec")} />);
+    expect(screen.queryByText("builder tm1")).toBeNull();
+  });
+});
