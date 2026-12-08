@@ -1,0 +1,18 @@
+{
+  "pairId": "pair-05",
+  "labels": {
+    "a": "20261202-140000-C-c9e0",
+    "b": "20261202-120000-F-f9e0"
+  },
+  "scores": {
+    "a": {
+      "feel": 5,
+      "notes": "fine, nothing memorable"
+    },
+    "b": {
+      "feel": 7,
+      "notes": "sound is thin, physics is right"
+    }
+  },
+  "at": 1796720400000
+}

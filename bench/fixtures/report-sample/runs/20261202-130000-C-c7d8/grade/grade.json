@@ -1,0 +1,32 @@
+{
+  "runId": "20261202-130000-C-c7d8",
+  "buildOk": true,
+  "buildMs": 14200,
+  "hidden": {
+    "passed": 20,
+    "failed": 5,
+    "skipped": 0,
+    "total": 25,
+    "passRate": 0.78
+  },
+  "shots": [
+    "shots/1-menu.png",
+    "shots/2-serve.png",
+    "shots/3-rally.png",
+    "shots/4-over.png"
+  ],
+  "video": "play.webm",
+  "frames": [
+    "frames/f01.png",
+    "frames/f02.png",
+    "frames/f03.png",
+    "frames/f04.png",
+    "frames/f05.png",
+    "frames/f06.png",
+    "frames/f07.png",
+    "frames/f08.png",
+    "frames/f09.png",
+    "frames/f10.png"
+  ],
+  "errors": []
+}

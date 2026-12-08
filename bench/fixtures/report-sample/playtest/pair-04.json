@@ -1,0 +1,18 @@
+{
+  "pairId": "pair-04",
+  "labels": {
+    "a": "20261202-130000-C-c7d8",
+    "b": "20261202-110000-F-f7d8"
+  },
+  "scores": {
+    "a": {
+      "feel": 6,
+      "notes": "good smash, shaky line calls"
+    },
+    "b": {
+      "feel": 8,
+      "notes": "best looking of the lot"
+    }
+  },
+  "at": 1796720400000
+}
