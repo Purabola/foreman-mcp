@@ -314,15 +314,23 @@ function sameContext(a: BuilderContext, b: BuilderContext): boolean {
   return true;
 }
 
+// `service status` and `service stop` are status reads: they answer at once or
+// not at all, so 5 s. Starting the service and the api calls may work for a
+// while, so they get 20 s. Either way the child is killed at the deadline.
+const STATUS_TIMEOUT_MS = 5_000;
+const CALL_TIMEOUT_MS = 20_000;
+
 function defaultCommand(): CommandRunner {
   return (args: string[]): CommandResult => {
     const cli = C.opencodePath();
     if (!cli) return { status: -1, stdout: "", stderr: "the OpenCode CLI was not found" };
+    const statusLike = args[0] === "service" && args[1] !== "start";
     try {
       const stdout = execFileSync(cli, args, {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
-        timeout: 20_000,
+        timeout: statusLike ? STATUS_TIMEOUT_MS : CALL_TIMEOUT_MS,
+        killSignal: "SIGKILL",
       });
       return { status: 0, stdout: String(stdout), stderr: "" };
     } catch (error) {
@@ -345,7 +353,7 @@ function defaultAppRunning(): boolean {
   ];
   for (const args of patterns) {
     try {
-      execFileSync("pgrep", args, { stdio: ["ignore", "pipe", "ignore"], timeout: 5_000 });
+      execFileSync("pgrep", args, { stdio: ["ignore", "pipe", "ignore"], timeout: 5_000, killSignal: "SIGKILL" });
       return true;
     } catch {
       /* no match for this pattern */

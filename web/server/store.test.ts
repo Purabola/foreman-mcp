@@ -102,7 +102,17 @@ after(() => {
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test("snapshot carries the project, its plan, both builders and the open question", () => {
+// The store asks git for the branch in the background, so a refresh never waits
+// on it (a blocked folder can hang git). Tests poll instead of assuming it landed.
+async function waitFor(check: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("condition not met in time");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+test("snapshot carries the project, its plan, both builders and the open question", async () => {
   const snapshot = store.snapshot();
   const key = C.projectKey(root);
 
@@ -111,8 +121,8 @@ test("snapshot carries the project, its plan, both builders and the open questio
   assert.equal(project.key, key);
   assert.equal(project.root, root);
   assert.equal(project.name, path.basename(root));
-  assert.equal(typeof project.branch, "string");
   assert.ok((project.lastActivityAt ?? 0) > 0);
+  await waitFor(() => typeof store.snapshot().projects[0].branch === "string");
 
   assert.equal(snapshot.plans.length, 1);
   assert.equal(snapshot.plans[0].project, key);
@@ -484,7 +494,7 @@ function addDiffTask(id: string, fields: { project: string; cwd: string; branch:
   });
 }
 
-test("a task with a live worktree diffs committed, uncommitted and untracked work, and changes no git state", () => {
+test("a task with a live worktree diffs committed, uncommitted and untracked work, and changes no git state", async () => {
   const { repo, worktree, base } = worktreeRepo();
   const id = "tdirty";
   addDiffTask(id, { project: repo, cwd: worktree, branch: "foreman/tdirty", base, state: "running" });
@@ -500,9 +510,9 @@ test("a task with a live worktree diffs committed, uncommitted and untracked wor
 
   try {
     // Two calls: the Diffs pane refreshes every 10 s while a task runs.
-    const diff = store.taskDiff(id);
+    const diff = await store.taskDiff(id);
     assert.ok(diff);
-    const again = store.taskDiff(id);
+    const again = await store.taskDiff(id);
     assert.ok(again);
 
     for (const got of [diff, again]) {
@@ -543,7 +553,7 @@ test("a task with a live worktree diffs committed, uncommitted and untracked wor
   }
 });
 
-test("a scout that runs in the project itself has no diff", () => {
+test("a scout that runs in the project itself has no diff", async () => {
   const { repo, base } = worktreeRepo();
   const id = "tscout";
   addDiffTask(id, { project: repo, cwd: repo, branch: "", base, state: "running" });
@@ -551,7 +561,7 @@ test("a scout that runs in the project itself has no diff", () => {
   fs.writeFileSync(path.join(repo, "app.txt"), "one\nnot the scout's change\n");
 
   try {
-    const diff = store.taskDiff(id);
+    const diff = await store.taskDiff(id);
     assert.ok(diff);
     assert.deepEqual(diff.files, []);
   } finally {
@@ -560,14 +570,14 @@ test("a scout that runs in the project itself has no diff", () => {
   }
 });
 
-test("a task whose worktree is gone still diffs its branch", () => {
+test("a task whose worktree is gone still diffs its branch", async () => {
   const { repo, worktree, base } = worktreeRepo();
   const id = "tnowt";
   addDiffTask(id, { project: repo, cwd: worktree, branch: "foreman/tdirty", base, state: "done" });
   fs.rmSync(worktree, { recursive: true, force: true });
 
   try {
-    const diff = store.taskDiff(id);
+    const diff = await store.taskDiff(id);
     assert.ok(diff);
     assert.deepEqual(diff.files.map((file) => file.path), ["committed.txt"], "the committed work survives");
   } finally {
@@ -576,7 +586,7 @@ test("a task whose worktree is gone still diffs its branch", () => {
   }
 });
 
-test("a merged task diffs its merge commit, after the branch is gone", () => {
+test("a merged task diffs its merge commit, after the branch is gone", async () => {
   const { repo, base, mergeCommit } = diffRepo();
   const id = "tmerged";
   const dir = path.join(home, "tasks", id);
@@ -597,7 +607,7 @@ test("a merged task diffs its merge commit, after the branch is gone", () => {
   });
 
   try {
-    const diff = store.taskDiff(id);
+    const diff = await store.taskDiff(id);
     assert.ok(diff);
     assert.deepEqual(diff.files.map((file) => file.path), ["app.txt"], "only the task's own change");
     assert.equal(diff.files[0].additions, 1);
@@ -622,7 +632,7 @@ test("a merged task diffs its merge commit, after the branch is gone", () => {
       branch: "foreman/tdiff",
       base,
     });
-    const fallback = store.taskDiff(old);
+    const fallback = await store.taskDiff(old);
     assert.ok(fallback);
     // The branch is gone in this repo, so base...HEAD is what is left: that
     // includes the later work, which is exactly the old behaviour.

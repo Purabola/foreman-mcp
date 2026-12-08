@@ -7,16 +7,19 @@
 // Adding a project needs a git repository with at least one commit, because a
 // builder works on a branch cut from HEAD. `init: true` makes that first commit
 // for the user (a .gitignore with .foreman/, node_modules/ and .DS_Store).
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AddProjectRequest, ProjectKey } from "../shared/types.ts";
 import * as C from "../../src/core.js";
+import { GIT_TIMEOUT_MS, gitSync } from "./git.ts";
 
 const GITIGNORE_LINES = [".foreman/", "node_modules/", ".DS_Store"];
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._ -]{0,79}$/;
 const COMMIT_MAX = 64 << 20;
+// A write (init, add, commit) is allowed longer than a read, but never an
+// unbounded wait: a folder macOS protects can hang git forever.
+const WRITE_TIMEOUT_MS = 15_000;
 
 export interface ProjectEntry {
   root: string;
@@ -59,24 +62,10 @@ function defaultEnv(): NodeJS.ProcessEnv {
   return process.env;
 }
 
-function runGit(cwd: string, args: string[], env: NodeJS.ProcessEnv): RunResult {
-  try {
-    const stdout = execFileSync("git", args, {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      maxBuffer: COMMIT_MAX,
-      env,
-    });
-    return { status: 0, stdout: String(stdout), stderr: "" };
-  } catch (error) {
-    const failed = error as { status?: number; stdout?: string | Buffer; stderr?: string | Buffer };
-    return {
-      status: typeof failed.status === "number" ? failed.status : -1,
-      stdout: failed.stdout === undefined ? "" : String(failed.stdout),
-      stderr: failed.stderr === undefined ? "" : String(failed.stderr),
-    };
-  }
+// Every git call here is bounded and killed on the deadline (see git.ts).
+function runGit(cwd: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs = GIT_TIMEOUT_MS): RunResult {
+  const result = gitSync(cwd, args, { env, timeoutMs, maxBuffer: COMMIT_MAX });
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
 function gitMessage(result: RunResult): string {
@@ -159,9 +148,9 @@ function firstCommit(root: string, env: NodeJS.ProcessEnv): void {
     }
   }
 
-  const added = runGit(root, ["add", ".gitignore"], env);
+  const added = runGit(root, ["add", ".gitignore"], env, WRITE_TIMEOUT_MS);
   if (added.status !== 0) throw new ProjectsError(400, gitMessage(added));
-  const committed = runGit(root, ["commit", "-m", "Initial commit"], env);
+  const committed = runGit(root, ["commit", "-m", "Initial commit"], env, WRITE_TIMEOUT_MS);
   if (committed.status !== 0) throw new ProjectsError(400, gitMessage(committed));
 }
 
@@ -177,7 +166,7 @@ function ensureForemanIgnored(root: string, env: NodeJS.ProcessEnv): void {
 }
 
 function gitInit(root: string, env: NodeJS.ProcessEnv): void {
-  const result = runGit(root, ["init", "-b", "main"], env);
+  const result = runGit(root, ["init", "-b", "main"], env, WRITE_TIMEOUT_MS);
   if (result.status !== 0) throw new ProjectsError(400, gitMessage(result));
 }
 

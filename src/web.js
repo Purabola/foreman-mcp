@@ -115,6 +115,95 @@ function logPath(home = os.homedir()) {
   return path.join(home, ".foreman", "web.log");
 }
 
+// ── which node the login item runs ──
+
+// launchd must run a node that survives a Homebrew upgrade: process.execPath is
+// the versioned Cellar path (/opt/homebrew/Cellar/node/<ver>/bin/node), which
+// `brew upgrade node` deletes, and the login item then fails on every reboot.
+// Prefer the stable symlink a PATH install leaves behind, then the login shell's
+// node, and only then the interpreter that is running this command.
+const NODE_CANDIDATES = ["/opt/homebrew/bin/node", "/usr/local/bin/node"];
+
+function runsNode(file) {
+  try {
+    return spawnSync(file, ["-e", "0"], { stdio: "ignore", timeout: 5_000 }).status === 0;
+  } catch {
+    return false;
+  }
+}
+
+// `command -v node` from a login shell: it sees the same PATH the user's
+// terminal does, which the launch daemon's environment would not.
+function shellNodePath(shell = process.env.SHELL || "/bin/zsh") {
+  try {
+    const result = spawnSync(shell, ["-lc", "command -v node"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5_000,
+    });
+    if (result.status !== 0) return "";
+    const lines = String(result.stdout ?? "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && path.isAbsolute(line));
+    return lines[lines.length - 1] ?? "";
+  } catch {
+    return "";
+  }
+}
+
+// Pure enough to test: fs, the "it runs" check and the shell lookup are injected.
+export function stableNodePath(options = {}) {
+  const exists = options.exists ?? ((file) => fs.existsSync(file));
+  const runs = options.runs ?? runsNode;
+  const fromShell = options.fromShell ?? shellNodePath;
+  const fallback = options.fallback ?? process.execPath;
+  for (const candidate of NODE_CANDIDATES) {
+    if (exists(candidate) && runs(candidate)) return candidate;
+  }
+  const shellNode = fromShell();
+  if (shellNode && exists(shellNode) && runs(shellNode)) return shellNode;
+  return fallback;
+}
+
+// ── the macOS privacy note in the log ──
+
+const BLOCKED_MARK = "macOS blocked access to";
+
+// The newest "macOS blocked access" line in a log text, or null. The server only
+// writes one per folder, so the last line is the most recent folder it hit.
+export function blockedAccessLine(text) {
+  const lines = String(text ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.includes(BLOCKED_MARK));
+  return lines.length > 0 ? lines[lines.length - 1] : null;
+}
+
+// The end of a log file: enough for the last startup, without reading a huge one.
+function logTail(file, maxBytes = 128 * 1024) {
+  let fd = null;
+  try {
+    fd = fs.openSync(file, "r");
+    const { size } = fs.fstatSync(fd);
+    const start = Math.max(0, size - maxBytes);
+    const buffer = Buffer.alloc(size - start);
+    if (buffer.length === 0) return "";
+    fs.readSync(fd, buffer, 0, buffer.length, start);
+    return buffer.toString("utf8");
+  } catch {
+    return "";
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* already closed */
+      }
+    }
+  }
+}
+
 function launchctl(args, ignoreFailure) {
   const result = spawnSync("launchctl", args, { stdio: ignoreFailure ? "ignore" : "pipe", encoding: "utf8" });
   if (result.error) {
@@ -137,14 +226,16 @@ function installLoginItem() {
   const file = plistPath(home);
   const logFile = logPath(home);
   const port = portFromEnv();
+  const nodePath = stableNodePath();
 
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   fs.writeFileSync(
     file,
-    buildPlist({ home, nodePath: process.execPath, scriptPath: SELF, workingDirectory: ROOT, port, logPath: logFile }),
+    buildPlist({ home, nodePath, scriptPath: SELF, workingDirectory: ROOT, port, logPath: logFile }),
   );
   log(`wrote ${file}`);
+  log(`the login item runs ${nodePath}`);
 
   // Replace an older registration, then register this plist. A missing or
   // stale job is normal, so its bootout failure is ignored.
@@ -177,7 +268,17 @@ async function loginItemStatus() {
 
   const port = portFromEnv();
   const url = `http://127.0.0.1:${port}/`;
-  console.log(`foreman web: server ${(await isServing(url)) ? `answers at ${url}` : `does not answer at ${url}`}`);
+  const serving = await isServing(url);
+  console.log(`foreman web: server ${serving ? `answers at ${url}` : `does not answer at ${url}`}`);
+  // The one failure that looks like "nothing happens": launchd started the
+  // server, macOS refused a project folder, and the server said so in the log.
+  if (!serving) {
+    const line = blockedAccessLine(logTail(logPath(home)));
+    if (line) {
+      console.log(`foreman web: ${logPath(home)} says:`);
+      console.log(line.startsWith("foreman web:") ? line : `foreman web: ${line}`);
+    }
+  }
 }
 
 // ── is the app already built? ──
