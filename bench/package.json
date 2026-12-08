@@ -1,0 +1,9 @@
+{
+  "name": "foreman-bench",
+  "private": true,
+  "type": "module",
+  "description": "Benchmark harness: foreman vs plain Claude Code. See docs/benchmark.md.",
+  "devDependencies": {
+    "playwright": "^1.65.2"
+  }
+}
