@@ -11,9 +11,13 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as ops from "../../src/ops.js";
-import type { Action, OkResult, ServerEvent } from "../shared/types.ts";
+import type { Action, AddProjectRequest, OkResult, ServerEvent } from "../shared/types.ts";
 import { createOpusManager } from "./opus.ts";
 import type { OpusProvider } from "./opus-stub.ts";
+import { createProjects } from "./projects.ts";
+import { ProjectsError } from "./projects.ts";
+import { createServiceManager } from "./services.ts";
+import type { ServiceProvider } from "./services.ts";
 import { createStore } from "./store.ts";
 import type { ActionQuery, Store } from "./store.ts";
 
@@ -45,6 +49,8 @@ const MIME: Record<string, string> = {
 
 const BUILD_HINT = "The foreman dashboard is not built yet.\n\nBuild the app with `cd web && npm run build`, then reload this page.\n";
 
+const ACTIVE_BUILDERS = new Set(["running", "starting", "queued"]);
+
 // Artifacts are the images a builder says it produced (done.json). Only these
 // may be read through /api/artifact: they are the one way into the file system.
 const ARTIFACT_TYPES = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
@@ -53,6 +59,7 @@ export interface ServerOptions {
   port?: number;
   home?: string;
   opus?: OpusProvider;
+  services?: ServiceProvider;
   watch?: boolean;
   dist?: string; // the built app; default web/dist (tests point it elsewhere)
 }
@@ -224,6 +231,22 @@ function requiredText(value: unknown, name: string): string {
   return value;
 }
 
+function parseAddProject(body: Record<string, unknown>): AddProjectRequest {
+  if (body.mode === "existing") {
+    const projectPath = requiredText(body.path, "path");
+    return body.init === true
+      ? { mode: "existing", path: projectPath, init: true }
+      : { mode: "existing", path: projectPath };
+  }
+  if (body.mode === "new") {
+    const name = requiredText(body.name, "name");
+    return typeof body.parent === "string" && body.parent.trim()
+      ? { mode: "new", parent: body.parent, name }
+      : { mode: "new", name };
+  }
+  throw new HttpError(400, 'mode must be "existing" or "new"');
+}
+
 function parseActionsQuery(params: URLSearchParams): ActionQuery {
   const query: ActionQuery = {};
   const project = params.get("project");
@@ -259,8 +282,10 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
       home: options.home,
       projectRoot: (project) => storeRef?.snapshot().projects.find((p) => p.key === project)?.root ?? null,
     });
-  const store = createStore({ home: options.home, opus, watch: options.watch });
+  const services: ServiceProvider = options.services ?? createServiceManager();
+  const store = createStore({ home: options.home, opus, services, watch: options.watch });
   storeRef = store;
+  const projects = createProjects({ home: options.home });
   const dist = path.resolve(options.dist ?? DIST);
   const sockets = new Set<ServerResponse>();
   let port = options.port ?? DEFAULT_PORT;
@@ -449,6 +474,44 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
       return;
     }
 
+    if (area === "projects" && parts.length === 2) {
+      if (method !== "POST") throw new HttpError(405, `method ${method} not allowed`);
+      assertPost(req);
+      const body = await readJson(req);
+      const request = parseAddProject(body);
+      const entry = (() => {
+        try {
+          return projects.add(request);
+        } catch (error) {
+          if (error instanceof ProjectsError) throw new HttpError(error.status, error.message);
+          throw error;
+        }
+      })();
+      store.refresh();
+      const project = store.snapshot().projects.find((item) => item.root === entry.root);
+      if (!project) throw new HttpError(500, "the project was registered but did not appear in the snapshot");
+      sendJson(res, 200, project);
+      return;
+    }
+
+    if (area === "projects" && id) {
+      if (method !== "DELETE" || parts.length !== 3) throw new HttpError(404, "not found");
+      const busy = store
+        .snapshot()
+        .builders.some((builder) => builder.project === id && ACTIVE_BUILDERS.has(builder.state));
+      if (busy) throw new HttpError(400, "project has running builders; stop them before forgetting it");
+      const removed = projects.remove(id);
+      store.refresh();
+      const result: OkResult = {
+        ok: true,
+        message: removed
+          ? `Removed ${path.basename(removed.root)} from the registry.`
+          : "The project was not registered.",
+      };
+      sendJson(res, 200, result);
+      return;
+    }
+
     if (area === "tasks" && id) {
       if (method === "GET" && !action && parts.length === 3) {
         const detail = store.detail(id);
@@ -580,12 +643,23 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
   const address = server.address();
   if (address && typeof address === "object") port = (address as AddressInfo).port;
 
+  // Only now that the dashboard is listening: starting the OpenCode service can
+  // take a moment and must not run for a port that was rejected above.
+  void services.start().catch(() => {
+    /* the dashboard still works while the service is unavailable */
+  });
+
   return {
     url: `http://127.0.0.1:${port}`,
     port,
     store,
     close(): Promise<void> {
       store.close();
+      try {
+        services.close();
+      } catch {
+        /* already closed */
+      }
       // The manager owns child processes; give it a chance to stop them.
       const maybeClose = (opus as { close?: () => Promise<void> }).close;
       const opusClosed = typeof maybeClose === "function" ? maybeClose.call(opus) : Promise.resolve();

@@ -11,6 +11,9 @@ declare module "*/src/core.js" {
   /** The foreman home, `FOREMAN_HOME` or ~/.foreman. Fixed at import time. */
   export const HOME: string;
 
+  /** The OpenCode CLI to run now: FOREMAN_OPENCODE, else the newest desktop install. Empty when absent. */
+  export function opencodePath(): string;
+
   /** Run git in `cwd` with `args` and return its trimmed stdout. Throws on a non-zero exit. */
   export function git(cwd: string, ...args: string[]): string;
 
