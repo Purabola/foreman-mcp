@@ -21,12 +21,23 @@ export function isTurnRunning(opus: OpusState | undefined): boolean {
   return opus !== undefined && RUNNING_PHASES.has(opus.phase);
 }
 
-/** The pane only shows Opus's own work: Opus and you, never builder rows. */
-export function conversationActions(actions: Action[]): Action[] {
-  return actions.filter(
-    (action) =>
-      (action.actor === "opus" || action.actor === "you") && action.kind !== "permission",
-  );
+/** Ids of actions the server's own Opus sessions produced. */
+const OPUS_SESSION_PREFIX = "opus:";
+
+/**
+ * The pane shows Opus's own work and your messages, never builder rows. Opus
+ * rows are kept only when they come from a session this server ran: those ids
+ * start with `opus:` (see parse/claude.ts). Rows parsed from the foreman log
+ * carry the same actor but are history from other sessions, so they stay out
+ * unless `includeForeign` asks for them.
+ */
+export function conversationActions(actions: Action[], includeForeign = false): Action[] {
+  return actions.filter((action) => {
+    if (action.kind === "permission") return false;
+    if (action.actor === "you") return true;
+    if (action.actor !== "opus") return false;
+    return includeForeign || action.id.startsWith(OPUS_SESSION_PREFIX);
+  });
 }
 
 /**

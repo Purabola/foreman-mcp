@@ -26,7 +26,7 @@ import { StatusDot } from "../../ui/StatusDot.tsx";
 import { Tag } from "../../ui/Tag.tsx";
 import type { TagTone } from "../../ui/Tag.tsx";
 import { IconMerge, IconStop } from "../../ui/icons.tsx";
-import { mergeActions, mergeQuestions } from "./lib.ts";
+import { mergeActions, mergeQuestions, openQuestionKey } from "./lib.ts";
 import { sampleSpecFor } from "./sample.ts";
 
 const EMPTY_ACTIONS: Action[] = [];
@@ -198,6 +198,19 @@ export function BuilderDetail({ taskId }: BuilderDetailProps) {
   }, [ticking]);
 
   const reload = () => setReloadToken((value) => value + 1);
+
+  // A question answered elsewhere (by Opus) leaves the open set through the
+  // store. Refetch the detail when that happens, so the Questions list shows
+  // the answer instead of a stale card.
+  const questionsRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (sample) return;
+    const signature = openQuestionKey(openQuestions);
+    const previous = questionsRef.current;
+    questionsRef.current = signature;
+    if (previous !== null && previous !== signature) reload();
+    // reload only bumps a token; it is stable enough for this effect.
+  }, [openQuestions, sample]);
 
   const run = async (label: string, action: () => Promise<{ message: string }>): Promise<void> => {
     setBusy(label);
@@ -662,6 +675,57 @@ function FilesBlock({ files }: { files: string[] }) {
   );
 }
 
+/** Extensions the server can serve as an image through GET /api/artifact. */
+const IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".gif", ".webp"] as const;
+
+export function isImageArtifact(path: string): boolean {
+  const lower = path.toLowerCase();
+  return IMAGE_EXTENSIONS.some((extension) => lower.endsWith(extension));
+}
+
+/** The server's artifact route: it returns the image, or 404. */
+export function artifactUrl(path: string): string {
+  return `/api/artifact?path=${encodeURIComponent(path)}`;
+}
+
+export function ArtifactItem({ path }: { path: string }) {
+  const [failed, setFailed] = useState(false);
+
+  if (!isImageArtifact(path)) {
+    return <li className="bd-artifact">{path}</li>;
+  }
+
+  if (failed) {
+    return (
+      <li className="bd-artifact bd-artifact-missing">
+        <span className="bd-artifact-path">{path}</span>
+        <span className="bd-artifact-note">not available</span>
+      </li>
+    );
+  }
+
+  return (
+    <li className="bd-artifact">
+      <a
+        className="bd-artifact-link"
+        href={artifactUrl(path)}
+        target="_blank"
+        rel="noreferrer"
+        title={`Open ${path} in a new tab`}
+      >
+        <img
+          className="bd-artifact-thumb"
+          src={artifactUrl(path)}
+          alt={path}
+          loading="lazy"
+          onError={() => setFailed(true)}
+        />
+      </a>
+      <span className="bd-artifact-path">{path}</span>
+    </li>
+  );
+}
+
 function ResultBlock({ builder }: { builder: Builder }) {
   return (
     <div className="bd-result-block">
@@ -689,13 +753,10 @@ function ResultBlock({ builder }: { builder: Builder }) {
           <p className="bd-block-text is-muted">None recorded.</p>
         ) : (
           <ul className="bd-artifacts">
-            {/* Paths only: the server has no GET /api/artifact endpoint yet.
-                When it lands, .png .jpg .jpeg .webp .gif paths can also render
-                as thumbnails via /api/artifact?path=<encoded path>. */}
+            {/* Images render as thumbnails from GET /api/artifact, which
+                returns the file or 404; every other path stays plain text. */}
             {builder.artifacts.map((artifact) => (
-              <li key={artifact} className="bd-artifact">
-                {artifact}
-              </li>
+              <ArtifactItem key={artifact} path={artifact} />
             ))}
           </ul>
         )}

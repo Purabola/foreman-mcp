@@ -7,6 +7,7 @@ import { Panel } from "../../ui/Panel.tsx";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { StatusDot } from "../../ui/StatusDot.tsx";
 import { Tag } from "../../ui/Tag.tsx";
+import type { TagTone } from "../../ui/Tag.tsx";
 import { Button } from "../../ui/Button.tsx";
 import { DiffFile } from "../../ui/DiffFile.tsx";
 import { sampleTaskDiffs } from "./sampleDiffs.ts";
@@ -21,6 +22,14 @@ const DOT_STATUS: Record<string, ActionStatus> = {
   running: "running",
   done: "ok",
   stopped: "waiting",
+  merged: "ok",
+};
+
+/** The same state as a word in a Tag, so the dot's colour is never the only cue. */
+const STATE_TAG: Record<string, TagTone> = {
+  running: "accent",
+  done: "ok",
+  stopped: "warn",
   merged: "ok",
 };
 
@@ -181,6 +190,7 @@ function TaskRow({
       >
         <span className="diffs-task-top">
           <StatusDot status={dot} label={builder.state} />
+          <Tag tone={STATE_TAG[builder.state] ?? "neutral"}>{builder.state}</Tag>
           <span className="diffs-task-id">{builder.id}</span>
           {totals !== null && (
             <span className="diffs-task-counts">
