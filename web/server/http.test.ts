@@ -8,7 +8,9 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import type { Action, Snapshot, TaskDetail } from "../shared/types.ts";
+import type { Action, OpusSessionInfo, Snapshot, TaskDetail } from "../shared/types.ts";
+import type { OpusProvider } from "./opus-stub.ts";
+import { zeroOpusUsage } from "./opus-stub.ts";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-test-"));
 process.env.FOREMAN_HOME = home;
@@ -55,7 +57,28 @@ fs.writeFileSync(
   JSON.stringify({ t: new Date(Date.now() - 50_000).toISOString(), from: "OPUS", to: "thttp", kind: "spec", text: "HTTP task\nDo it" }) + "\n",
 );
 
-const server = await createServer({ port: 0, home, watch: false });
+// A quiet provider: this file tests the HTTP surface, and no Claude Code
+// process may ever start from a test.
+const sent: string[] = [];
+
+function fakeOpus(): OpusProvider {
+  return {
+    states: () => [],
+    permissions: () => [],
+    usage: zeroOpusUsage,
+    sessions: (): OpusSessionInfo[] => [],
+    send: async (project, text) => {
+      sent.push(`${project}:${text}`);
+      return "Sent to Opus.";
+    },
+    newSession: async () => "New session.",
+    interrupt: async () => "Interrupted.",
+    resolvePermission: async () => "Allowed.",
+    subscribe: () => () => {},
+  };
+}
+
+const server = await createServer({ port: 0, home, watch: false, opus: fakeOpus() });
 const key = C.projectKey(root);
 
 after(async () => {
@@ -180,18 +203,26 @@ test("an unknown task is a 400 with a message", async () => {
   assert.match(body.error, /unknown task/);
 });
 
-test("Opus endpoints answer 501 until the provider exists", async () => {
+test("Opus endpoints reach the provider through the real API", async () => {
   const res = await fetch(`${server.url}/api/opus/${key}/message`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ text: "hello" }),
   });
-  assert.equal(res.status, 501);
-  assert.deepEqual(await res.json(), { error: "Opus is not built yet" });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true, message: "Sent to Opus." });
+  assert.deepEqual(sent, [`${key}:hello`]);
 
   const sessions = await fetch(`${server.url}/api/opus/${key}/sessions`);
   assert.equal(sessions.status, 200);
   assert.deepEqual(await sessions.json(), []);
+
+  const unknown = await fetch(`${server.url}/api/permissions/nope`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ allow: true }),
+  });
+  assert.equal(unknown.status, 200);
 });
 
 test("GET /api/tasks/:id returns the detail, unknown ids 404", async () => {

@@ -1,0 +1,598 @@
+// Turn Claude Code's stream-json output into Action rows, tokens and
+// rate-limit data for the Opus pane.
+//
+// Pure: it takes the text of one Opus session file plus the project and
+// session it belongs to, and returns data. No file reads, no process.
+// The shapes come from docs/opus-headless.md and from a recorded stream:
+// `system/init`, `assistant`, `user` (tool results), `stream_event`,
+// `rate_limit_event` and `result`.
+//
+// A session file is the raw stream lines, each stamped with `t` (epoch ms) by
+// the manager, plus an `assistant` line's `tStart` (when its message_start
+// arrived) so generation time survives a restart.
+import type {
+  Action,
+  ActionKind,
+  OpusPhase,
+  ProjectKey,
+  RateWindow,
+  Tokens,
+} from "../../shared/types.ts";
+
+export interface ClaudeParseOptions {
+  project: ProjectKey;
+  session: string;
+  // Time for a line without its own `t`: the manager stamps every line.
+  atFor?: (index: number) => number;
+}
+
+export interface RateWindows {
+  fiveHour?: RateWindow;
+  sevenDay?: RateWindow;
+}
+
+export interface ClaudeParse {
+  actions: Action[];            // oldest first
+  tokens: Tokens;               // summed over assistant messages
+  samples: { at: number; tokens: Tokens }[]; // one per assistant message
+  costs: { at: number; costUsd: number }[];  // one per result line
+  costUsd: number;              // sum of result.total_cost_usd (an estimate)
+  modelMs: number;              // assistant generation time, from tStart to t
+  contextTokens: number | null; // input size of the last model call
+  lastText: string;             // text of the last assistant message
+  stoppedWithQuestion: boolean; // the last message ends with "?"
+  failed: boolean;
+  lastError: string | null;
+  sessionId: string | null;
+  model: string | null;
+  firstMessage: string;         // first user message, for the session list
+  userMessages: number;
+  rateLimit: RateWindows | null;
+  lastAt: number | null;
+}
+
+export type ToolPhase = "tool" | "waiting_builders" | "reviewing" | "merging";
+
+const TITLE_MAX = 160;
+const TOOL_TITLE_MAX = 120;
+const OUTPUT_TAIL_LINES = 40; // tool output, per the Action contract
+const FIRST_MESSAGE_MAX = 80;
+
+const FOREMAN_PREFIX = /^mcp__foreman__/i;
+
+// Foreman MCP tools and the Action kind each one means. Everything else
+// starts as a generic tool.
+const FOREMAN_KINDS: Record<string, ActionKind> = {
+  wait_any: "tool",
+  result: "review",
+  diff: "review",
+  merge: "merge",
+  delegate: "spec",
+  delegate_batch: "spec",
+  answer: "answer",
+  reply: "reply",
+  note: "note",
+  stop: "stop",
+  discard: "discard",
+};
+
+type Rec = Record<string, unknown>;
+
+function isRec(v: unknown): v is Rec {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function str(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+function num(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : 0;
+}
+
+function toMs(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v) {
+    const n = Date.parse(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function clip(s: string, max: number): string {
+  const flat = s.replace(/\s+$/, "");
+  return flat.length > max ? flat.slice(0, Math.max(0, max - 1)) + "…" : flat;
+}
+
+// Action.title is one line by contract.
+function firstLine(s: string, max = TITLE_MAX): string {
+  for (const line of s.split("\n")) {
+    const t = line.trim();
+    if (t) return clip(t, max);
+  }
+  return "";
+}
+
+function restOf(s: string): string | undefined {
+  const lines = s.split("\n");
+  const i = lines.findIndex((l) => l.trim());
+  if (i < 0) return undefined;
+  const rest = lines.slice(i + 1).join("\n").trim();
+  return rest ? rest : undefined;
+}
+
+// The informative end of a tool result, never more than 40 lines.
+function tailLines(s: string, n = OUTPUT_TAIL_LINES): string {
+  const lines = s.replace(/\n$/, "").split("\n");
+  return lines.slice(-n).join("\n");
+}
+
+// "mcp__foreman__wait_any" -> "wait_any"; any other tool keeps its name.
+function bareName(tool: string): string {
+  return tool.replace(FOREMAN_PREFIX, "");
+}
+
+function isForemanTool(tool: string): boolean {
+  return FOREMAN_PREFIX.test(tool);
+}
+
+function pathOf(input: Rec): string {
+  return str(input.file_path) || str(input.path);
+}
+
+// The task ids a foreman tool call names, flattened.
+function taskIdsOf(input: Rec): string[] {
+  const ids: string[] = [];
+  const one = str(input.task_id) || str(input.task);
+  if (one) ids.push(one);
+  const list = input.task_ids ?? input.tasks;
+  if (Array.isArray(list)) {
+    for (const item of list) {
+      if (typeof item === "string") ids.push(item);
+      else if (isRec(item) && str(item.id)) ids.push(str(item.id));
+    }
+  }
+  return ids;
+}
+
+function shortInput(input: Rec): string {
+  for (const key of ["command", "description", "query", "pattern", "prompt", "text", "title", "name"]) {
+    const v = input[key];
+    if (typeof v === "string" && v.trim()) return clip(v.trim().split("\n")[0].trim(), TOOL_TITLE_MAX);
+  }
+  for (const v of Object.values(input)) {
+    if (typeof v === "string" && v.trim()) return clip(v.trim().split("\n")[0].trim(), TOOL_TITLE_MAX);
+    if (typeof v === "number") return String(v);
+  }
+  return "";
+}
+
+interface ToolBits {
+  kind: ActionKind;
+  title: string;
+}
+
+// Tool name and input -> the Action kind and its one-line title.
+function classifyTool(tool: string, input: Rec): ToolBits {
+  const foreman = isForemanTool(tool);
+  const name = foreman ? bareName(tool) : tool;
+  const lower = name.toLowerCase();
+  const tasks = taskIdsOf(input);
+
+  if (foreman) {
+    const kind = FOREMAN_KINDS[lower] ?? "tool";
+    let title: string;
+    switch (lower) {
+      case "wait_any":
+        title = "waiting for builders";
+        break;
+      case "result":
+      case "diff":
+        title = tasks.length ? `review ${tasks[0]}` : "review";
+        break;
+      case "merge":
+        title = tasks.length ? `merge ${tasks.join(", ")}` : "merge";
+        break;
+      case "delegate":
+      case "delegate_batch": {
+        const n = Math.max(tasks.length, Array.isArray(input.tasks) ? input.tasks.length : 0, 1);
+        title = `delegate ${n} task${n === 1 ? "" : "s"}`;
+        break;
+      }
+      case "answer":
+      case "reply":
+      case "note":
+      case "stop":
+      case "discard":
+        title = tasks.length ? `${lower} ${tasks[0]}` : lower;
+        break;
+      default: {
+        const extra = shortInput(input);
+        title = clip(extra ? `${name} ${extra}` : name, TOOL_TITLE_MAX);
+      }
+    }
+    // wait_any and review carry no task of their own; the rest name theirs.
+    return { kind, title };
+  }
+
+  switch (lower) {
+    case "bash":
+    case "bashoutput":
+    case "killshell": {
+      const command = str(input.command);
+      return { kind: "command", title: command ? firstLine(command) : name };
+    }
+    case "read":
+      return { kind: "read", title: pathOf(input) || name };
+    case "grep":
+    case "glob": {
+      const pattern = str(input.pattern);
+      const where = pathOf(input);
+      const target = pattern && where ? `${pattern} in ${where}` : pattern || where;
+      return { kind: "search", title: clip(target || name, TITLE_MAX) };
+    }
+    case "websearch":
+      return { kind: "web", title: clip(str(input.query) || name, TITLE_MAX) };
+    case "webfetch":
+      return { kind: "web", title: clip(str(input.url) || name, TITLE_MAX) };
+    default: {
+      const extra = shortInput(input);
+      return { kind: "tool", title: clip(extra ? `${name} ${extra}` : name, TOOL_TITLE_MAX) };
+    }
+  }
+}
+
+// The phase an Opus session is in while this tool runs.
+export function phaseFor(toolName: string): ToolPhase {
+  const name = bareName(toolName).toLowerCase();
+  if (name === "wait_any") return "waiting_builders";
+  if (name === "result" || name === "diff") return "reviewing";
+  if (name === "merge") return "merging";
+  return "tool";
+}
+
+export interface StreamEventInfo {
+  kind: "start" | "stop" | "delta";
+  text?: string;
+}
+
+// A `stream_event` line, reduced to what streaming needs: when the model
+// starts a message, a text delta, and the end of the message.
+export function streamEventInfo(line: unknown): StreamEventInfo | null {
+  if (!isRec(line) || line.type !== "stream_event") return null;
+  const event = isRec(line.event) ? line.event : null;
+  if (!event) return null;
+  switch (event.type) {
+    case "message_start":
+      return { kind: "start" };
+    case "message_stop":
+      return { kind: "stop" };
+    case "content_block_delta": {
+      const delta = isRec(event.delta) ? event.delta : null;
+      if (!delta || delta.type !== "text_delta") return null;
+      const text = str(delta.text);
+      return text ? { kind: "delta", text } : null;
+    }
+    default:
+      return null;
+  }
+}
+
+// The text inside a tool_result block: a string or an array of text blocks.
+function resultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (typeof block === "string") parts.push(block);
+    else if (isRec(block) && block.type === "text") parts.push(str(block.text));
+  }
+  return parts.join("\n");
+}
+
+export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudeParse {
+  const atFor = options.atFor ?? ((): number => Date.now());
+  const prefix = `opus:${options.session}:`;
+
+  const tokens: Tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
+  const samples: { at: number; tokens: Tokens }[] = [];
+  const costs: { at: number; costUsd: number }[] = [];
+  const byId = new Map<string, Action>();
+  const order: string[] = [];
+  const toolActions = new Map<string, string>(); // tool_use id -> Action id
+  const counted = new Set<string>();             // assistant message ids already in tokens
+
+  let costUsd = 0;
+  let modelMs = 0;
+  let contextTokens: number | null = null;
+  let lastText = "";
+  let failed = false;
+  let lastError: string | null = null;
+  let sessionId: string | null = null;
+  let model: string | null = null;
+  let firstMessage = "";
+  let userMessages = 0;
+  let rateLimit: RateWindows | null = null;
+  let lastAt: number | null = null;
+  let messageStart: number | null = null;
+
+  // One Action per id: the same tool call and the same block arrive again as
+  // they change. The first timestamp wins, the last content wins.
+  const put = (action: Action): void => {
+    const prev = byId.get(action.id);
+    if (prev) {
+      byId.set(action.id, { ...action, at: prev.at });
+      return;
+    }
+    byId.set(action.id, action);
+    order.push(action.id);
+  };
+
+  const lines = raw.split("\n");
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index].trim();
+    if (!line) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue; // not a stream line (a CLI warning, a half-written line)
+    }
+    if (!isRec(parsed)) continue;
+
+    const at =
+      toMs(parsed.t) ?? toMs(parsed.timestamp) ?? toMs(parsed.created_at) ?? atFor(index);
+    if (lastAt === null || at > lastAt) lastAt = at;
+
+    const type = str(parsed.type);
+
+    if (type === "system") {
+      if (parsed.subtype === "init") {
+        if (str(parsed.session_id)) sessionId = str(parsed.session_id);
+        if (str(parsed.model)) model = str(parsed.model);
+      }
+      continue;
+    }
+
+    if (type === "assistant") {
+      const message = isRec(parsed.message) ? parsed.message : {};
+      const messageId = str(message.id) || str(parsed.uuid) || `msg:${index}`;
+      const usage = isRec(message.usage) ? message.usage : {};
+      const usageIn = num(usage.input_tokens);
+      const usageOut = num(usage.output_tokens);
+      const cacheRead = num(usage.cache_read_input_tokens);
+      const cacheWrite = num(usage.cache_creation_input_tokens);
+      if (!counted.has(messageId)) {
+        counted.add(messageId);
+        tokens.input += usageIn;
+        tokens.output += usageOut;
+        tokens.cacheRead += cacheRead;
+        tokens.cacheWrite += cacheWrite;
+        samples.push({ at, tokens: { input: usageIn, output: usageOut, reasoning: 0, cacheRead, cacheWrite } });
+        contextTokens = usageIn + cacheRead + cacheWrite;
+      }
+      if (str(message.model)) model = str(message.model);
+      const start = toMs(parsed.tStart) ?? messageStart;
+      if (start !== null && at > start) modelMs += Math.min(at - start, 120_000);
+
+      const content = Array.isArray(message.content) ? message.content : [];
+      const texts: string[] = [];
+      for (let blockIndex = 0; blockIndex < content.length; blockIndex++) {
+        const block = content[blockIndex];
+        if (!isRec(block)) continue;
+        const blockType = str(block.type);
+        const blockId = str(block.id) || `${messageId}:${blockIndex}`;
+        const id = `${prefix}${blockId}`;
+
+        if (blockType === "text") {
+          const text = str(block.text);
+          if (!text.trim()) continue;
+          texts.push(text);
+          const action: Action = {
+            id,
+            at,
+            project: options.project,
+            actor: "opus",
+            kind: "message",
+            title: firstLine(text),
+            status: "ok",
+          };
+          const output = restOf(text);
+          if (output) action.output = output;
+          put(action);
+          continue;
+        }
+
+        if (blockType === "thinking") {
+          const text = str(block.thinking) || str(block.text);
+          if (!text.trim()) continue;
+          const action: Action = {
+            id,
+            at,
+            project: options.project,
+            actor: "opus",
+            kind: "thinking",
+            title: firstLine(text) || "thinking",
+            status: "ok",
+          };
+          const output = restOf(text);
+          if (output) action.output = output;
+          put(action);
+          continue;
+        }
+
+        if (blockType === "tool_use") {
+          const tool = str(block.name);
+          if (!tool) continue;
+          const input = isRec(block.input) ? block.input : {};
+          const bits = classifyTool(tool, input);
+          const action: Action = {
+            id,
+            at,
+            project: options.project,
+            actor: "opus",
+            kind: bits.kind,
+            title: bits.title,
+            status: "running",
+          };
+          const task = taskIdsOf(input)[0];
+          if (task) action.task = task;
+          const toolUseId = str(block.id);
+          if (toolUseId) toolActions.set(toolUseId, id);
+          put(action);
+        }
+      }
+      // The last assistant message of a turn is what the turn ends with.
+      lastText = texts.join("\n\n");
+      continue;
+    }
+
+    if (type === "user") {
+      const message = isRec(parsed.message) ? parsed.message : {};
+      const content = message.content;
+      // A plain-text user line is the manager's own record of what you sent.
+      if (typeof content === "string") {
+        const text = content;
+        if (!text.trim()) continue;
+        userMessages += 1;
+        if (!firstMessage) firstMessage = clip(firstLine(text, FIRST_MESSAGE_MAX), FIRST_MESSAGE_MAX);
+        const action: Action = {
+          id: `${prefix}user:${userMessages}`,
+          at,
+          project: options.project,
+          actor: "you",
+          kind: "message",
+          title: firstLine(text),
+          status: "ok",
+        };
+        const output = restOf(text);
+        if (output) action.output = output;
+        put(action);
+        continue;
+      }
+      // An array of text blocks is the CLI echoing the prompt; already above.
+      for (const block of Array.isArray(content) ? content : []) {
+        if (!isRec(block) || block.type !== "tool_result") continue;
+        const toolUseId = str(block.tool_use_id);
+        const actionId = toolActions.get(toolUseId);
+        if (!actionId) continue;
+        const prev = byId.get(actionId);
+        if (!prev) continue;
+        const next: Action = {
+          ...prev,
+          status: block.is_error === true ? "error" : "ok",
+        };
+        const text = resultText(block.content);
+        if (text.trim()) next.output = tailLines(text);
+        if (at > prev.at) next.durationMs = at - prev.at;
+        byId.set(actionId, next);
+      }
+      continue;
+    }
+
+    if (type === "stream_event") {
+      const info = streamEventInfo(parsed);
+      if (info?.kind === "start") messageStart = at;
+      if (info?.kind === "stop") messageStart = null;
+      continue;
+    }
+
+    if (type === "rate_limit_event") {
+      const limit = isRec(parsed.rate_limit_info) ? parsed.rate_limit_info : null;
+      const windows = limit && isRec(limit.unifiedWindows) ? limit.unifiedWindows : null;
+      if (!windows) continue;
+      const five = isRec(windows.five_hour) ? windows.five_hour : null;
+      const seven = isRec(windows.seven_day) ? windows.seven_day : null;
+      const next: RateWindows = {};
+      if (five) next.fiveHour = { utilization: num(five.utilization), resetsAt: num(five.resetsAt) * 1000 };
+      if (seven) next.sevenDay = { utilization: num(seven.utilization), resetsAt: num(seven.resetsAt) * 1000 };
+      if (next.fiveHour || next.sevenDay) rateLimit = next;
+      continue;
+    }
+
+    if (type === "result") {
+      costUsd += num(parsed.total_cost_usd);
+      costs.push({ at, costUsd: num(parsed.total_cost_usd) });
+      const text = str(parsed.result);
+      if (parsed.is_error === true || (str(parsed.subtype) && parsed.subtype !== "success")) {
+        failed = true;
+        lastError = firstLine(text) || firstLine(str(parsed.subtype)) || "the turn failed";
+        const action: Action = {
+          id: `${prefix}result:${index}`,
+          at,
+          project: options.project,
+          actor: "opus",
+          kind: "error",
+          title: lastError,
+          status: "error",
+        };
+        put(action);
+      }
+      continue;
+    }
+
+    if (type === "error") {
+      failed = true;
+      const err = isRec(parsed.error) ? parsed.error : {};
+      lastError = firstLine(str(err.message) || str(parsed.message)) || "the turn failed";
+      const action: Action = {
+        id: `${prefix}error:${index}`,
+        at,
+        project: options.project,
+        actor: "opus",
+        kind: "error",
+        title: lastError,
+        status: "error",
+      };
+      put(action);
+      continue;
+    }
+
+    if (type === "opus_permission") {
+      // Written by the manager when a permission request is answered, so the
+      // decision stays in the session history.
+      const tool = str(parsed.tool) || "tool";
+      const allow = parsed.allow === true;
+      put({
+        id: `${prefix}permission:${str(parsed.request_id) || index}`,
+        at,
+        project: options.project,
+        actor: "opus",
+        kind: "permission",
+        title: `${allow ? "allowed" : "denied"} ${tool}`,
+        status: allow ? "ok" : "error",
+      });
+    }
+  }
+
+  const actions = order
+    .map((id) => byId.get(id))
+    .filter((a): a is Action => a !== undefined)
+    .sort((a, b) => a.at - b.at);
+
+  return {
+    actions,
+    tokens,
+    samples,
+    costs,
+    costUsd,
+    modelMs,
+    contextTokens,
+    lastText,
+    stoppedWithQuestion: lastText.trim().endsWith("?"),
+    failed,
+    lastError,
+    sessionId,
+    model,
+    firstMessage,
+    userMessages,
+    rateLimit,
+    lastAt,
+  };
+}
+
+// The phase a turn leaves the session in: a question mark means Opus is
+// asking you something.
+export function phaseAfterTurn(lastText: string): OpusPhase {
+  return lastText.trim().endsWith("?") ? "asking_you" : "idle";
+}
