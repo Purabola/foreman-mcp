@@ -1,13 +1,18 @@
 #!/usr/bin/env node
-// Write the recorded fixture root that bench/test/collect.test.mjs runs on.
+// Write the recorded raw logs that bench/test/collect.test.mjs runs on.
 //
 //   node bench/fixtures/make-raw.mjs [--out <dir>]
+//
+// It owns runs/<runId>/raw/** for the four fixture runs and nothing else: the
+// rest of the fixture root (schedule.json, judge/, playtest/, runs/<id>/grade/)
+// is written by other harness parts and is left alone.
 //
 // Deterministic: no clock, no random. The shapes are copied from real files on
 // this machine (a Claude Code stream-json session in ~/.foreman/opus, subagent
 // transcripts in ~/.claude/projects/*/subagents, and foreman task folders in
-// ~/.foreman/tasks), shrunk to a few kilobytes each and scrubbed: paths say
-// /Users/bench and no personal text is kept.
+// ~/.foreman/tasks), with the token counts of a real run so the collected
+// metrics cost what a real run costs. Paths say /Users/bench and no personal
+// text is kept.
 //
 // Every run is built from a table below; the numbers the tests assert are the
 // sums of those tables (tokens per message, step counts, interval overlaps).
@@ -78,10 +83,21 @@ const RUNS = [
     turnEnds: [30, 40],
     tools: F1_TOOLS,
     tFirstInLine: false,
-    // per message i (1-based): input 2, output 40+3i, cacheRead 1000i,
-    // cacheWrite 300 when i is a multiple of 5
-    usage: (i) => ({ input: 2, output: 40 + 3 * i, cacheRead: 1000 * i, cacheWrite: i % 5 === 0 ? 300 : 0 }),
-    nudges: [{ at: 900_000, reason: "the visible smoke test was failing" }],
+    // Per message i (1-based), the shape of a real Opus session: the context
+    // grows from 25k to ~110k tokens, almost all of it read from cache, with a
+    // cache write for the new tokens of each call and one uncached block every
+    // eighth call. Summed over 40 calls: input 4,060, output 54,700,
+    // cache read 2,716,000, cache write 248,000.
+    usage: (i) => ({
+      input: 2 + (i % 8 === 0 ? 798 : 0),
+      output: 650 + 35 * i,
+      cacheRead: 25_000 + 2_200 * (i - 1),
+      cacheWrite: 5_900 + (i % 5 === 0 ? 1_500 : 0),
+    }),
+    // One builder step: a 120-token prompt, 1,200 output and 600 reasoning
+    // tokens, and a 20k context growing 1.1k a step.
+    builder: { input: 120, output: 1_200, reasoning: 600, cacheBase: 20_000, cacheStep: 1_100, cacheWrite: 0 },
+    nudges: [{ at: 815_000, reason: "two builders were still running" }],
     smokeChecks: [
       { at: 480_000, passed: false, durationMs: 9_100 },
       { at: 540_000, passed: true, durationMs: 8_700 },
@@ -94,15 +110,15 @@ const RUNS = [
     },
     // message index -> tool overrides that the smoke-test scan must see.
     overrides: {
-      10: { tool: "Bash", command: "npm test", output: "fail", resultAt: 270_000 },
-      20: { tool: "Bash", command: "npm test", output: "pass", resultAt: 700_000 },
-      23: { tool: "mcp__foreman__merge", taskId: "tmxfi1a2b", output: "pass", resultAt: 800_000 },
+      10: { tool: "Bash", command: "npm test", output: "fail" },
+      20: { tool: "Bash", command: "npm test", output: "pass" },
+      23: { tool: "mcp__foreman__merge", taskId: "tmxfi1a2b", output: "pass" },
     },
     apiRetries: 1,
     tasks: [
-      { id: "tmxfi1a2b", title: "engine: physics and rules", files: ["src/engine.ts"], steps: 8, startAt: 120_000, question: true, retries: 0, state: "merged" },
-      { id: "tmxfi1c3d", title: "render: court and shuttle", files: ["src/render.ts"], steps: 10, startAt: 200_000, question: false, retries: 0, state: "merged" },
-      { id: "tmxfi1e4f", title: "play: input, AI, sound", files: ["src/play.ts"], steps: 6, startAt: 300_000, question: false, retries: 0, state: "merged" },
+      { id: "tmxfi1a2b", title: "engine: physics and rules", files: ["src/engine.ts"], steps: 50, startAt: 120_000, question: true, retries: 0, state: "merged" },
+      { id: "tmxfi1c3d", title: "render: court and shuttle", files: ["src/render.ts"], steps: 58, startAt: 200_000, question: false, retries: 0, state: "merged" },
+      { id: "tmxfi1e4f", title: "play: input, AI, sound", files: ["src/play.ts"], steps: 44, startAt: 300_000, question: false, retries: 0, state: "merged" },
     ],
     transcripts: [],
     agents: {},
@@ -122,8 +138,14 @@ const RUNS = [
     turnEnds: [30],
     tools: C1_TOOLS,
     tFirstInLine: false,
-    // input 2, output 60+4i, cacheRead 2000i, cacheWrite 500 every 6th
-    usage: (i) => ({ input: 2, output: 60 + 4 * i, cacheRead: 2000 * i, cacheWrite: i % 6 === 0 ? 500 : 0 }),
+    // 30 calls, context 20k to ~100k. Sums: input 5,060, output 39,750,
+    // cache read 1,731,000, cache write 156,000.
+    usage: (i) => ({
+      input: 2 + (i % 6 === 0 ? 1_000 : 0),
+      output: 550 + 50 * i,
+      cacheRead: 20_000 + 2_600 * (i - 1),
+      cacheWrite: 5_000 + (i % 5 === 0 ? 1_000 : 0),
+    }),
     nudges: [],
     smokeChecks: [],
     rateFirst: { fiveHour: 0.40, sevenDay: 0.58 },
@@ -133,8 +155,8 @@ const RUNS = [
       after: { claude: { fiveHour: { pct: 45, resetsAt: 1_800_000_000_000 }, sevenDay: { pct: 60, resetsAt: 1_800_600_000_000 } }, go: null },
     },
     overrides: {
-      3: { tool: "Bash", command: "npm test", output: "fail", resultAt: 300_000 },
-      15: { tool: "Bash", command: "npm test", output: "pass", resultAt: 480_000 },
+      3: { tool: "Bash", command: "npm test", output: "fail" },
+      15: { tool: "Bash", command: "npm test", output: "pass" },
     },
     tasks: [],
     // Agent call at message index -> when it reported, one of them through a
@@ -145,11 +167,12 @@ const RUNS = [
       10: { endAt: 430_000, how: "result", transcript: "b0zz3kd7q", description: "play" },
       13: { endAt: 470_000, how: "notification", transcript: null, description: "tests" },
     },
-    // 10, 8 and 6 messages: 300/200/1500/100, 100/400/2000/50, 0/500/3000/0
+    // 44, 38 and 34 messages of 2 input, 2,100 output and 4,200 cache write,
+    // with the cache read growing 1.7k a message from 20k.
     transcripts: [
-      { name: "bmw4k2x9a", messages: 10, usage: { input: 300, output: 200, cacheRead: 1500, cacheWrite: 100 } },
-      { name: "bp1q8s7zz", messages: 8, usage: { input: 100, output: 400, cacheRead: 2000, cacheWrite: 50 } },
-      { name: "b0zz3kd7q", messages: 6, usage: { input: 0, output: 500, cacheRead: 3000, cacheWrite: 0 } },
+      { name: "bmw4k2x9a", messages: 44, input: 2, output: 2_100, cacheReadBase: 20_000, cacheReadStep: 1_700, cacheWrite: 4_200 },
+      { name: "bp1q8s7zz", messages: 38, input: 2, output: 2_100, cacheReadBase: 20_000, cacheReadStep: 1_700, cacheWrite: 4_200 },
+      { name: "b0zz3kd7q", messages: 34, input: 2, output: 2_100, cacheReadBase: 20_000, cacheReadStep: 1_700, cacheWrite: 4_200 },
     ],
     modelUsageAddsBuilders: true,
   },
@@ -167,8 +190,14 @@ const RUNS = [
     turnEnds: [32],
     tools: C2_TOOLS,
     tFirstInLine: false,
-    // input 2, output 55+3i, cacheRead 1500i, cacheWrite 400 every 8th
-    usage: (i) => ({ input: 2, output: 55 + 3 * i, cacheRead: 1500 * i, cacheWrite: i % 8 === 0 ? 400 : 0 }),
+    // The run that hit the cap: 32 calls. Sums: input 3,664, output 42,960,
+    // cache read 1,894,400, cache write 199,500.
+    usage: (i) => ({
+      input: 2 + (i % 8 === 0 ? 900 : 0),
+      output: 600 + 45 * i,
+      cacheRead: 22_000 + 2_400 * (i - 1),
+      cacheWrite: 6_000 + (i % 6 === 0 ? 1_500 : 0),
+    }),
     nudges: [],
     smokeChecks: [],
     rateFirst: { fiveHour: 0.45, sevenDay: 0.60 },
@@ -178,7 +207,7 @@ const RUNS = [
       after: { claude: { fiveHour: { pct: 51, resetsAt: 1_800_000_000_000 }, sevenDay: { pct: 61, resetsAt: 1_800_600_000_000 } }, go: null },
     },
     overrides: {
-      6: { tool: "Bash", command: "npm test", output: "pass", resultAt: 600_000 },
+      6: { tool: "Bash", command: "npm test", output: "pass" },
     },
     tasks: [],
     agents: {
@@ -187,9 +216,9 @@ const RUNS = [
       16: { endAt: 1_400_000, how: "result", transcript: "ce9j4h6xx", description: "play" },
     },
     transcripts: [
-      { name: "cq7r1m3pb", messages: 8, usage: { input: 200, output: 300, cacheRead: 1000, cacheWrite: 0 } },
-      { name: "cw2n5v8tt", messages: 6, usage: { input: 150, output: 250, cacheRead: 800, cacheWrite: 0 } },
-      { name: "ce9j4h6xx", messages: 5, usage: { input: 0, output: 400, cacheRead: 1200, cacheWrite: 0 } },
+      { name: "cq7r1m3pb", messages: 40, input: 2, output: 2_200, cacheReadBase: 20_000, cacheReadStep: 1_700, cacheWrite: 4_000 },
+      { name: "cw2n5v8tt", messages: 36, input: 2, output: 2_200, cacheReadBase: 20_000, cacheReadStep: 1_700, cacheWrite: 4_000 },
+      { name: "ce9j4h6xx", messages: 32, input: 2, output: 2_200, cacheReadBase: 20_000, cacheReadStep: 1_700, cacheWrite: 4_000 },
     ],
     modelUsageAddsBuilders: false,
   },
@@ -207,8 +236,16 @@ const RUNS = [
     turnEnds: [40],
     tools: F2_TOOLS,
     tFirstInLine: true,
-    // input 2, output 50+2i, cacheRead 900i+100, cacheWrite 250 every 4th
-    usage: (i) => ({ input: 2, output: 50 + 2 * i, cacheRead: 900 * i + 100, cacheWrite: i % 4 === 0 ? 250 : 0 }),
+    // 40 calls, context 28k to ~115k. Sums: input 8,064, output 58,360,
+    // cache read 2,836,000, cache write 246,000.
+    usage: (i) => ({
+      input: 2 + (i % 5 === 0 ? 998 : 0),
+      output: 680 + 38 * i,
+      cacheRead: 28_000 + 2_200 * (i - 1),
+      cacheWrite: 5_900 + (i % 4 === 0 ? 1_000 : 0),
+    }),
+    // This run's builders also report the tokens they wrote to the cache.
+    builder: { input: 120, output: 1_200, reasoning: 600, cacheBase: 20_000, cacheStep: 1_300, cacheWrite: 500 },
     nudges: [],
     smokeChecks: [],
     rateFirst: { fiveHour: 0.55, sevenDay: 0.62 },
@@ -218,20 +255,19 @@ const RUNS = [
       after: { claude: { fiveHour: { pct: 59, resetsAt: 1_800_000_000_000 }, sevenDay: { pct: 64, resetsAt: 1_800_600_000_000 } }, go: { rolling: { pct: 47, resetsAt: 1_800_010_000_000 }, weekly: { pct: 35, resetsAt: 1_800_600_000_000 } } },
     },
     overrides: {
-      32: { tool: "mcp__foreman__merge", taskId: "tmxfi2g8h", output: "pass", resultAt: 950_000 },
+      32: { tool: "mcp__foreman__merge", taskId: "tmxfi2g8h", output: "pass" },
     },
     tasks: [
-      { id: "tmxfi2a5b", title: "engine: physics and rules", files: ["src/engine.ts"], steps: 6, startAt: 60_000, question: false, retries: 0, state: "merged" },
-      { id: "tmxfi2c6d", title: "render: court and shuttle", files: ["src/render.ts"], steps: 7, startAt: 180_000, question: false, retries: 1, state: "merged" },
-      { id: "tmxfi2e7f", title: "play: input, AI, sound", files: ["src/play.ts"], steps: 5, startAt: 420_000, question: true, retries: 0, state: "merged" },
-      { id: "tmxfi2g8h", title: "tests: visible smoke", files: ["test/game.test.ts"], steps: 4, startAt: 480_000, question: false, retries: 0, state: "merged", passesTests: true },
+      { id: "tmxfi2a5b", title: "engine: physics and rules", files: ["src/engine.ts"], steps: 32, startAt: 60_000, question: false, retries: 0, state: "merged" },
+      { id: "tmxfi2c6d", title: "render: court and shuttle", files: ["src/render.ts"], steps: 40, startAt: 180_000, question: false, retries: 1, state: "merged" },
+      { id: "tmxfi2e7f", title: "play: input, AI, sound", files: ["src/play.ts"], steps: 28, startAt: 660_000, question: true, retries: 0, state: "merged" },
+      { id: "tmxfi2g8h", title: "tests: visible smoke", files: ["test/game.test.ts"], steps: 26, startAt: 480_000, question: false, retries: 0, state: "merged", passesTests: true },
     ],
     transcripts: [],
     agents: {},
     modelUsageAddsBuilders: false,
   },
 ];
-
 const STREAM_TEXT = [
   "Owning the court and the shuttle physics.",
   "Checking the service rules against GAME.md.",
@@ -279,14 +315,18 @@ const TOOL_RESULT = {
 
 const TEST_FAIL = "# tests 12\n# suites 0\n# pass 9\n# fail 3\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 5120\n";
 const TEST_PASS = "# tests 12\n# suites 0\n# pass 12\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 4210\n";
+// The builder runs the tests on every step, so its events file gets the short
+// summary to keep the fixture small.
+const TEST_FAIL_SHORT = "# pass 9\n# fail 3\n";
+const TEST_PASS_SHORT = "# pass 12\n# fail 0\n";
 
 function usageOf(run, i) {
   return run.usage(i);
 }
 
 function messageAt(run, i) {
-  const span = run.wallMs - 120_000;
-  return run.promptAt + 20_000 + Math.round((i - 1) * span / (run.messages - 1));
+  const span = run.wallMs - 140_000;
+  return run.promptAt + 40_000 + Math.round((i - 1) * span / (run.messages - 1));
 }
 
 // The orchestrator's stream.jsonl.
@@ -366,12 +406,12 @@ function streamLines(run) {
         type: "message_start",
         message: { id: msgId, type: "message", role: "assistant", model: "claude-opus-5-5", content: [], usage: { input_tokens: usage.input, output_tokens: 1 } },
       },
-    }, at - 2_500);
+    }, at - 21_000);
     add({
       type: "stream_event",
       session_id: sid,
       event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: text[0].text } },
-    }, at - 1_500);
+    }, at - 20_000);
     add({ type: "stream_event", session_id: sid, event: { type: "message_delta", delta: { stop_reason: endsTurn ? "end_turn" : "tool_use" } } }, at - 50);
     add({ type: "stream_event", session_id: sid, event: { type: "message_stop" } }, at);
 
@@ -398,15 +438,15 @@ function streamLines(run) {
       uuid: `a${String(i).padStart(7, "0")}-0000-4000-8000-0000000000${run.arm}`,
       timestamp: iso(at),
       request_id: `req_01Bench${String(i).padStart(4, "0")}`,
-      tStart: at - 2_500,
+      tStart: at - 21_000,
     };
-    if (run.tFirstInLine) line.tFirst = at - 2_000;
+    if (run.tFirstInLine) line.tFirst = at - 20_000;
     add(line, at);
 
     if (tool) {
       const override = run.overrides[i];
       const agent = run.agents[i];
-      const resultAt = override ? run.promptAt + override.resultAt : at + 2_000;
+      const resultAt = at + 2_000;
       const output = override?.output === "fail"
         ? TEST_FAIL
         : override?.output === "pass" && /^bash$|merge/i.test(tool.name)
@@ -501,20 +541,37 @@ function resultLine(run, cumulative, usageThisTurn) {
   };
 }
 
+// One subagent message's usage: the context it read, what it wrote, what it
+// generated. The read grows with the message index, as a real context does.
+function transcriptMessageUsage(spec, index) {
+  return {
+    input: spec.input,
+    output: spec.output,
+    cacheRead: spec.cacheReadBase + spec.cacheReadStep * index,
+    cacheWrite: spec.cacheWrite,
+  };
+}
+
 function totalTranscriptUsage(run) {
   const sum = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  for (const transcript of run.transcripts) {
-    for (const key of Object.keys(sum)) sum[key] += transcript.usage[key] * transcript.messages;
+  for (const spec of run.transcripts) {
+    for (let m = 0; m < spec.messages; m++) {
+      const usage = transcriptMessageUsage(spec, m);
+      for (const key of Object.keys(sum)) sum[key] += usage[key];
+    }
   }
   return sum;
 }
 
 // One builder's events.jsonl: the OpenCode `run --format json` stream, one
-// step_finish per model step carrying the step's tokens.
+// step_finish per model step carrying the step's tokens. A step is 12s: 9s of
+// generation (the text part's window, which is what the dashboard counts as
+// generation time), then the tool run.
 function taskEvents(task, run, runStart) {
   const rows = [];
   const session = `ses_bench_${task.id}`;
-  const stepMs = 45_000;
+  const tokens = run.builder;
+  const stepMs = 12_000;
   for (let step = 0; step < task.steps; step++) {
     const start = runStart + task.startAt + step * stepMs;
     const part = (extra) => ({
@@ -532,11 +589,11 @@ function taskEvents(task, run, runStart) {
       type: "text",
       timestamp: start + 900,
       sessionID: session,
-      part: part({ id: `prt_${task.id}_${step}_t`, type: "text", text: `step ${step + 1}: writing ${task.files[0]}`, time: { start, end: start + 2_000 } }),
+      part: part({ id: `prt_${task.id}_${step}_t`, type: "text", text: `step ${step + 1}: writing ${task.files[0]}`, time: { start, end: start + 9_000 } }),
     });
     rows.push({
       type: "tool_use",
-      timestamp: start + 2_500,
+      timestamp: start + 9_300,
       sessionID: session,
       part: part({
         id: `prt_${task.id}_${step}_u`,
@@ -545,22 +602,27 @@ function taskEvents(task, run, runStart) {
         state: {
           status: "completed",
           input: { command: "npm test" },
-          output: task.passesTests && step === task.steps - 1 ? TEST_PASS : TEST_FAIL,
-          time: { start: start + 2_500, end: start + 2_700 },
+          output: task.passesTests && step === task.steps - 1 ? TEST_PASS_SHORT : TEST_FAIL_SHORT,
+          time: { start: start + 9_300, end: start + 9_500 },
         },
       }),
     });
     rows.push({
       type: "step_finish",
-      timestamp: start + 3_000,
+      timestamp: start + 10_500,
       sessionID: session,
       part: part({
         id: `prt_${task.id}_${step}_f`,
         type: "step-finish",
         reason: "tool-calls",
         snapshot: "0000000000000000000000000000000000000000",
-        cost: 0.0009,
-        tokens: { input: 1000, output: 100, reasoning: 50, cache: { read: 2000, write: 0 } },
+        cost: (tokens.output + tokens.reasoning + tokens.input) * 0.6 / 1e6,
+        tokens: {
+          input: tokens.input,
+          output: tokens.output,
+          reasoning: tokens.reasoning,
+          cache: { read: tokens.cacheBase + tokens.cacheStep * step, write: tokens.cacheWrite },
+        },
       }),
     });
   }
@@ -591,11 +653,12 @@ function agentTranscript(run, agent, messageIndex) {
   for (let m = 0; m < spec.messages; m++) {
     const at = run.promptAt + 60_000 + m * 20_000;
     const msgId = `msg_${agent.transcript}${String(m).padStart(3, "0")}`;
+    const message = transcriptMessageUsage(spec, m);
     const usage = {
-      input_tokens: spec.usage.input,
-      cache_creation_input_tokens: spec.usage.cacheWrite,
-      cache_read_input_tokens: spec.usage.cacheRead,
-      output_tokens: spec.usage.output,
+      input_tokens: message.input,
+      cache_creation_input_tokens: message.cacheWrite,
+      cache_read_input_tokens: message.cacheRead,
+      output_tokens: message.output,
       output_tokens_details: { thinking_tokens: 0 },
       service_tier: "standard",
     };
@@ -738,7 +801,7 @@ function runJSON(run) {
 function taskFiles(run, task) {
   const dir = path.join(OUT, "runs", run.id, "raw", "foreman-tasks", task.id);
   const created = run.promptAt + task.startAt - 5_000;
-  const end = run.promptAt + task.startAt + task.steps * 45_000;
+  const end = run.promptAt + task.startAt + (task.steps - 1) * 12_000 + 10_500;
   write(path.join(dir, "meta.json"), json({
     id: task.id,
     title: task.title,
@@ -808,30 +871,13 @@ function runFiles(run) {
   }
 }
 
-function schedule() {
-  return json({
-    seed: 20261201,
-    pairs: [
-      {
-        id: "pair-01",
-        pilot: true,
-        order: ["F", "C"],
-        runs: { F: "20261201-100000-F-a1b2", C: "20261201-103000-C-c3d4" },
-      },
-      {
-        id: "pair-02",
-        pilot: false,
-        order: ["C", "F"],
-        runs: { C: "20261201-110000-C-e5f6", F: "20261201-113000-F-g7h8" },
-      },
-    ],
-  });
-}
-
-fs.rmSync(OUT, { recursive: true, force: true });
+// Only this file's own folders: runs/<id>/raw/** for the four ids below. The
+// rest of the fixture root (schedule.json, judge/, playtest/, runs/<id>/grade/)
+// belongs to other parts of the harness and must survive a regeneration.
 for (const run of RUNS) {
   run.promptAt = Date.parse(run.at);
+  const raw = path.join(OUT, "runs", run.id, "raw");
+  fs.rmSync(raw, { recursive: true, force: true });
   runFiles(run);
 }
-write(path.join(OUT, "schedule.json"), schedule());
-process.stdout.write(`wrote ${RUNS.length} fixture runs under ${OUT}\n`);
+process.stdout.write(`wrote ${RUNS.length} fixture runs of raw logs under ${OUT}/runs\n`);

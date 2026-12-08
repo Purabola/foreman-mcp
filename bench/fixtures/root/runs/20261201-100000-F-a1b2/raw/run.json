@@ -35,8 +35,8 @@
   "sessionId": "b1c2d3e4-0001-4a01-8a01-000000000001",
   "nudges": [
     {
-      "at": 1796120100000,
-      "reason": "the visible smoke test was failing"
+      "at": 1796120015000,
+      "reason": "two builders were still running"
     }
   ],
   "smokeChecks": [
