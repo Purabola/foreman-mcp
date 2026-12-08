@@ -32,12 +32,14 @@ export interface RateWindows {
 }
 
 // Context diagnostics for one session file. `used` and `startupTokens` are the
-// input size of model calls (input + cache read + cache write); the rest comes
-// from the `system` lines: init reports skills, MCP servers and tools, and
-// every compact_boundary is one compaction.
+// input size of model calls (input + cache read + cache write); `contextWindow`
+// is the model's real window as the result line reports it; the rest comes from
+// the `system` lines: init reports skills, MCP servers and tools, and every
+// compact_boundary is one compaction.
 export interface ClaudeContextParse {
   used: number | null;           // the last complete model call
   startupTokens: number | null;  // the first complete call of the current process
+  contextWindow: number | null;  // from result.modelUsage
   compactions: number;
   lastCompactAt: number | null;
   skills: string[];
@@ -342,6 +344,7 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
   const context: ClaudeContextParse = {
     used: null,
     startupTokens: null,
+    contextWindow: null,
     compactions: 0,
     lastCompactAt: null,
     skills: [],
@@ -574,6 +577,15 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
     if (type === "result") {
       costUsd += num(parsed.total_cost_usd);
       costs.push({ at, costUsd: num(parsed.total_cost_usd) });
+      // The result line names the real context window per model; the manager
+      // uses it instead of its own table.
+      const byModel = isRec(parsed.modelUsage) ? parsed.modelUsage : null;
+      if (byModel) {
+        const entries = Object.entries(byModel).filter((entry): entry is [string, Rec] => isRec(entry[1]));
+        const chosen = entries.find(([name]) => name === model) ?? entries[0];
+        const window = chosen ? num(chosen[1].contextWindow) : 0;
+        if (window > 0) context.contextWindow = window;
+      }
       // No complete assistant message in this turn (the CLI only sent partial
       // ones): the result line carries the turn's real usage. Keep `context`
       // the input size of that last call.

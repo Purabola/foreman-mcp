@@ -74,8 +74,15 @@ function claudeFixtureHome(settings: Record<string, unknown> = {}): string {
     fs.mkdirSync(path.join(claudeHome, ".claude", "skills", name), { recursive: true });
     fs.writeFileSync(path.join(claudeHome, ".claude", "skills", name, "SKILL.md"), `---\nname: ${name}\n---\n`);
   }
-  // The claude.ai account bundle is never turned off by name.
+  // The claude.ai account bundle is never turned off by name: its skills answer
+  // to their bare name, and its plugins to "<name>@synced".
   fs.mkdirSync(path.join(claudeHome, ".claude", "skills", "synced", "account", "morning"), { recursive: true });
+  const syncedPlugin = path.join(claudeHome, ".claude", "plugins", "synced", "account", "engineering");
+  fs.mkdirSync(path.join(syncedPlugin, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(
+    path.join(syncedPlugin, ".claude-plugin", "plugin.json"),
+    JSON.stringify({ name: "engineering", version: "1.2.0" }),
+  );
   return claudeHome;
 }
 
@@ -464,19 +471,33 @@ test("the generated settings and MCP files keep four skills and two servers", as
       disableBundledSkills: boolean;
       enabledPlugins: Record<string, boolean>;
       skillOverrides: Record<string, string>;
+      env: Record<string, string>;
     };
     assert.equal(settings.disableBundledSkills, true);
-    assert.deepEqual(settings.enabledPlugins, { "effortless@effortless": false, "trawl@trawlmcp": false });
+    assert.deepEqual(settings.enabledPlugins, {
+      "effortless@effortless": false,
+      "trawl@trawlmcp": false,
+      // The account-synced plugin, named by its plugin.json.
+      "engineering@synced": false,
+    });
+    // The subscription wins over whatever the user's settings env says.
+    assert.deepEqual(settings.env, {
+      ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+      ANTHROPIC_API_KEY: "",
+      ANTHROPIC_AUTH_TOKEN: "",
+      ANTHROPIC_MODEL: "",
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "",
+    });
     const off = Object.entries(settings.skillOverrides)
       .filter(([, value]) => value === "off")
       .map(([name]) => name)
       .sort();
-    // Every skill folder except the keep list, plus the builtin plugin skills.
-    assert.deepEqual(off, ["design", "doctor", "grilling", "kicad-pcb", "plugin-authoring"]);
-    // Kept skills are not named, and the claude.ai bundle is left alone.
+    // Every skill folder except the keep list, the account bundle's skills, and
+    // the builtin plugin skills.
+    assert.deepEqual(off, ["design", "doctor", "grilling", "kicad-pcb", "morning", "plugin-authoring"]);
+    // Kept skills are not named.
     assert.equal(settings.skillOverrides.foreman, undefined);
-    assert.equal(settings.skillOverrides.synced, undefined);
-    assert.equal(settings.skillOverrides.morning, undefined);
+    assert.equal(settings.skillOverrides.antialgorithm, undefined);
 
     const mcp = JSON.parse(fs.readFileSync(path.join(f.home, "opus", "mcp.json"), "utf8")) as {
       mcpServers: Record<string, unknown>;
@@ -510,8 +531,13 @@ test("the keep list comes from FOREMAN_OPUS_SKILLS and a skill list can be passe
 test("the spawn carries the slim flags and no desktop plugin leak", async () => {
   const leaked = process.env.CLAUDE_CODE_PLUGIN_DIRS;
   const desktop = process.env.CLAUDE_CODE_DESKTOP_APP_VERSION;
+  const savedBase = process.env.ANTHROPIC_BASE_URL;
+  const savedModel = process.env.ANTHROPIC_MODEL;
   process.env.CLAUDE_CODE_PLUGIN_DIRS = "/tmp/leaked-plugin";
   process.env.CLAUDE_CODE_DESKTOP_APP_VERSION = "18.0";
+  // A parent routing Claude Code to a local model must not reach Opus.
+  process.env.ANTHROPIC_BASE_URL = "http://127.0.0.1:8102";
+  process.env.ANTHROPIC_MODEL = "qwen3.8-27b-4bit";
   const f = fixture();
   try {
     await f.manager.send(KEY, "hello");
@@ -550,6 +576,15 @@ test("the spawn carries the slim flags and no desktop plugin leak", async () => 
       "Workflow",
       "Task",
       "TaskStop",
+      // The names 2.1.330 uses.
+      "TaskCreate",
+      "TaskGet",
+      "TaskList",
+      "TaskUpdate",
+      "EnterPlanMode",
+      "ExitPlanMode",
+      "SendToProject",
+      "SendToProjectContext",
     ]) {
       assert.ok(disallowed.includes(tool), `${tool} is disallowed`);
     }
@@ -567,11 +602,20 @@ test("the spawn carries the slim flags and no desktop plugin leak", async () => 
     assert.ok(env.PATH, "PATH reaches the child");
     assert.ok(env.HOME, "HOME reaches the child");
     assert.equal(env.FAKE_CLAUDE_LOG, f.logFile);
+    // The subscription, not the local gateway the parent was pointed at.
+    assert.equal(env.ANTHROPIC_BASE_URL, "https://api.anthropic.com");
+    assert.equal(env.ANTHROPIC_MODEL, "");
+    assert.equal(env.ANTHROPIC_API_KEY, "");
+    assert.equal(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, "");
   } finally {
     if (leaked === undefined) delete process.env.CLAUDE_CODE_PLUGIN_DIRS;
     else process.env.CLAUDE_CODE_PLUGIN_DIRS = leaked;
     if (desktop === undefined) delete process.env.CLAUDE_CODE_DESKTOP_APP_VERSION;
     else process.env.CLAUDE_CODE_DESKTOP_APP_VERSION = desktop;
+    if (savedBase === undefined) delete process.env.ANTHROPIC_BASE_URL;
+    else process.env.ANTHROPIC_BASE_URL = savedBase;
+    if (savedModel === undefined) delete process.env.ANTHROPIC_MODEL;
+    else process.env.ANTHROPIC_MODEL = savedModel;
     await f.dispose();
   }
 });
@@ -718,7 +762,9 @@ test("context diagnostics come from init, usage and compact lines", async () => 
     assert.ok(state.context);
     assert.equal(state.context.used, 140 + 1200);
     assert.equal(state.context.startupTokens, 100 + 1000 + 40);
-    assert.equal(state.context.limit, 200_000, "the model table when the settings env is silent");
+    // The result line's modelUsage reports the real window; the table is only a
+    // fallback (it says 200 000).
+    assert.equal(state.context.limit, 196_608);
     assert.equal(state.context.toolCount, 5);
     assert.deepEqual(state.context.skills, ["foreman", "antialgorithm", "antislop-design", "ste80-humanizer"]);
     // Connected servers only.
@@ -736,16 +782,44 @@ test("context diagnostics come from init, usage and compact lines", async () => 
   }
 });
 
-test("the context limit comes from CLAUDE_CODE_MAX_CONTEXT_TOKENS", async () => {
-  const f = fixture({ settings: { env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: "65536" } } });
+test("the context window falls back to the model table when no result reports one", async () => {
+  // A session file with a call but no result line: nothing reported a window.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-opus-home-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-opus-root-"));
   try {
-    await f.manager.send(KEY, "hello");
-    await until(() => phaseOf(f.manager) === "idle", "the turn to end");
-    const state = f.manager.states([KEY])[0];
-    assert.ok(state.context);
-    assert.equal(state.context.limit, 65536);
+    fs.mkdirSync(path.join(home, "opus"), { recursive: true });
+    const line = (value: unknown): string => JSON.stringify(value) + "\n";
+    fs.writeFileSync(
+      path.join(home, "opus", `${KEY}.sess-old.jsonl`),
+      line({ type: "system", subtype: "init", session_id: "sess-old", model: "claude-opus-5-5", t: 1000 }) +
+        line({
+          type: "assistant",
+          t: 2000,
+          message: {
+            id: "msg_1",
+            role: "assistant",
+            content: [{ type: "text", text: "hi" }],
+            usage: { input_tokens: 10, output_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+            stop_reason: "end_turn",
+          },
+        }),
+    );
+    fs.writeFileSync(
+      path.join(home, "opus", `${KEY}.json`),
+      JSON.stringify({ current: "sess-old", sessions: [], model: "claude-opus-5-5", effort: "high" }),
+    );
+    const manager = createOpusManager({ home, projectRoot: () => root, claudePath: fakeCli, idleMs: 0 });
+    try {
+      const state = manager.states([KEY])[0];
+      assert.ok(state.context);
+      assert.equal(state.context.used, 10);
+      assert.equal(state.context.limit, 200_000, "claude-opus-5-5 from the table");
+    } finally {
+      await manager.close();
+    }
   } finally {
-    await f.dispose();
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

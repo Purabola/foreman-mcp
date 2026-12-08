@@ -494,6 +494,27 @@ test("no context before a complete call", () => {
   const p = parse([init]);
   assert.equal(p.context.used, null);
   assert.equal(p.context.startupTokens, null);
+  assert.equal(p.context.contextWindow, null);
   assert.equal(p.context.compactions, 0);
   assert.equal(p.context.lastCompactAt, null);
+});
+
+test("the context window comes from result.modelUsage", () => {
+  const withWindow = {
+    ...result,
+    modelUsage: {
+      "claude-opus-5-5": {
+        inputTokens: 2,
+        outputTokens: 6,
+        cacheReadInputTokens: 19606,
+        cacheCreationInputTokens: 19074,
+        contextWindow: 196608,
+        maxOutputTokens: 32000,
+      },
+    },
+  };
+  const p = parse([init, assistant, withWindow]);
+  assert.equal(p.context.contextWindow, 196608);
+  // A result without modelUsage leaves it unknown.
+  assert.equal(parse([init, assistant, result]).context.contextWindow, null);
 });

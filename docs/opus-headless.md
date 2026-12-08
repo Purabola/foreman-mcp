@@ -36,49 +36,93 @@ It gets there with three pieces:
 
    ```json
    {
-     "enabledPlugins": { "<every key of enabledPlugins in ~/.claude/settings.json>": false },
+     "enabledPlugins": {
+       "<every key of enabledPlugins in ~/.claude/settings.json>": false,
+       "<name of each account-synced plugin>@synced": false
+     },
      "disableBundledSkills": true,
-     "skillOverrides": { "<skill name>": "off" }
+     "skillOverrides": { "<skill name>": "off" },
+     "env": { "ANTHROPIC_BASE_URL": "https://api.anthropic.com", "...": "see Subscription" }
    }
    ```
 
    Every skill folder under `~/.claude/skills` (and `~/.agents/skills` when it
-   exists) except `synced` is turned off, minus the keep list. `synced` is the
-   claude.ai account bundle and is not named. `disableBundledSkills` does not
-   cover the skills that ship inside builtin plugins, so `design`, `doctor` and
-   `plugin-authoring` are named too. Both files are rewritten on every spawn, so
-   a changed settings file is picked up.
-3. An allowlisted environment (below). Claude still applies the `env` block of
-   `~/.claude/settings.json` itself, so auth, the base URL and limits keep
-   working.
+   exists) is turned off, minus the keep list, and so is every skill of the
+   claude.ai account bundle in `~/.claude/skills/synced/<account>/<skill>` (its
+   skills answer to their bare name). Account plugins synced into
+   `~/.claude/plugins/synced/<account>/` are turned off as `<name>@synced`, with
+   the name read from their `.claude-plugin/plugin.json`; they only appear once
+   the session is signed in, which is exactly when the subscription fix below
+   starts working. `disableBundledSkills` does not cover the skills that ship
+   inside builtin plugins, so `design`, `doctor` and `plugin-authoring` are named
+   too. Both files are rewritten on every spawn, so a changed settings file is
+   picked up.
+3. An allowlisted environment (below).
 
-Measured with the manager on this machine (one real spawn, init line):
+Measured with the manager on this machine (one real turn through
+`createOpusManager`, parent env with no `ANTHROPIC_*` at all):
 
 | | plain claude | slim spawn |
 | --- | --- | --- |
 | skills | ~80 | 4 (the keep list) |
 | user plugins | effortless, trawl, ... | none (`false`) |
+| account plugins | every synced one | none (`<name>@synced`: false) |
 | MCP servers | every server in `~/.claude.json` | 2, both `connected` |
-| tools | 44 | 33 |
+| tools | 44 | 27 |
 
 The `SessionStart` hook still fires: the stream carries
 `{"type":"system","subtype":"hook_started","hook_name":"SessionStart:startup"}`
 followed by `hook_response` with the shared-memory context.
 
-Tools on 2.1.330: `Bash, EnterPlanMode, ExitPlanMode, Glob, Grep, Read, Skill,
-TaskCreate, TaskGet, TaskList, TaskUpdate, ToolSearch, WebFetch, WebSearch` plus
-the `mcp__foreman__*` and `mcp__shared-memory__*` tools. The task tools are
-`TaskCreate/TaskGet/TaskList/TaskUpdate` in this version, not `Task/TaskStop`;
-the plan-mode pair is left in place because the spec did not name it.
+Tools on 2.1.330 now: `Bash, Glob, Grep, Read, Skill, ToolSearch, WebFetch,
+WebSearch` plus the `mcp__foreman__*` and `mcp__shared-memory__*` tools. The tool
+names Opus never uses are disallowed, including the version-specific
+`TaskCreate/TaskGet/TaskList/TaskUpdate`, `EnterPlanMode/ExitPlanMode` and the
+Claude Projects pair `SendToProject/SendToProjectContext` (the last two only
+exist in a signed-in session).
 
-## Environment
+## Environment and the subscription
 
 A parent Claude Desktop app leaks `CLAUDE_CODE_PLUGIN_DIRS`, `CLAUDE_CODE_*` and
 session variables into every child; `CLAUDE_CODE_PLUGIN_DIRS` alone adds a
 plugin to the session. The child therefore gets only:
 
 `HOME, PATH, USER, LOGNAME, SHELL, LANG, LC_ALL, TMPDIR, TERM`, every
-`FOREMAN_*` variable of the parent, and whatever the caller passes for tests.
+`FOREMAN_*` variable of the parent, the Anthropic values below, and whatever the
+caller passes for tests.
+
+`~/.claude/settings.json` may route Claude Code to a local model: on this machine
+its `env` block sets `ANTHROPIC_BASE_URL=http://127.0.0.1:8102`,
+`ANTHROPIC_MODEL`, an API key and a token, plus
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536`. Opus must not use any of that. The
+generated `--settings` file and the child env both carry the same override, and a
+settings file wins over the user's:
+
+```
+ANTHROPIC_BASE_URL=https://api.anthropic.com
+ANTHROPIC_API_KEY=
+ANTHROPIC_AUTH_TOKEN=
+ANTHROPIC_MODEL=
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=
+```
+
+Empty values clear the setting, so claude falls back to its own login (the
+desktop app's OAuth, which lives in the macOS keychain) and to the model's real
+context window. Do not edit the user's settings file itself.
+
+Confirmed with a launchd-shaped probe (no `ANTHROPIC_*` in the parent env):
+
+- reply `ok`, `model: claude-opus-5-5`, `effort: high`;
+- init line: `apiKeySource: "none"`, `served_by_anthropic: true` — the
+  subscription, not an API key;
+- `rate_limit_event` windows present (`five_hour` 0.15, `seven_day` 0.26 in that
+  run), so it is the subscription quota that pays;
+- `result.modelUsage["claude-opus-5-5"]`: `contextWindow: 1000000`,
+  `maxOutputTokens: 128000`, `provider: "firstParty"`;
+- first call of a fresh session: `input_tokens: 2`,
+  `cache_read_input_tokens: 9658`, `cache_creation_input_tokens: 2581` =
+  **12,241 tokens**, against about 38k before. A cold prompt cache writes all
+  ~12k as cache creation.
 
 ## Model and effort
 
@@ -122,14 +166,13 @@ passed by path only.
 ]}}
 ```
 
-Confirmed on 2.1.330: the CLI accepts exactly this shape and goes straight to
-the model request; a malformed block is rejected before that. The probe on this
-machine could not finish its model call because the base URL from the settings
-`env` block (`http://127.0.0.1:8102`) refused the connection, so the token
-figures of an image call are not measured here. Files must sit inside a
-directory the child can see: `--add-dir ~/.foreman/attachments` plus the
-pre-allowed `Read(...)` rule. `image/png`, `image/jpeg`, `image/gif` and
-`image/webp` are the types the API accepts inline.
+Confirmed on 2.1.330 with a real turn through the manager: a 69-byte red 1x1
+PNG sent as this block plus the text block came back with the one-word answer
+"Red", and the turn counted ~12.4k tokens on the first call. A malformed block is
+rejected before any model request. Files must sit inside a directory the child
+can see: `--add-dir ~/.foreman/attachments` plus the pre-allowed `Read(...)`
+rule. `image/png`, `image/jpeg`, `image/gif` and `image/webp` are the types the
+API accepts inline.
 
 ## Messages out (stdout), the ones that matter
 
@@ -159,9 +202,10 @@ pre-allowed `Read(...)` rule. `image/png`, `image/jpeg`, `image/gif` and
 - `startupTokens` = the same sum for the first complete call after the current
   process's init line. The session file keeps every init line, so a resumed
   process measures its own startup cost.
-- `limit` = `CLAUDE_CODE_MAX_CONTEXT_TOKENS` from the `env` block of
-  `~/.claude/settings.json` when set, else the model's window from the table in
-  `web/server/opus.ts`. The init line does not report a window size.
+- `limit` = `contextWindow` from the `result.modelUsage` entry of the model in
+  use (1,000,000 for `claude-opus-5-5` once signed in). The table in
+  `web/server/opus.ts` is only the fallback for a session that has not answered
+  yet; the init line does not report a window.
 - `compactions` / `lastCompactAt` count the `compact_boundary` lines.
 - `skills`, `mcpServers` (connected only) and `toolCount` come from the last
   init line.

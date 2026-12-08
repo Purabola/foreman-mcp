@@ -51,9 +51,9 @@ const BUNDLED_SKILLS = ["design", "doctor", "plugin-authoring"];
 // The MCP servers Opus keeps; the rest of ~/.claude.json stays out.
 const KEEP_MCP_SERVERS = ["foreman", "shared-memory"];
 
-// Context window per model, in tokens. The stream's init line does not report
-// it, so this one table is the source; CLAUDE_CODE_MAX_CONTEXT_TOKENS in the
-// env block of ~/.claude/settings.json wins over it when it is set.
+// Context window per model, in tokens. The result line's `modelUsage` reports
+// the real window, so this table is only the fallback for a session that has
+// not answered yet.
 const MODEL_CONTEXT: Record<string, number> = {
   "claude-opus-5-5": 200_000,
   "claude-fable-5-2": 200_000,
@@ -90,13 +90,36 @@ const DISALLOWED_TOOLS = [
   "Workflow",
   "Task",
   "TaskStop",
+  // The names 2.1.330 actually uses for the task list and plan mode, plus the
+  // Claude Projects pair a signed-in session gets.
+  "TaskCreate",
+  "TaskGet",
+  "TaskList",
+  "TaskUpdate",
+  "EnterPlanMode",
+  "ExitPlanMode",
+  "SendToProject",
+  "SendToProjectContext",
 ].join(",");
 
 // The only environment the child gets. In particular no CLAUDE_CODE_PLUGIN_DIRS
 // and no CLAUDE_CODE_* from a desktop app parent: those leak plugins and
-// machine-specific settings into the session. Claude applies the env block of
-// ~/.claude/settings.json itself, so auth and limits still work.
+// machine-specific settings into the session.
 const ENV_KEYS = ["HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "TERM"];
+
+// Opus must reach Anthropic on the user's Claude subscription, whatever the
+// env block of ~/.claude/settings.json says. That file may route Claude Code to
+// a local model (base URL, API key, model name); these values override it in
+// the generated --settings file and in the child env. An empty value clears a
+// setting: with no base URL, key or token, claude uses its own login, and with
+// no context limit it uses the model's real window.
+const ANTHROPIC_ENV: Record<string, string> = {
+  ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+  ANTHROPIC_API_KEY: "",
+  ANTHROPIC_AUTH_TOKEN: "",
+  ANTHROPIC_MODEL: "",
+  CLAUDE_CODE_MAX_CONTEXT_TOKENS: "",
+};
 
 // Commands the dashboard may run without asking, one rule each. Read-only only:
 // `find` stays out because `find -exec` and `-delete` change files.
@@ -255,6 +278,7 @@ function emptyParse(): ClaudeParse {
     context: {
       used: null,
       startupTokens: null,
+      contextWindow: null,
       compactions: 0,
       lastCompactAt: null,
       skills: [],
@@ -305,10 +329,10 @@ function writeJsonFile(file: string, value: unknown): void {
   fs.renameSync(tmp, file);
 }
 
-// Every skill folder under ~/.claude/skills, minus `synced` (the claude.ai
-// account bundle) and minus the keep list. `~/.agents/skills` is scanned too:
-// this machine keeps a second copy of some skills there, and a name left in
-// either place still shows up in the session.
+// Every skill folder under ~/.claude/skills, minus `synced` (handled below) and
+// minus the keep list. `~/.agents/skills` is scanned too: this machine keeps a
+// second copy of some skills there, and a name left in either place still shows
+// up in the session.
 export function skillNamesToDisable(claudeHome: string, keep: string[]): string[] {
   const keepSet = new Set(keep);
   const off = new Set<string>();
@@ -324,8 +348,43 @@ export function skillNamesToDisable(claudeHome: string, keep: string[]): string[
       if (!keepSet.has(entry.name)) off.add(entry.name);
     }
   }
+  // The claude.ai account bundle: ~/.claude/skills/synced/<account>/<skill>. It
+  // only loads once a session is signed in with the subscription, and its
+  // skills answer to their bare name in skillOverrides.
+  for (const account of listDirs(path.join(claudeHome, ".claude", "skills", "synced"))) {
+    for (const name of listDirs(account)) {
+      const bare = path.basename(name);
+      if (!keepSet.has(bare)) off.add(bare);
+    }
+  }
   for (const name of BUNDLED_SKILLS) if (!keepSet.has(name)) off.add(name);
   return [...off].sort();
+}
+
+function listDirs(base: string): string[] {
+  try {
+    return fs
+      .readdirSync(base, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(base, entry.name));
+  } catch {
+    return [];
+  }
+}
+
+// Plugins the account synced from claude.ai: ~/.claude/plugins/synced/<account>/
+// <name or a uuid>/.claude-plugin/plugin.json. They load once a session is
+// signed in, so they are turned off by "<name>@synced".
+export function syncedPluginNames(claudeHome: string): string[] {
+  const names = new Set<string>();
+  for (const account of listDirs(path.join(claudeHome, ".claude", "plugins", "synced"))) {
+    for (const dir of listDirs(account)) {
+      const manifest = readJson(path.join(dir, ".claude-plugin", "plugin.json"));
+      const name = manifest ? str(manifest.name) : "";
+      names.add(name || path.basename(dir));
+    }
+  }
+  return [...names].sort();
 }
 
 export interface SpawnConfig {
@@ -353,12 +412,17 @@ export function writeSpawnConfig(home: string, claudeHome: string, keep: string[
   const enabled = isRec(settings.enabledPlugins) ? settings.enabledPlugins : {};
   const enabledPlugins: Record<string, boolean> = {};
   for (const key of Object.keys(enabled)) enabledPlugins[key] = false;
+  // Account-synced plugins are not keys of user settings; they are named here.
+  for (const name of syncedPluginNames(claudeHome)) enabledPlugins[`${name}@synced`] = false;
   const skillOverrides: Record<string, "off"> = {};
   for (const name of skillNamesToDisable(claudeHome, keep)) skillOverrides[name] = "off";
+  // The env block comes last so it overrides the user's: the subscription, not
+  // whatever local model that file routes to.
   writeJsonFile(settingsFile, {
     enabledPlugins,
     disableBundledSkills: true,
     skillOverrides,
+    env: ANTHROPIC_ENV,
   });
 
   return {
@@ -368,9 +432,10 @@ export function writeSpawnConfig(home: string, claudeHome: string, keep: string[
   };
 }
 
-// HOME, PATH and friends only, plus whatever the caller adds (tests) and the
-// FOREMAN_* vars. A desktop app parent leaks CLAUDE_CODE_PLUGIN_DIRS and other
-// CLAUDE_CODE_* values into every child; none of them may reach Opus.
+// HOME, PATH and friends only, plus the FOREMAN_* vars, the Anthropic routing
+// above, and whatever the caller adds (tests). A desktop app parent leaks
+// CLAUDE_CODE_PLUGIN_DIRS and other CLAUDE_CODE_* values into every child, and
+// its ANTHROPIC_* may point at a local gateway; none of that may reach Opus.
 export function childEnv(extra?: NodeJS.ProcessEnv, source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of ENV_KEYS) {
@@ -380,6 +445,7 @@ export function childEnv(extra?: NodeJS.ProcessEnv, source: NodeJS.ProcessEnv = 
   for (const [key, value] of Object.entries(source)) {
     if (key.startsWith("FOREMAN_") && value !== undefined) env[key] = value;
   }
+  for (const [key, value] of Object.entries(ANTHROPIC_ENV)) env[key] = value;
   for (const [key, value] of Object.entries(extra ?? {})) {
     if (value !== undefined) env[key] = value;
   }
@@ -405,15 +471,6 @@ export function skillsFromEnv(env: NodeJS.ProcessEnv = process.env): string[] {
     .filter(Boolean);
 }
 
-// The window size from CLAUDE_CODE_MAX_CONTEXT_TOKENS, when the settings env
-// sets it; null means the model table decides.
-export function settingsContextLimit(claudeHome: string): number | null {
-  const settings = readJson(path.join(claudeHome, ".claude", "settings.json")) ?? {};
-  const env = isRec(settings.env) ? settings.env : {};
-  const raw = Number(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS);
-  return Number.isFinite(raw) && raw > 0 ? raw : null;
-}
-
 export function createOpusManager(options: OpusManagerOptions): OpusManager {
   const home = path.resolve(options.home ?? C.HOME);
   const dir = path.join(home, "opus");
@@ -423,9 +480,6 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
   const model = options.model ?? process.env.FOREMAN_CLAUDE_MODEL ?? DEFAULT_MODEL;
   const claudeHome = path.resolve(options.claudeHome ?? process.env.HOME ?? os.homedir());
   const keepSkills = options.skills ?? skillsFromEnv(options.env ?? process.env);
-  // Read once: the env block of the settings file does not change under a run,
-  // and stateOf asks for the limit on every event.
-  const envLimit = settingsContextLimit(claudeHome);
   const notifyFn = options.notify ?? defaultNotify;
   const runtimes = new Map<ProjectKey, Runtime>();
   const listeners = new Set<(e: ServerEvent) => void>();
@@ -605,7 +659,11 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     if (measured === null) return null;
     return {
       used: measured,
-      limit: options.contextLimit ?? envLimit ?? MODEL_CONTEXT[parse.model ?? rt.settings.model] ?? DEFAULT_CONTEXT,
+      limit:
+        options.contextLimit ??
+        parse.context.contextWindow ??
+        MODEL_CONTEXT[parse.model ?? rt.settings.model] ??
+        DEFAULT_CONTEXT,
       startupTokens: parse.context.startupTokens,
       compactions: parse.context.compactions,
       lastCompactAt: parse.context.lastCompactAt,

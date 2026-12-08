@@ -197,6 +197,19 @@ async function runTurn(text, images) {
     total_cost_usd: 0.0123,
     duration_ms: 900,
     usage: usage(140, 35, 1200, 40),
+    // The real CLI reports the window it used per model on every result.
+    modelUsage: {
+      "claude-opus-5-5": {
+        inputTokens: 140,
+        outputTokens: 35,
+        cacheReadInputTokens: 1200,
+        cacheCreationInputTokens: 40,
+        webSearchRequests: 0,
+        costUSD: 0.0123,
+        contextWindow: 196608,
+        maxOutputTokens: 32000,
+      },
+    },
   });
 }
 
