@@ -100,6 +100,10 @@ test("token, cost and model-time totals match a hand count", () => {
     { at: 3000, output: 10 },
     { at: 4500, output: 20 },
   ]);
+  assert.deepEqual(parsed.steps, [
+    { at: 3000, tokens: { input: 100, output: 10, reasoning: 2, cacheRead: 5, cacheWrite: 3 }, costUsd: 0.5 },
+    { at: 4500, tokens: { input: 200, output: 20, reasoning: 1, cacheRead: 7, cacheWrite: 0 }, costUsd: 0.25 },
+  ]);
   assert.equal(parsed.lastAt, 4500);
 });
 
@@ -192,7 +196,7 @@ test("text and reasoning parts become text and thinking rows", () => {
   const { actions } = parseOpencode(raw, CTX);
   assert.deepEqual(actions.map((a) => a.kind), ["text", "text", "thinking", "thinking"]);
   assert.equal(actions[0].title, "Line one");
-  assert.equal(actions[0].output, "Line one\nLine two", "the full text when it says more than the title");
+  assert.equal(actions[0].output, "Line two", "the output is only what follows the first line");
   assert.equal(actions[1].title, "just one line");
   assert.equal(actions[1].output, undefined);
   assert.equal(actions[2].kind, "thinking");
@@ -206,6 +210,20 @@ test("error events become error rows", () => {
   assert.equal(a.status, "error");
   assert.equal(a.title, "rate limited");
   assert.equal(a.output, "try later");
+});
+
+test("OpenCode's execute tool is code mode, not a shell command", () => {
+  const raw = jsonl(
+    tool(1000, "x1", "execute", {
+      status: "completed",
+      input: { code: 'const r = await search({ query: "foreman" });\nreturn r;' },
+      output: "ignored",
+    }),
+  );
+  const [a] = parseOpencode(raw, CTX).actions;
+  assert.equal(a.kind, "tool");
+  assert.equal(a.title, 'code: const r = await search({ query: "foreman" });');
+  assert.equal(a.output, undefined, "the tool title is the whole row; the JS is not shown again");
 });
 
 test("malformed lines are ignored", () => {
@@ -231,6 +249,7 @@ test("an empty stream parses to nothing", () => {
   assert.equal(parsed.modelMs, 0);
   assert.equal(parsed.lastAt, null);
   assert.deepEqual(parsed.outputSamples, []);
+  assert.deepEqual(parsed.steps, []);
   assert.deepEqual(parsed.tokens, { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 });
 });
 
