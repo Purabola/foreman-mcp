@@ -133,6 +133,27 @@ export function IconCircle({ size = 16, className }: IconProps) {
   );
 }
 
+export function IconPlus({ size = 16, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <line x1="8" y1="3" x2="8" y2="13" />
+      <line x1="3" y1="8" x2="13" y2="8" />
+    </svg>
+  );
+}
+
+export function IconTrash({ size = 16, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <path d="M3 4.5 h10" />
+      <path d="M6 4.5 v-1.5 h4 v1.5" />
+      <path d="M4.5 4.5 l.7 9 h5.6 l.7 -9" />
+      <line x1="6.8" y1="7" x2="6.8" y2="11" />
+      <line x1="9.2" y1="7" x2="9.2" y2="11" />
+    </svg>
+  );
+}
+
 export function IconChevron({ size = 16, className }: IconProps) {
   return (
     <svg {...base(size, className)}>
