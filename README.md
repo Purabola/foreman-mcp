@@ -17,6 +17,33 @@ OpenCode builders (DeepSeek V4.1 Flash via OpenRouter), one git worktree each
 - Terminal: `claude --agent architect`, and `foreman tail` in a second terminal for the live talk.
 - In the OpenCode app, sessions named `foreman <id>: …` show each builder's raw steps.
 
+## Web dashboard
+
+A local web app for watching and steering the whole board: the plan, the builders, Opus, diffs and usage. It installs as a PWA, so it can live in the Dock.
+
+```
+npm run web            # build if stale, serve, open the browser
+foreman-web            # the same, when the package is linked
+npm run web -- --no-open
+```
+
+It builds `web/dist` when it is missing or older than the app source, then serves it on http://127.0.0.1:4319/ (`PORT` changes the port). If a dashboard already answers on that port, it just opens the tab.
+
+Panes, one line each:
+
+- **Dashboard** — what needs you now: builder questions, Opus permission cards, the plan, the builder cards.
+- **Opus** — chat with Opus, its status and usage, the session list.
+- **Builders** — one card per task, and a detail page with the steps and test output.
+- **Talk** — everything Opus, the builders and you said, in one timeline with filters.
+- **Diffs** — the unified diff of a task, file by file.
+- **Usage** — tokens, cost and speed for the builders and for Opus.
+
+Opus in the dashboard is headless Claude Code on your Claude subscription, with one resumable session per project. A tool that is not pre-allowed becomes an Allow / Deny card. Edit, Write and NotebookEdit are always blocked.
+
+Data lives in `~/.foreman` (tasks, inbox, `log.jsonl`) and in `~/.foreman/opus` (Opus sessions). The server reads those files; the browser only talks to the server.
+
+It listens on 127.0.0.1 only, so it is never reachable from the network.
+
 Planner tools: `plan`, `plan_step` (steps also move by themselves), `delegate`, `delegate_batch` (keys, `after` dependencies, `common_spec`, automatic queue, placeholder check), `board`, `wait_any` (questions, DONE, STOPPED, STALLED), `answer`, `status`, `result` (worktree path, artifacts, unlisted files, test output), `diff`, `reply` (queued while a builder is still running), `note` (reaches a running builder before its next step), `reopen` (another round on a merged task, same session), `merge` (many, tests after each, optional squash), `discard`, `stop` (interrupts the session, kills leftover background jobs, keeps the work).
 
 Builder tools: `ask_architect`, `wait_answer`, `report_progress`, `claim_files`, `done` (with `artifacts`).
@@ -25,6 +52,7 @@ Builder tools: `ask_architect`, `wait_answer`, `report_progress`, `claim_files`,
 - `src/server.js` — MCP server. `planner` and `builder` roles.
 - `src/core.js` — shared file state, OpenCode launcher, git worktrees, file claims.
 - `src/tail.js` — `foreman tail` / `foreman status` (linked at `~/.local/bin/foreman`).
+- `src/web.js` — `foreman web`: build the dashboard if stale, serve it, open it.
 - `src/snapshot.js` — JSON data for the dashboard.
 - `plugin/foreman-dash/` — the dashboard plugin and edit guard (see its README).
 - `~/.claude/agents/architect.md` — Opus's rules.
