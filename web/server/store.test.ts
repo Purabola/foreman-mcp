@@ -264,3 +264,49 @@ test("a new event line emits a builder event and an action event", () => {
     assert.equal(action.data.title, "src/strings.js");
   }
 });
+
+test("usage counts each step on the day it finished, not the day the task was created", () => {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-usage-"));
+  const dir = path.join(other, "tasks", "tsplit");
+  fs.mkdirSync(dir, { recursive: true });
+  writeJson(path.join(dir, "meta.json"), {
+    id: "tsplit",
+    title: "Task tsplit",
+    mode: "build",
+    files: [],
+    project: root,
+    depends_on: [],
+    created: new Date().toISOString(),
+    state: "done",
+    cwd: root,
+    branch: null,
+    base: null,
+  });
+
+  // One step finished yesterday and one today; the task itself was created
+  // today, so only the second step may land in the "today" bucket.
+  const todayAt = Date.now() - 1000;
+  const yesterdayAt = todayAt - 24 * 60 * 60_000;
+  fs.writeFileSync(
+    path.join(dir, "events.jsonl"),
+    [
+      { type: "step_start", timestamp: yesterdayAt - 1000, part: { id: "s1" } },
+      { type: "step_finish", timestamp: yesterdayAt, part: { cost: 0.5, tokens: { input: 10, output: 100 } } },
+      { type: "step_start", timestamp: todayAt - 1000, part: { id: "s2" } },
+      { type: "step_finish", timestamp: todayAt, part: { cost: 0.25, tokens: { input: 5, output: 7 } } },
+    ].map((line) => JSON.stringify(line)).join("\n") + "\n",
+  );
+
+  const tempStore = createStore({ home: other, watch: false });
+  try {
+    const usage = tempStore.snapshot().usage.builders;
+    assert.equal(usage.today.tokens.output, 7, "only the step that finished today counts");
+    assert.equal(usage.today.tokens.input, 5);
+    assert.equal(Math.round(usage.today.costUsd * 100), 25);
+    assert.equal(usage.byProject[C.projectKey(root)].tokens.output, 107, "byProject stays all-time");
+    assert.ok(usage.month.tokens.output >= usage.today.tokens.output);
+  } finally {
+    tempStore.close();
+    fs.rmSync(other, { recursive: true, force: true });
+  }
+});

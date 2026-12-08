@@ -243,7 +243,7 @@ interface BuildState {
 }
 
 function emptyParse(): OpencodeParse {
-  return { actions: [], tokens: zeroTokens(), costUsd: 0, modelMs: 0, outputSamples: [], lastAt: null };
+  return { actions: [], tokens: zeroTokens(), costUsd: 0, modelMs: 0, outputSamples: [], steps: [], lastAt: null };
 }
 
 function addBucket(target: UsageBucket, tokens: Tokens, costUsd: number): void {
@@ -511,8 +511,9 @@ export function createStore(options: StoreOptions = {}): Store {
     for (const list of questions.values()) for (const question of list) if (!question.answer) openQuestions.push(question);
     openQuestions.sort((a, b) => a.askedAt - b.askedAt || a.id.localeCompare(b.id));
 
-    // Usage. "Today" and "month" follow src/snapshot.js: a task counts on the
-    // day it was created, which keeps the buckets stable between refreshes.
+    // Usage. "Today" and "month" count each step on the day it finished, not
+    // the day the task was created, so a task that runs past midnight splits
+    // correctly. byProject stays all-time.
     const day = new Date(now).toISOString().slice(0, 10);
     const month = day.slice(0, 7);
     const today = zeroUsageBucket();
@@ -521,20 +522,26 @@ export function createStore(options: StoreOptions = {}): Store {
     for (const project of projects) byProject[project.key] = zeroUsageBucket();
     let todayOutput = 0;
     let todayModelMs = 0;
-    for (const [id, meta] of metas) {
+    for (const [id] of metas) {
       const parsed = parses.get(id) ?? emptyParse();
       const key = projectOf.get(id) ?? "";
       if (key) {
         byProject[key] ??= zeroUsageBucket();
         addBucket(byProject[key], parsed.tokens, parsed.costUsd);
       }
-      const created = str(meta.created);
-      if (created.startsWith(day)) {
-        addBucket(today, parsed.tokens, parsed.costUsd);
-        todayOutput += parsed.tokens.output;
-        todayModelMs += parsed.modelMs;
+      let steppedToday = false;
+      for (const step of parsed.steps) {
+        const stepDay = new Date(step.at).toISOString().slice(0, 10);
+        if (stepDay === day) {
+          addBucket(today, step.tokens, step.costUsd);
+          todayOutput += step.tokens.output;
+          steppedToday = true;
+        }
+        if (stepDay.slice(0, 7) === month) addBucket(thisMonth, step.tokens, step.costUsd);
       }
-      if (created.startsWith(month)) addBucket(thisMonth, parsed.tokens, parsed.costUsd);
+      // Model time belongs to a whole task, not a step, so a task adds its
+      // model time to today when it finished at least one step today.
+      if (steppedToday) todayModelMs += parsed.modelMs;
     }
     let aggregateTokPerSec = 0;
     for (const builder of builders) {

@@ -63,10 +63,12 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
   let minusPath: string | null | undefined;
   let plusPath: string | null | undefined;
 
+  // Starts a new file diff. It returns the file instead of assigning the
+  // outer `file`, so the control-flow analysis can see that assignment at the
+  // call site (an assignment inside a closure is invisible to it).
   const begin = (): FileDiff => {
     const fresh: FileDiff = { path: "", status: "modified", additions: 0, deletions: 0, binary: false, hunks: [] };
     files.push(fresh);
-    file = fresh;
     hunk = null;
     oldLeft = 0;
     newLeft = 0;
@@ -94,10 +96,10 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
 
     if (line.startsWith("diff --git ")) {
-      const fresh = begin();
+      file = begin();
       const pair = gitPair(line.slice("diff --git ".length));
       const name = pair.b ?? pair.a;
-      if (name) fresh.path = name;
+      if (name) file.path = name;
       continue;
     }
 
@@ -137,16 +139,16 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
     }
 
     if (line.startsWith("--- ")) {
-      if (!file || plusPath !== undefined) begin();
+      if (!file || plusPath !== undefined) file = begin();
       minusPath = headerPath(line.slice(4));
       hunk = null;
       continue;
     }
 
     if (line.startsWith("+++ ")) {
-      if (!file) begin();
+      if (!file) file = begin();
       plusPath = headerPath(line.slice(4));
-      applyPaths(file as FileDiff);
+      applyPaths(file);
       continue;
     }
 

@@ -11,6 +11,7 @@ export interface OpencodeParse {
   costUsd: number;
   modelMs: number;            // sum of step_start -> step_finish durations
   outputSamples: { at: number; output: number }[]; // one per step_finish
+  steps: { at: number; tokens: Tokens; costUsd: number }[]; // one per step_finish, at its end
   lastAt: number | null;
 }
 
@@ -20,7 +21,7 @@ const OUTPUT_TAIL_LINES = 40;
 
 // Tool names seen in real streams, plus the aliases other agents use for the
 // same work. Matching is case-insensitive on the bare name.
-const SHELL_TOOLS = new Set(["shell", "bash", "sh", "zsh", "execute", "exec", "run", "terminal", "cmd", "powershell", "command"]);
+const SHELL_TOOLS = new Set(["shell", "bash", "sh", "zsh", "exec", "run", "terminal", "cmd", "powershell", "command"]);
 const READ_TOOLS = new Set(["read", "readfile", "read_file", "view", "cat"]);
 const EDIT_TOOLS = new Set(["edit", "multiedit", "multi_edit", "patch", "apply_patch", "str_replace", "replace"]);
 const WRITE_TOOLS = new Set(["write", "writefile", "write_file", "create", "createfile"]);
@@ -158,6 +159,13 @@ function classifyTool(tool: string, input: Rec, state: Rec, task: string): ToolB
   const rawOutput = str(state.output);
   const path = pathOf(input);
 
+  // OpenCode's code mode: it runs JavaScript, not a shell command, so it is a
+  // generic tool. The first line of the code names it.
+  if (name === "execute") {
+    const code = str(input.code) || str(input.command) || str(input.script);
+    return { kind: "tool", title: clip(code ? `code: ${firstLine(code)}` : tool, TOOL_TITLE_MAX) };
+  }
+
   if (SHELL_TOOLS.has(name)) {
     const command = str(input.command) || str(input.cmd) || str(input.code) || str(input.script);
     const title = command ? clip(command.trim().split("\n")[0].trim(), TITLE_MAX) : tool;
@@ -205,16 +213,17 @@ function textAction(
 ): Action {
   const title = firstLine(text);
   const action: Action = { id, at, project: ctx.project, actor, task: ctx.task, kind, title, status: "ok" };
-  // The title is one line and clipped, so keep the whole text when it says
-  // more than the title does.
-  const full = text.trim();
-  if (full.length > title.length) action.output = text.trimEnd();
+  // The title is the first line; the output is only what follows it, so the
+  // first line is never repeated.
+  const output = restOf(text);
+  if (output) action.output = output;
   return action;
 }
 
 export function parseOpencode(raw: string, ctx: { task: string; project: ProjectKey }): OpencodeParse {
   const tokens: Tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
   const outputSamples: { at: number; output: number }[] = [];
+  const steps: { at: number; tokens: Tokens; costUsd: number }[] = [];
   const actor: Actor = `builder:${ctx.task}`;
   const byId = new Map<string, Action>();
   const order: string[] = [];
@@ -262,15 +271,24 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
     if (type === "step_finish") {
       if (stepStart !== null && at > stepStart) modelMs += at - stepStart;
       stepStart = null;
-      costUsd += num(part.cost);
+      const stepCost = num(part.cost);
+      costUsd += stepCost;
       const k = isRec(part.tokens) ? part.tokens : {};
       const cache = isRec(k.cache) ? k.cache : {};
-      tokens.input += num(k.input);
-      tokens.output += num(k.output);
-      tokens.reasoning += num(k.reasoning);
-      tokens.cacheRead += num(cache.read);
-      tokens.cacheWrite += num(cache.write);
-      outputSamples.push({ at, output: num(k.output) });
+      const stepTokens: Tokens = {
+        input: num(k.input),
+        output: num(k.output),
+        reasoning: num(k.reasoning),
+        cacheRead: num(cache.read),
+        cacheWrite: num(cache.write),
+      };
+      tokens.input += stepTokens.input;
+      tokens.output += stepTokens.output;
+      tokens.reasoning += stepTokens.reasoning;
+      tokens.cacheRead += stepTokens.cacheRead;
+      tokens.cacheWrite += stepTokens.cacheWrite;
+      outputSamples.push({ at, output: stepTokens.output });
+      steps.push({ at, tokens: stepTokens, costUsd: stepCost });
       continue;
     }
 
@@ -330,7 +348,7 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
     .map((id) => byId.get(id))
     .filter((a): a is Action => a !== undefined)
     .sort((a, b) => a.at - b.at); // oldest first; Array.sort is stable
-  return { actions, tokens, costUsd, modelMs, outputSamples, lastAt };
+  return { actions, tokens, costUsd, modelMs, outputSamples, steps, lastAt };
 }
 
 export function speedOf(

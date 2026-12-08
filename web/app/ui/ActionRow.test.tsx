@@ -46,7 +46,9 @@ describe("ActionRow", () => {
 
   it("labels the status dot for screen readers", () => {
     render(<ActionRow action={makeAction("command", "running")} />);
-    expect(screen.getByRole("img", { name: "running" })).toBeTruthy();
+    const running = screen.getByRole("img", { name: "running" });
+    expect(running).toBeTruthy();
+    expect(running.className).toContain("status-running");
     cleanup();
 
     render(<ActionRow action={makeAction("command", "error")} />);

@@ -340,6 +340,7 @@ textarea {
 /* ── status dot ── */
 
 .status-dot {
+  box-sizing: border-box;
   display: inline-block;
   flex: none;
   width: 7px;
@@ -348,9 +349,12 @@ textarea {
   background: var(--muted);
 }
 
+/* Running is a hollow ring with a pulsing border. The shape, not only the
+   hue, tells it apart from the filled ok/error/waiting dots. */
 .status-dot.status-running {
-  background: var(--accent);
-  animation: dot-pulse 1.6s ease-in-out infinite;
+  background: transparent;
+  border: 1.5px solid var(--accent);
+  animation: dot-ring-pulse 1.6s ease-in-out infinite;
 }
 
 .status-dot.status-ok {
@@ -370,13 +374,13 @@ textarea {
   height: 6px;
 }
 
-@keyframes dot-pulse {
+@keyframes dot-ring-pulse {
   0%,
   100% {
-    opacity: 1;
+    border-color: var(--accent);
   }
   50% {
-    opacity: 0.4;
+    border-color: var(--border-strong);
   }
 }
 
