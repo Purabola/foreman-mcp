@@ -6,7 +6,7 @@
 //
 // It never calls a model and never reads ~/.foreman. Two env vars let a test
 // watch it from outside:
-//   FAKE_CLAUDE_ARGS  file that gets one JSON array of argv per spawn
+//   FAKE_CLAUDE_ARGS  file that gets one JSON object per spawn: argv, cwd, env
 //   FAKE_CLAUDE_LOG   file that gets every stdin line as it arrives
 import fs from "node:fs";
 import readline from "node:readline";
@@ -16,7 +16,9 @@ const argv = process.argv.slice(2);
 function recordArgs() {
   const file = process.env.FAKE_CLAUDE_ARGS;
   if (!file) return;
-  fs.appendFileSync(file, JSON.stringify({ argv, cwd: process.cwd() }) + "\n");
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) if (typeof value === "string") env[key] = value;
+  fs.appendFileSync(file, JSON.stringify({ argv, cwd: process.cwd(), env }) + "\n");
 }
 recordArgs();
 
@@ -33,6 +35,12 @@ send({
   subtype: "init",
   session_id: sessionId,
   model: "claude-opus-5-5",
+  skills: ["foreman", "antialgorithm", "antislop-design", "ste80-humanizer"],
+  mcp_servers: [
+    { name: "foreman", status: "connected", source: "dynamic" },
+    { name: "shared-memory", status: "connected", source: "dynamic" },
+    { name: "not-connected", status: "failed", source: "dynamic" },
+  ],
   tools: ["Bash", "Read", "Grep", "Glob", "mcp__foreman__wait_any"],
 });
 
@@ -88,7 +96,7 @@ function waitForPermission() {
   });
 }
 
-async function runTurn(text) {
+async function runTurn(text, images) {
   turnNo += 1;
   const turn = turnNo;
 
@@ -97,10 +105,20 @@ async function runTurn(text) {
     process.exit(3);
   }
 
-  const reply = `Fake Opus heard you: ${text}`;
+  if (/\bcompact\b/.test(text)) {
+    send({
+      type: "system",
+      subtype: "compact_boundary",
+      session_id: sessionId,
+      compact_metadata: { trigger: "auto", pre_tokens: 900, post_tokens: 120 },
+    });
+  }
+
+  const heard = images > 0 ? `${text} (+${images} image${images === 1 ? "" : "s"})` : text;
+  const reply = `Fake Opus heard you: ${heard}`;
   messageStart(`msg_${turn}_1`);
   delta("Fake Opus ");
-  delta(`heard you: ${text}`);
+  delta(`heard you: ${heard}`);
   assistant(`msg_${turn}_1`, [textBlock(reply)], usage(100, 12, 1000, 40));
   messageStop();
 
@@ -208,9 +226,22 @@ function onLine(line) {
 
   if (parsed?.type === "user") {
     const content = parsed.message?.content;
-    const text = typeof content === "string" ? content : "";
+    if (typeof content === "string") {
+      if (!content) return;
+      queue = queue.then(() => runTurn(content, 0)).catch(() => {});
+      return;
+    }
+    // Content blocks, as a message with attachments arrives: images and text.
+    if (!Array.isArray(content)) return;
+    const texts = [];
+    let images = 0;
+    for (const block of content) {
+      if (block?.type === "text" && typeof block.text === "string") texts.push(block.text);
+      else if (block?.type === "image") images += 1;
+    }
+    const text = texts.join("\n");
     if (!text) return;
-    queue = queue.then(() => runTurn(text)).catch(() => {});
+    queue = queue.then(() => runTurn(text, images)).catch(() => {});
   }
 }
 
