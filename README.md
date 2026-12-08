@@ -29,6 +29,16 @@ npm run web -- --no-open
 
 It builds `web/dist` when it is missing or older than the app source, then serves it on http://127.0.0.1:4319/ (`PORT` changes the port). If a dashboard already answers on that port, it just opens the tab.
 
+Start at login, as a macOS launch agent:
+
+```
+npm run web -- --install-login-item     # write ~/Library/LaunchAgents/com.foreman.web.plist and start it
+npm run web -- --login-item-status      # plist, launchctl job, and is the server answering
+npm run web -- --uninstall-login-item   # stop it and delete the plist
+```
+
+The login item runs the server with `--no-open`, so login starts the server but opens no tab; `npm run web` still opens the browser, since the server is already running. Output goes to `~/.foreman/web.log`. The server starts the OpenCode service when it is needed, and stops it after the idle time only if the server started it.
+
 Panes, one line each:
 
 - **Dashboard** — what needs you now: builder questions, Opus permission cards, the plan, the builder cards.
