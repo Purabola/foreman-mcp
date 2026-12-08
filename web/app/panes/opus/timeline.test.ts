@@ -1,0 +1,72 @@
+import { describe, expect, it } from "vitest";
+import type { Action } from "../../../shared/types.ts";
+import { conversationActions, groupTimeline, mergeActions } from "./timeline.ts";
+
+const PROJECT = "a1b2c3d4e5f6";
+const AT = Date.UTC(2026, 11, 8, 17, 20, 0);
+
+function action(id: string, overrides: Partial<Action> = {}): Action {
+  return {
+    id,
+    at: AT,
+    project: PROJECT,
+    actor: "opus",
+    kind: "command",
+    title: "npm test",
+    status: "ok",
+    ...overrides,
+  };
+}
+
+describe("groupTimeline", () => {
+  it("groups consecutive tool rows between messages", () => {
+    const blocks = groupTimeline([
+      action("a1", { kind: "read", title: "web/app/store.ts" }),
+      action("a2", { kind: "command", title: "npm test" }),
+      action("a3", { actor: "you", kind: "message", title: "Check tm2" }),
+      action("a4", { kind: "text", title: "tm2 looks right." }),
+      action("a5", { kind: "command", title: "npx tsc" }),
+    ]);
+
+    expect(blocks.map((block) => block.kind)).toEqual(["tools", "you", "opus", "tools"]);
+    const first = blocks[0];
+    expect(first?.kind === "tools" ? first.actions.map((item) => item.id) : []).toEqual([
+      "a1",
+      "a2",
+    ]);
+    const last = blocks[3];
+    expect(last?.kind === "tools" ? last.actions.map((item) => item.id) : []).toEqual(["a5"]);
+  });
+
+  it("keeps two messages apart even when no tool row sits between them", () => {
+    const blocks = groupTimeline([
+      action("m1", { actor: "you", kind: "message", title: "One" }),
+      action("m2", { kind: "message", title: "Two" }),
+    ]);
+    expect(blocks.map((block) => block.kind)).toEqual(["you", "opus"]);
+  });
+});
+
+describe("mergeActions", () => {
+  it("dedupes by id, sorts oldest first and lets the later copy win", () => {
+    const old = action("same", { at: AT + 2, title: "old" });
+    const fresh = action("same", { at: AT + 2, title: "fresh" });
+    const earlier = action("earlier", { at: AT + 1 });
+
+    const merged = mergeActions([old], [fresh, earlier]);
+    expect(merged.map((item) => item.id)).toEqual(["earlier", "same"]);
+    expect(merged[1]?.title).toBe("fresh");
+  });
+});
+
+describe("conversationActions", () => {
+  it("drops builder rows and permission rows", () => {
+    const rows = conversationActions([
+      action("tool", { kind: "read" }),
+      action("perm", { kind: "permission" }),
+      action("builder", { actor: "builder:tm2" }),
+      action("you", { actor: "you", kind: "message" }),
+    ]);
+    expect(rows.map((item) => item.id)).toEqual(["tool", "you"]);
+  });
+});

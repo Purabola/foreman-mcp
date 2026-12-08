@@ -1,10 +1,525 @@
-import { Panel } from "../../ui/Panel.tsx";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { Action, OpusSessionInfo, OpusState, PermissionRequest, Project } from "../../../shared/types.ts";
+import {
+  getActions,
+  getOpusSessions,
+  interruptOpus,
+  messageOpus,
+  newOpusSession,
+  resolvePermission,
+} from "../../api.ts";
+import { useRoute } from "../../router.ts";
+import { useStore } from "../../store.ts";
+import { ActionRow } from "../../ui/ActionRow.tsx";
+import { Button } from "../../ui/Button.tsx";
 import { EmptyState } from "../../ui/EmptyState.tsx";
+import { OpusStrip } from "../../ui/OpusStrip.tsx";
+import { Panel } from "../../ui/Panel.tsx";
+import { PermissionCard } from "../../ui/PermissionCard.tsx";
+import { Tag } from "../../ui/Tag.tsx";
+import { IconChevron } from "../../ui/icons.tsx";
+import { Composer } from "./Composer.tsx";
+import { RichText } from "./markdown.tsx";
+import { conversationActions, groupTimeline, isTurnRunning, mergeActions } from "./timeline.ts";
+import "./opus.css";
+
+const HISTORY_LIMIT = 300;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** The project with the most recent activity, for when the URL names none. */
+function newestProject(projects: Project[]): Project | undefined {
+  let newest: Project | undefined;
+  for (const project of projects) {
+    if (newest === undefined || (project.lastActivityAt ?? 0) > (newest.lastActivityAt ?? 0)) {
+      newest = project;
+    }
+  }
+  return newest;
+}
+
+/** The ?sample mode never touches the network. */
+function isSampleMode(): boolean {
+  return typeof window !== "undefined" && new URLSearchParams(window.location.search).has("sample");
+}
+
+function messageOf(failure: unknown): string {
+  return failure instanceof Error ? failure.message : String(failure);
+}
+
+function two(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+/** Dec 8 17:20, local time. */
+function formatWhen(at: number): string {
+  const date = new Date(at);
+  return `${MONTHS[date.getMonth()] ?? ""} ${date.getDate()} ${two(date.getHours())}:${two(
+    date.getMinutes(),
+  )}`;
+}
+
+function clipTitle(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length <= 90 ? flat : `${flat.slice(0, 87)}…`;
+}
+
+/** In sample mode there is no server, so the session list comes from the state. */
+function sessionsFromState(
+  opus: OpusState | undefined,
+  actions: Action[],
+  snapshotAt: number,
+): OpusSessionInfo[] {
+  if (opus === undefined || opus.sessionId === null) return [];
+  const first = actions.find((action) => action.actor === "you" && action.kind === "message");
+  return [
+    {
+      id: opus.sessionId,
+      project: opus.project,
+      startedAt: first?.at ?? opus.since,
+      lastAt: snapshotAt,
+      firstMessage: first === undefined ? "No messages yet" : clipTitle(first.title),
+      current: true,
+    },
+  ];
+}
+
+interface SessionsMenuProps {
+  sessions: OpusSessionInfo[];
+  error: string | null;
+}
+
+function SessionsMenu({ sessions, error }: SessionsMenuProps) {
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open]);
+
+  return (
+    <div className="sessions">
+      <Button
+        size="sm"
+        aria-expanded={open}
+        aria-haspopup="true"
+        onClick={() => setOpen((value) => !value)}
+      >
+        Sessions
+        <span className="sessions-count">{sessions.length}</span>
+      </Button>
+
+      {open && (
+        <div className="sessions-menu">
+          {error !== null ? (
+            <p className="sessions-note" role="alert">
+              Could not load sessions: {error}
+            </p>
+          ) : sessions.length === 0 ? (
+            <p className="sessions-note">No sessions yet. Sending a message starts one.</p>
+          ) : (
+            <ul className="sessions-list">
+              {sessions.map((session) => (
+                <li key={session.id} className="sessions-item">
+                  <span className="sessions-when">{formatWhen(session.startedAt)}</span>
+                  <span className="sessions-first" title={session.firstMessage}>
+                    {session.firstMessage}
+                  </span>
+                  {session.current && <Tag tone="accent">current</Tag>}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface ToolGroupProps {
+  actions: Action[];
+  /** Open while this turn is running; collapses when the turn ends. */
+  autoOpen: boolean;
+}
+
+/** One run of tool rows between two messages, behind a collapsible line. */
+function ToolGroup({ actions, autoOpen }: ToolGroupProps) {
+  const [open, setOpen] = useState(autoOpen);
+  const [lastAuto, setLastAuto] = useState(autoOpen);
+
+  if (autoOpen !== lastAuto) {
+    setLastAuto(autoOpen);
+    setOpen(autoOpen);
+  }
+
+  const count = actions.length;
+
+  return (
+    <div className="tool-group">
+      <button
+        type="button"
+        className="tool-group-head"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span className={open ? "tool-group-chevron is-open" : "tool-group-chevron"}>
+          <IconChevron size={12} />
+        </span>
+        <span className="tool-group-label">
+          {count} tool {count === 1 ? "call" : "calls"}
+        </span>
+      </button>
+
+      {open && (
+        <div className="tool-group-body">
+          {actions.map((action) => (
+            <ActionRow
+              key={action.id}
+              action={action}
+              maxLines={4}
+              showActor={action.actor !== "opus"}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function messageText(action: Action): string {
+  if (
+    action.output === undefined ||
+    action.output.length === 0 ||
+    action.output === action.title
+  ) {
+    return action.title;
+  }
+  return `${action.title}\n\n${action.output}`;
+}
+
+function OpusMessage({ action }: { action: Action }) {
+  return (
+    <div className="msg msg-opus">
+      <div className="msg-body">
+        <RichText text={messageText(action)} />
+      </div>
+    </div>
+  );
+}
+
+interface OpusViewProps {
+  project: Project;
+  opus: OpusState | undefined;
+  permissions: PermissionRequest[];
+  /** Every store action for this project; builder rows are dropped here. */
+  actions: Action[];
+  streamText: string;
+  snapshotAt: number;
+}
+
+function OpusView({ project, opus, permissions, actions, streamText, snapshotAt }: OpusViewProps) {
+  const key = project.key;
+  const sample = isSampleMode();
+
+  const [history, setHistory] = useState<Action[]>([]);
+  const [sessions, setSessions] = useState<OpusSessionInfo[]>([]);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [sessionsRev, setSessionsRev] = useState(0);
+  const [confirmNew, setConfirmNew] = useState(false);
+  const [busy, setBusy] = useState<"new" | "interrupt" | null>(null);
+  const [opError, setOpError] = useState<string | null>(null);
+
+  const threadRef = useRef<HTMLDivElement | null>(null);
+  const [pinned, setPinned] = useState(true);
+
+  const timeline = useMemo(
+    () => conversationActions(mergeActions(history, actions)),
+    [history, actions],
+  );
+
+  // History for this project, fetched once when the pane opens.
+  useEffect(() => {
+    setHistory([]);
+    if (isSampleMode()) return;
+    let cancelled = false;
+    Promise.all([
+      getActions({ project: key, actor: "opus", limit: HISTORY_LIMIT }),
+      getActions({ project: key, actor: "you", limit: HISTORY_LIMIT }),
+    ])
+      .then(([opusHistory, youHistory]) => {
+        if (!cancelled) setHistory([...opusHistory, ...youHistory]);
+      })
+      .catch(() => {
+        // History is best effort; the live stream still renders.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [key]);
+
+  // The session list comes from the server; sample mode derives it from state.
+  useEffect(() => {
+    if (sample) return;
+    let cancelled = false;
+    setSessionsError(null);
+    getOpusSessions(key)
+      .then((list) => {
+        if (!cancelled) setSessions(list);
+      })
+      .catch((failure: unknown) => {
+        if (cancelled) return;
+        setSessions([]);
+        setSessionsError(messageOf(failure));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [key, sessionsRev, sample]);
+
+  const sampleSessions = useMemo(
+    () => (sample ? sessionsFromState(opus, timeline, snapshotAt) : []),
+    [sample, opus, timeline, snapshotAt],
+  );
+  const sessionList = sample ? sampleSessions : sessions;
+
+  const running = isTurnRunning(opus);
+  const phase = opus?.phase ?? "offline";
+  const streaming = running ? streamText : "";
+  const blocks = groupTimeline(timeline);
+  const lastYou = blocks.findLastIndex((block) => block.kind === "you");
+  const offline = phase === "offline";
+
+  const contentKey = `${timeline.length}:${streaming.length}:${permissions.length}`;
+
+  useLayoutEffect(() => {
+    if (!pinned) return;
+    const thread = threadRef.current;
+    if (thread !== null) thread.scrollTop = thread.scrollHeight;
+  }, [contentKey, pinned]);
+
+  useEffect(() => {
+    setPinned(true);
+    setConfirmNew(false);
+    setOpError(null);
+  }, [key]);
+
+  const onScroll = () => {
+    const thread = threadRef.current;
+    if (thread === null) return;
+    const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 32;
+    setPinned(atBottom);
+  };
+
+  const jumpToLatest = () => {
+    setPinned(true);
+    const thread = threadRef.current;
+    if (thread !== null) thread.scrollTop = thread.scrollHeight;
+  };
+
+  const send = async (text: string): Promise<void> => {
+    await messageOpus(key, text);
+    setPinned(true);
+  };
+
+  const interrupt = async () => {
+    if (busy !== null) return;
+    setBusy("interrupt");
+    setOpError(null);
+    try {
+      await interruptOpus(key);
+    } catch (failure) {
+      setOpError(messageOf(failure));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const startNew = async () => {
+    if (busy !== null) return;
+    setBusy("new");
+    setOpError(null);
+    try {
+      await newOpusSession(key);
+      setConfirmNew(false);
+      setSessionsRev((value) => value + 1);
+    } catch (failure) {
+      setOpError(messageOf(failure));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const placeholder = offline
+    ? `Message Opus to start a session in ${project.name}`
+    : "Message Opus";
+
+  return (
+    <div className="opus-pane">
+      <OpusStrip opus={opus} />
+
+      <div className="opus-toolbar">
+        <SessionsMenu sessions={sessionList} error={sessionsError} />
+        <div className="opus-toolbar-actions">
+          <Button size="sm" onClick={() => setConfirmNew(true)} disabled={busy !== null}>
+            New session
+          </Button>
+          {running && (
+            <Button
+              variant="danger"
+              size="sm"
+              onClick={() => void interrupt()}
+              disabled={busy !== null}
+            >
+              Interrupt
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {confirmNew && (
+        <div className="opus-confirm">
+          <span className="opus-confirm-text">
+            Start a new session? This one stays in the list.
+          </span>
+          <div className="opus-confirm-actions">
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => void startNew()}
+              disabled={busy !== null}
+            >
+              Start session
+            </Button>
+            <Button size="sm" onClick={() => setConfirmNew(false)} disabled={busy !== null}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {opError !== null && (
+        <p className="opus-error" role="alert">
+          {opError}
+        </p>
+      )}
+
+      <section className="panel opus-chat">
+        <div className="opus-thread" ref={threadRef} onScroll={onScroll}>
+          {blocks.length === 0 && streaming.length === 0 && permissions.length === 0 && (
+            <EmptyState
+              title="No conversation yet"
+              body={
+                offline
+                  ? `Sending a message starts a session in ${project.name}.`
+                  : "Opus's messages and tool calls will appear here."
+              }
+            />
+          )}
+
+          {blocks.map((block, index) => {
+            if (block.kind === "you") {
+              return (
+                <div key={`you-${block.action.id}`} className="msg msg-you">
+                  <span className="msg-label">you</span>
+                  <div className="msg-body">
+                    <RichText text={messageText(block.action)} />
+                  </div>
+                </div>
+              );
+            }
+            if (block.kind === "opus") {
+              return <OpusMessage key={`opus-${block.action.id}`} action={block.action} />;
+            }
+            return (
+              <ToolGroup
+                key={`tools-${block.actions[0]?.id ?? index}`}
+                actions={block.actions}
+                autoOpen={running && index > lastYou}
+              />
+            );
+          })}
+
+          {streaming.length > 0 && (
+            <div className="msg msg-opus is-streaming">
+              <div className="msg-body">
+                <RichText text={streaming} caret />
+              </div>
+            </div>
+          )}
+
+          {permissions.map((request) => (
+            <PermissionCard
+              key={request.id}
+              request={request}
+              onResolve={async (allow) => {
+                await resolvePermission(request.id, allow);
+              }}
+            />
+          ))}
+        </div>
+
+        {!pinned && (
+          <div className="opus-jump">
+            <Button size="sm" onClick={jumpToLatest}>
+              <IconChevron size={12} className="opus-jump-icon" />
+              Jump to latest
+            </Button>
+          </div>
+        )}
+
+        <div className="opus-compose">
+          <Composer placeholder={placeholder} onSend={send} />
+        </div>
+      </section>
+    </div>
+  );
+}
 
 export function OpusPane() {
+  const snapshot = useStore((state) => state.snapshot);
+  const actionsByProject = useStore((state) => state.actions);
+  const opusTextByProject = useStore((state) => state.opusText);
+  const route = useRoute();
+
+  const projects = snapshot?.projects ?? [];
+  const routedKey = route.kind === "pane" || route.kind === "builder" ? route.project : null;
+  const project =
+    (routedKey === null ? undefined : projects.find((item) => item.key === routedKey)) ??
+    newestProject(projects);
+
+  if (snapshot === null) {
+    return (
+      <Panel title="Opus">
+        <EmptyState
+          title="Connecting"
+          body="Waiting for the first snapshot from the foreman server."
+        />
+      </Panel>
+    );
+  }
+
+  if (project === undefined) {
+    return (
+      <Panel title="Opus">
+        <EmptyState
+          title="No projects yet"
+          body="Start the foreman server and open a project to talk to Opus here."
+        />
+      </Panel>
+    );
+  }
+
   return (
-    <Panel title="Opus">
-      <EmptyState title="Built in a later phase" />
-    </Panel>
+    <OpusView
+      project={project}
+      opus={snapshot.opus.find((item) => item.project === project.key)}
+      permissions={snapshot.permissions.filter((request) => request.project === project.key)}
+      actions={actionsByProject[project.key] ?? []}
+      streamText={opusTextByProject[project.key] ?? ""}
+      snapshotAt={snapshot.at}
+    />
   );
 }

@@ -2,6 +2,7 @@ import type { OpusPhase, OpusState } from "../../shared/types.ts";
 import { Tag } from "./Tag.tsx";
 import type { TagTone } from "./Tag.tsx";
 import { Button } from "./Button.tsx";
+import "./OpusStrip.css";
 
 /** The phase word shown in the tag. Plain words, no hype. */
 const PHASE_WORD: Record<OpusPhase, string> = {
@@ -51,15 +52,18 @@ function formatSpan(ms: number): string {
 
 export interface OpusStripProps {
   opus: OpusState | undefined;
-  /** Route to the Opus pane for this project. */
-  onOpen(): void;
+  /**
+   * Route to the Opus pane for this project. Omit it to render the strip
+   * without its Message button: the Opus pane has its own composer.
+   */
+  onOpen?: () => void;
 }
 
 /**
  * The top strip of the dashboard: one row with the Opus label, its phase, what
- * it is doing, how long it has been in that phase, tokens, speed and the button
- * to talk to it. The markup is a Panel head with no body, so the row keeps the
- * panel look at one line of height.
+ * it is doing, how long it has been in that phase, tokens, speed and, when
+ * `onOpen` is passed, the button to talk to it. The markup is a Panel head with
+ * no body, so the row keeps the panel look at one line of height.
  */
 export function OpusStrip({ opus, onOpen }: OpusStripProps) {
   const phase: OpusPhase = opus?.phase ?? "offline";
@@ -87,9 +91,11 @@ export function OpusStrip({ opus, onOpen }: OpusStripProps) {
             {speed === null ? "— tok/s" : `${speed.toFixed(1)} tok/s`}
           </span>
         </span>
-        <Button variant="primary" size="sm" onClick={onOpen}>
-          {offline ? "Start Opus" : "Message Opus"}
-        </Button>
+        {onOpen !== undefined && (
+          <Button variant="primary" size="sm" onClick={onOpen}>
+            {offline ? "Start Opus" : "Message Opus"}
+          </Button>
+        )}
       </div>
     </section>
   );
