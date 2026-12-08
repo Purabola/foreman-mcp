@@ -85,9 +85,12 @@ test("F run: wall time, tokens, builders, limits and cost", (t) => {
   assert.deepEqual(m.opus.tokens, { input: 4_070, output: 54_700, cacheRead: 2_716_000, cacheWrite: 248_000 });
   assert.equal(m.opus.firstCallCacheRead, 25_000);
   near(m.opus.tokPerSec, 54_700 / (40 * 20), "opus generation speed");
-  // 4,070 in, 54,700 out, 2,716,000 cache read, 248,000 cache write at
-  // $4/$20/$0.20/$5 per MTok.
-  near(m.opus.costUsd, 2.89348, "opus cost");
+  // 4,070 in, 54,700 out, 2,716,000 cache read, 248,000 cache write, all
+  // 1-hour writes at $8/MTok ($4 in, $20 out, $0.20 read).
+  near(m.opus.costUsd, 3.63748, "opus cost");
+  // The CLI's own number for the session, summed over its two turns.
+  near(m.opus.costUsdReported, 3.63748, "reported opus cost");
+  assert.equal(m.builders.costUsdReported, null, "DeepSeek builders are not in the Claude result");
 
   // 3 builders of 50, 58 and 44 steps: 120 input and 1,200 output plus 600
   // reasoning tokens a step, reading a 20k context that grows 1.1k a step.
@@ -111,7 +114,7 @@ test("F run: wall time, tokens, builders, limits and cost", (t) => {
   assert.deepEqual(m.builders.modelUsageCrossCheck, { reportedByResult: null, fromTranscripts: null, match: null });
 
   assert.deepEqual(m.totals.tokens, { input: 22_310, output: 237_100, cacheRead: 9_962_400, cacheWrite: 248_000 });
-  near(m.totals.costUsd, 3.0821152, "total cost");
+  near(m.totals.costUsd, 3.8261152, "total cost");
 
   assert.deepEqual(m.limits.claude.fiveHour, { before: 42, after: 46, delta: 4 });
   assert.deepEqual(m.limits.claude.sevenDay, { before: 61, after: 63, delta: 2 });
@@ -173,7 +176,25 @@ test("C run: subagent tokens, peak concurrency above 3 and the modelUsage check"
   assert.deepEqual(m.limits.claude.fiveHour, { before: 40, after: 45, delta: 5 });
 
   assert.deepEqual(m.totals.tokens, { input: 5_292, output: 283_350, cacheRead: 7_808_000, cacheWrite: 643_200 });
-  near(m.totals.costUsd, 10.465768, "total cost: Claude rates for both orchestrator and subagents");
+  // The subagent tool is called "Task" in 2.1.330; it must count like "Agent".
+  assert.deepEqual(m.process.toolCallsByName, {
+    Read: 8,
+    Grep: 5,
+    Bash: 6,
+    Glob: 1,
+    Task: 4,
+    Edit: 3,
+    Write: 2,
+  });
+  assert.equal(m.process.toolCalls, 29);
+
+  near(m.opus.costUsd, 2.40944, "orchestrator cost");
+  near(m.builders.costUsd, 9.985928, "subagent cost");
+  // total_cost_usd covers the whole session, subagents included.
+  near(m.opus.costUsdReported, 12.395368, "reported session cost");
+  // modelUsage's costUSD minus the orchestrator's share is the subagents' cost.
+  near(m.builders.costUsdReported, 9.985928, "reported subagent cost");
+  near(m.totals.costUsd, 12.395368, "total cost: Claude rates for both orchestrator and subagents");
   assert.deepEqual(m.flags, ["over-concurrency"]);
 });
 
@@ -193,12 +214,19 @@ test("C run at the cap: no final result, no modelUsage, nulls and flags", (t) =>
 
   assert.equal(m.builders.count, 3);
   assert.equal(m.builders.peakConcurrency, 3);
+  // This run predates the rename: the same launches arrive as "Agent".
+  assert.equal(m.process.toolCallsByName.Agent, 3);
+  assert.equal(m.process.toolCallsByName.Task, undefined);
   assert.deepEqual(m.builders.tokens, { input: 216, output: 237_600, reasoning: 0, cacheRead: 5_400_200, cacheWrite: 432_000 });
   assert.equal(m.builders.modelUsageCrossCheck.reportedByResult, null);
   assert.equal(m.builders.modelUsageCrossCheck.match, null);
   assert.deepEqual(m.builders.modelUsageCrossCheck.fromTranscripts, { input: 216, output: 237_600, reasoning: 0, cacheRead: 5_400_200, cacheWrite: 432_000 });
 
-  near(m.totals.costUsd, 10.24314, "total cost");
+  near(m.opus.costUsd, 2.848736, "orchestrator cost");
+  near(m.builders.costUsd, 9.288904, "subagent cost");
+  assert.equal(m.opus.costUsdReported, null);
+  assert.equal(m.builders.costUsdReported, null);
+  near(m.totals.costUsd, 12.13764, "total cost");
 });
 
 test("F run: the builder's own test run is the first pass when nothing else passes", (t) => {
@@ -226,7 +254,11 @@ test("F run: the builder's own test run is the first pass when nothing else pass
   assert.equal(m.process.autoRetries, 1);
   assert.deepEqual(m.limits.go.rolling, { before: 40, after: 47, delta: 7 });
   assert.deepEqual(m.limits.go.weekly, { before: 33, after: 35, delta: 2 });
-  near(m.totals.costUsd, 3.1502821, "total cost");
+  // Every fifth message wrote a 5-minute cache entry ($5/MTok) instead of a
+  // 1-hour one, so 49,200 writes are 5m and 196,800 are 1h.
+  near(m.opus.costUsd, 3.587056, "opus cost with a mixed cache-write split");
+  near(m.opus.costUsdReported, 3.587056, "reported opus cost");
+  near(m.totals.costUsd, 3.7406821, "total cost");
   assert.deepEqual(m.flags, []);
 });
 
@@ -372,6 +404,73 @@ test("a dry run is skipped when no --run is given", (t) => {
   assert.ok(fs.existsSync(path.join(root, "runs", F1, "metrics.json")));
 });
 
+test("the fixture's modelUsage carries exactly the recorded field names", () => {
+  const stream = path.join(FIXTURE, "runs", F1, "raw", "stream.jsonl");
+  const results = fs.readFileSync(stream, "utf8").trim().split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((row) => row.type === "result");
+  assert.ok(results.length >= 1, "no result line in the fixture");
+  const usage = results[results.length - 1].modelUsage["claude-opus-5-5"];
+  assert.deepEqual(Object.keys(usage).sort(), [
+    "cacheCreationInputTokens",
+    "cacheReadInputTokens",
+    "contextWindow",
+    "costUSD",
+    "inputTokens",
+    "outputTokens",
+  ]);
+  assert.equal(usage.contextWindow, 1_000_000);
+  // And the assistant usage carries the cache_creation split.
+  const assistant = fs.readFileSync(stream, "utf8").trim().split("\n")
+    .map((line) => JSON.parse(line))
+    .find((row) => row.type === "assistant");
+  assert.ok(assistant.message.usage.cache_creation, "no usage.cache_creation");
+  assert.equal(
+    assistant.message.usage.cache_creation.ephemeral_1h_input_tokens
+      + assistant.message.usage.cache_creation.ephemeral_5m_input_tokens,
+    assistant.message.usage.cache_creation_input_tokens,
+  );
+});
+
+test("a result whose total_cost_usd disagrees with the tokens is flagged", (t) => {
+  const root = tempRoot(t);
+  const stream = path.join(root, "runs", F1, "raw", "stream.jsonl");
+  const patched = fs.readFileSync(stream, "utf8").trim().split("\n").map((line) => {
+    const row = JSON.parse(line);
+    if (row.type !== "result") return line;
+    row.total_cost_usd = 5; // two turns -> $10 reported against $3.64 priced
+    return JSON.stringify(row);
+  });
+  fs.writeFileSync(stream, patched.join("\n") + "\n");
+
+  collect(root);
+  const m = metricsOf(root, F1);
+  near(m.opus.costUsd, 3.63748, "our own price");
+  near(m.opus.costUsdReported, 10, "the patched result total");
+  assert.deepEqual(m.flags, ["cost-mismatch"]);
+});
+
+test("cache writes are priced at the 5-minute rate when the usage says so", (t) => {
+  const root = tempRoot(t);
+  const stream = path.join(root, "runs", F1, "raw", "stream.jsonl");
+  const patched = fs.readFileSync(stream, "utf8").trim().split("\n").map((line) => {
+    const row = JSON.parse(line);
+    const usage = row.type === "assistant" && row.message ? row.message.usage : null;
+    if (!usage || !usage.cache_creation) return line;
+    usage.cache_creation.ephemeral_5m_input_tokens = usage.cache_creation_input_tokens;
+    usage.cache_creation.ephemeral_1h_input_tokens = 0;
+    return JSON.stringify(row);
+  });
+  fs.writeFileSync(stream, patched.join("\n") + "\n");
+
+  collect(root);
+  const m = metricsOf(root, F1);
+  // 248,000 writes at $5 instead of $8: $3.63748 - $0.744.
+  near(m.opus.costUsd, 2.89348, "5-minute cache writes");
+  // The result line still reports the 1-hour price, so the two disagree.
+  assert.deepEqual(m.flags, ["cost-mismatch"]);
+});
+
 // ── the small pure rules ──
 
 test("testsPassed reads node:test and Playwright summaries", () => {
@@ -394,6 +493,18 @@ test("costOf bills reasoning as output only when asked", () => {
   near(costOf(tokens, rates, false), 3, "Claude");
   near(costOf(tokens, rates, true), 4, "OpenCode");
   assert.equal(costOf(tokens, { input: 1 }), null);
+});
+
+test("costOf prices cache writes by tier and falls back to the 1-hour rate", () => {
+  const rates = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 8, cacheWrite5m: 5, cacheWrite1h: 8 };
+  const base = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 1_000_000 };
+  near(costOf({ ...base, cacheWrite5m: 1_000_000 }, rates), 5, "1M 5-minute writes");
+  near(costOf({ ...base, cacheWrite1h: 1_000_000 }, rates), 8, "1M 1-hour writes");
+  near(costOf(base, rates), 8, "unclassified writes at the 1-hour rate");
+  // The recorded 2.1.330 result line: input 2, output 182, cache read 8,086,
+  // 7,001 1-hour cache writes = $0.0612732.
+  const smoke = { input: 2, output: 182, reasoning: 0, cacheRead: 8_086, cacheWrite: 7_001, cacheWrite1h: 7_001 };
+  near(costOf(smoke, rates), 0.0612732, "the smoke run's result line");
 });
 
 test("withFirstDeltaTimes fills tFirst from the message start and first delta", () => {

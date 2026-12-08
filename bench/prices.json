@@ -4,8 +4,16 @@
     "https://platform.claude.com/docs/en/about-claude/pricing",
     "https://models.dev/api.json (provider opencode-go, model deepseek-v4.1-flash)"
   ],
+  "notes": "Claude cache writes are priced per tier: 1-hour entries at 2x input ($8/MTok on Opus 5.5) and 5-minute entries at 1.25x input ($5/MTok). Claude Code 2.1.330 writes 1-hour entries, so cost uses cacheWrite1h whenever the usage does not say which tier it wrote. `cacheWrite` is kept at the 1-hour rate for readers that know only one rate.",
   "models": {
-    "claude-opus-5-5": { "input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 5 },
+    "claude-opus-5-5": {
+      "input": 4,
+      "output": 20,
+      "cacheRead": 0.2,
+      "cacheWrite": 8,
+      "cacheWrite5m": 5,
+      "cacheWrite1h": 8
+    },
     "deepseek-v4.1-flash": { "input": 0.15, "output": 0.6, "cacheRead": 0.003, "cacheWrite": 0 }
   }
 }

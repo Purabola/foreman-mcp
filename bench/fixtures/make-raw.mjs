@@ -22,6 +22,11 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
+// The same table collect.mjs prices with, so the result lines' own costUSD and
+// total_cost_usd agree with what collect computes from the tokens.
+const PRICES = JSON.parse(fs.readFileSync(path.join(HERE, "..", "prices.json"), "utf8"));
+const CLAUDE = PRICES.models["claude-opus-5-5"];
+
 const args = process.argv.slice(2);
 const outAt = args.indexOf("--out");
 const OUT = outAt >= 0 ? path.resolve(args[outAt + 1]) : path.join(HERE, "root");
@@ -57,8 +62,8 @@ const F2_TOOLS = [
   "Grep", "mcp__foreman__merge", "Read", "Bash", "Grep", "Read", "Bash", "Read",
 ];
 const C1_TOOLS = [
-  "Read", "Grep", "Bash", "Read", "Glob", "Agent", "Read", "Edit", "Agent", "Agent",
-  "Bash", "Read", "Agent", "Grep", "Bash", "Edit", "Read", "Write", "Read", "Bash",
+  "Read", "Grep", "Bash", "Read", "Glob", "Task", "Read", "Edit", "Task", "Task",
+  "Bash", "Read", "Task", "Grep", "Bash", "Edit", "Read", "Write", "Read", "Bash",
   "Grep", "Edit", "Bash", "Read", "Grep", "Write", "Read", "Grep", "Bash",
 ];
 const C2_TOOLS = [
@@ -246,6 +251,8 @@ const RUNS = [
     }),
     // This run's builders also report the tokens they wrote to the cache.
     builder: { input: 120, output: 1_200, reasoning: 600, cacheBase: 20_000, cacheStep: 1_300, cacheWrite: 500 },
+    // Every fifth message wrote a 5-minute cache entry instead of a 1-hour one.
+    fiveMinuteEvery: 5,
     nudges: [],
     smokeChecks: [],
     rateFirst: { fiveHour: 0.55, sevenDay: 0.62 },
@@ -324,6 +331,44 @@ function usageOf(run, i) {
   return run.usage(i);
 }
 
+// How a message's cache write was billed: Claude Code 2.1.330 writes 1-hour
+// entries. A run may mark every nth message as a 5-minute write so the fixture
+// covers both price tiers.
+function writeSplit(run, cacheWrite, i) {
+  if (run.fiveMinuteEvery && i % run.fiveMinuteEvery === 0) return { five: cacheWrite, one: 0 };
+  return { five: 0, one: cacheWrite };
+}
+
+// Usage one API message reports, exactly as an assistant line carries it.
+function messageUsage(usage, split) {
+  return {
+    input_tokens: usage.input,
+    cache_creation_input_tokens: usage.cacheWrite,
+    cache_read_input_tokens: usage.cacheRead,
+    output_tokens: usage.output,
+    cache_creation: {
+      ephemeral_1h_input_tokens: split.one,
+      ephemeral_5m_input_tokens: split.five,
+    },
+  };
+}
+
+// Cost of one token count at the Claude rates, with the cache-write tiers.
+function claudeCost(tokens) {
+  const rate5m = CLAUDE.cacheWrite5m ?? CLAUDE.cacheWrite;
+  const rate1h = CLAUDE.cacheWrite1h ?? CLAUDE.cacheWrite;
+  const five = tokens.five || 0;
+  const one = tokens.one || 0;
+  const unclassified = Math.max(0, (tokens.cacheWrite || 0) - five - one);
+  return (
+    (tokens.input || 0) * CLAUDE.input +
+    (tokens.output || 0) * CLAUDE.output +
+    (tokens.cacheRead || 0) * CLAUDE.cacheRead +
+    five * rate5m +
+    (one + unclassified) * rate1h
+  ) / 1e6;
+}
+
 function messageAt(run, i) {
   const span = run.wallMs - 140_000;
   return run.promptAt + 40_000 + Math.round((i - 1) * span / (run.messages - 1));
@@ -378,16 +423,19 @@ function streamLines(run) {
 
   // Tokens of the turn in progress and of the turns that ended before it: the
   // result line's modelUsage is the session's cumulative count.
-  let turn = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  let cumulative = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  let turn = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, five: 0, one: 0 };
+  let cumulative = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, five: 0, one: 0 };
 
   for (let i = 1; i <= run.messages; i++) {
     const at = messageAt(run, i);
     const usage = usageOf(run, i);
+    const split = writeSplit(run, usage.cacheWrite, i);
     turn.input += usage.input;
     turn.output += usage.output;
     turn.cacheRead += usage.cacheRead;
     turn.cacheWrite += usage.cacheWrite;
+    turn.five += split.five;
+    turn.one += split.one;
     const msgId = `msg_01Bench${run.arm}${String(i).padStart(3, "0")}`;
     const endsTurn = run.turnEnds.includes(i);
     const tool = endsTurn ? null : toolFor(i);
@@ -423,12 +471,7 @@ function streamLines(run) {
       content: [...thinking, ...text, ...toolBlock],
       stop_reason: endsTurn ? "end_turn" : "tool_use",
       stop_sequence: null,
-      usage: {
-        input_tokens: usage.input,
-        cache_creation_input_tokens: usage.cacheWrite,
-        cache_read_input_tokens: usage.cacheRead,
-        output_tokens: usage.output,
-      },
+      usage: messageUsage(usage, split),
     };
     const line = {
       type: "assistant",
@@ -481,7 +524,7 @@ function streamLines(run) {
     if (run.turnEnds.includes(i)) {
       for (const key of Object.keys(cumulative)) cumulative[key] += turn[key];
       const usageThisTurn = { ...turn };
-      turn = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+      turn = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, five: 0, one: 0 };
       const lastTurn = i === run.messages;
       const resultAt = lastTurn ? run.promptAt + run.wallMs : at + 3_000;
       if (lastTurn && !run.finalResult) continue; // capped before the final result
@@ -505,9 +548,12 @@ function streamLines(run) {
 }
 
 // A result line. modelUsage is the session's cumulative count up to this turn,
-// which for a C run's single turn is the orchestrator plus the subagents.
+// which for a C run's single turn is the orchestrator plus the subagents. The
+// field names are exactly the ones a 2.1.330 result carries; costUSD and
+// total_cost_usd are computed from bench/prices.json so collect can check them.
 function resultLine(run, cumulative, usageThisTurn) {
-  const builders = run.modelUsageAddsBuilders ? totalTranscriptUsage(run) : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const builders = run.modelUsageAddsBuilders ? builderUsage(run) : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, five: 0, one: 0 };
+  const builderCost = run.modelUsageAddsBuilders ? claudeCost(builders) : 0;
   return {
     type: "result",
     subtype: "success",
@@ -515,25 +561,20 @@ function resultLine(run, cumulative, usageThisTurn) {
     duration_ms: run.wallMs,
     result: "The game is implemented and the visible tests pass.",
     session_id: run.sessionId,
-    total_cost_usd: 1.23,
-    usage: {
-      input_tokens: usageThisTurn.input,
-      output_tokens: usageThisTurn.output,
-      cache_read_input_tokens: usageThisTurn.cacheRead,
-      cache_creation_input_tokens: usageThisTurn.cacheWrite,
-    },
+    // A turn's own cost; the results of several turns add up to the session's.
+    total_cost_usd: claudeCost(usageThisTurn) + builderCost,
+    usage: messageUsage(
+      { input: usageThisTurn.input, output: usageThisTurn.output, cacheRead: usageThisTurn.cacheRead, cacheWrite: usageThisTurn.cacheWrite },
+      { five: usageThisTurn.five, one: usageThisTurn.one },
+    ),
     modelUsage: {
       "claude-opus-5-5": {
         inputTokens: cumulative.input + builders.input,
         outputTokens: cumulative.output + builders.output,
         cacheReadInputTokens: cumulative.cacheRead + builders.cacheRead,
         cacheCreationInputTokens: cumulative.cacheWrite + builders.cacheWrite,
-        thinkingTokens: 0,
-        webSearchRequests: 0,
-        costUSD: 1.23,
+        costUSD: claudeCost(cumulative) + builderCost,
         contextWindow: 1_000_000,
-        maxOutputTokens: 128_000,
-        provider: "firstParty",
       },
     },
     permission_denials: [],
@@ -550,6 +591,12 @@ function transcriptMessageUsage(spec, index) {
     cacheRead: spec.cacheReadBase + spec.cacheReadStep * index,
     cacheWrite: spec.cacheWrite,
   };
+}
+
+// A C run's subagents write 1-hour cache entries too.
+function builderUsage(run) {
+  const total = totalTranscriptUsage(run);
+  return { ...total, five: 0, one: total.cacheWrite };
 }
 
 function totalTranscriptUsage(run) {
@@ -653,12 +700,9 @@ function agentTranscript(run, agent, messageIndex) {
   for (let m = 0; m < spec.messages; m++) {
     const at = run.promptAt + 60_000 + m * 20_000;
     const msgId = `msg_${agent.transcript}${String(m).padStart(3, "0")}`;
-    const message = transcriptMessageUsage(spec, m);
+    const own = transcriptMessageUsage(spec, m);
     const usage = {
-      input_tokens: message.input,
-      cache_creation_input_tokens: message.cacheWrite,
-      cache_read_input_tokens: message.cacheRead,
-      output_tokens: message.output,
+      ...messageUsage(own, { five: 0, one: own.cacheWrite }),
       output_tokens_details: { thinking_tokens: 0 },
       service_tier: "standard",
     };
