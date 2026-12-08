@@ -125,6 +125,14 @@ export function IconX({ size = 16, className }: IconProps) {
   );
 }
 
+export function IconCircle({ size = 16, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <circle cx="8" cy="8" r="5.5" />
+    </svg>
+  );
+}
+
 export function IconChevron({ size = 16, className }: IconProps) {
   return (
     <svg {...base(size, className)}>
