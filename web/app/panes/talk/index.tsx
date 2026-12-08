@@ -29,6 +29,8 @@ import "./talk.css";
 const PAGE_SIZE = 300;
 /** Spec bodies collapse after this many lines. */
 const SPEC_LINES = 10;
+/** Command output in Talk: three lines, enough for a test summary. */
+const COMMAND_LINES = 3;
 /** Distance from the bottom that still counts as "at the bottom". */
 const STICK_PX = 48;
 
@@ -425,7 +427,12 @@ export function TalkPane() {
                 MESSAGE_KINDS.has(item.kind) ? (
                   <TalkMessage key={item.id} action={item} />
                 ) : (
-                  <ActionRow key={item.id} action={item} maxLines={8} showActor={false} />
+                  <ActionRow
+                    key={item.id}
+                    action={item}
+                    maxLines={item.kind === "command" ? COMMAND_LINES : 8}
+                    showActor={false}
+                  />
                 ),
               )}
             </div>

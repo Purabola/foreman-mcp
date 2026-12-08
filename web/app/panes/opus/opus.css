@@ -38,6 +38,24 @@
   gap: var(--sp-2);
 }
 
+.opus-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+/* A quiet toggle: pressed reads as accent, off reads as a plain ghost button. */
+.btn.opus-toggle {
+  flex: none;
+  color: var(--muted);
+}
+
+.btn.opus-toggle[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
 .sessions {
   position: relative;
   min-width: 0;

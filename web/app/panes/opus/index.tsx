@@ -234,10 +234,13 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
 
   const threadRef = useRef<HTMLDivElement | null>(null);
   const [pinned, setPinned] = useState(true);
+  // The sample store uses synthetic ids, so its rows cannot be classified as
+  // this server's sessions; start with the log rows on there.
+  const [includeLog, setIncludeLog] = useState(sample);
 
   const timeline = useMemo(
-    () => conversationActions(mergeActions(history, actions)),
-    [history, actions],
+    () => conversationActions(mergeActions(history, actions), includeLog),
+    [history, actions, includeLog],
   );
 
   // History for this project, fetched once when the pane opens.
@@ -361,7 +364,22 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
       <OpusStrip opus={opus} />
 
       <div className="opus-toolbar">
-        <SessionsMenu sessions={sessionList} error={sessionsError} />
+        <div className="opus-toolbar-left">
+          <SessionsMenu sessions={sessionList} error={sessionsError} />
+          <Button
+            size="sm"
+            className="opus-toggle"
+            aria-pressed={includeLog}
+            title={
+              includeLog
+                ? "Hide tool calls that came from Opus sessions outside this dashboard"
+                : "Show tool calls that came from Opus sessions outside this dashboard"
+            }
+            onClick={() => setIncludeLog((value) => !value)}
+          >
+            Include foreman log
+          </Button>
+        </div>
         <div className="opus-toolbar-actions">
           <Button size="sm" onClick={() => setConfirmNew(true)} disabled={busy !== null}>
             New session

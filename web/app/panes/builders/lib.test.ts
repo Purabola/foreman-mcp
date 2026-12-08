@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Action, Builder, Question, TaskState } from "../../../shared/types.ts";
 import { parseHash } from "../../router.ts";
-import { countFilter, filterBuilders, mergeActions } from "./lib.ts";
+import { countFilter, filterBuilders, mergeActions, openQuestionKey } from "./lib.ts";
 
 const PROJECT = "a1b2c3d4e5f6";
 const AT = Date.UTC(2026, 11, 8, 17, 20, 0);
@@ -160,6 +160,25 @@ describe("mergeActions", () => {
     const base = [makeAction("a-1", 1000), makeAction("a-3", 3000)];
     const live = [makeAction("a-2", 2000)];
     expect(mergeActions(base, live).map((action) => action.id)).toEqual(["a-1", "a-2", "a-3"]);
+  });
+});
+
+describe("openQuestionKey", () => {
+  it("is empty while the builder asks nothing", () => {
+    expect(openQuestionKey([])).toBe("");
+  });
+
+  it("changes when a question is answered and drops out of the open set", () => {
+    const before = openQuestionKey([makeQuestion("q-1")]);
+    const after = openQuestionKey([]);
+    expect(before).toBe("q-1");
+    expect(after).not.toBe(before);
+  });
+
+  it("ignores the order the store lists the questions in", () => {
+    const one = makeQuestion("q-1");
+    const two = makeQuestion("q-2");
+    expect(openQuestionKey([one, two])).toBe(openQuestionKey([two, one]));
   });
 });
 

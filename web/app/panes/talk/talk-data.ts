@@ -52,7 +52,11 @@ export const MESSAGE_KINDS: ReadonlySet<ActionKind> = new Set<ActionKind>([
   "message",
 ]);
 
-export const DEFAULT_GROUPS: readonly KindGroup[] = ["conversation", "commands"];
+/**
+ * The view a fresh Talk pane opens with: conversation only, because the tool
+ * rows of every builder would otherwise drown the messages.
+ */
+export const DEFAULT_GROUPS: readonly KindGroup[] = ["conversation"];
 
 export function isKindGroup(value: string): value is KindGroup {
   return (KIND_GROUPS as readonly string[]).includes(value);

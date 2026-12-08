@@ -449,15 +449,59 @@
 .bd-artifacts {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--sp-2);
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
 .bd-artifact {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
   color: var(--text);
   overflow-wrap: anywhere;
+}
+
+/* Thumbnails stay small: the full image opens from the link in a new tab. */
+.bd-artifact-link {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  transition: border-color var(--motion);
+}
+
+.bd-artifact-link:hover {
+  border-color: var(--accent);
+}
+
+.bd-artifact-thumb {
+  display: block;
+  max-width: 240px;
+  height: auto;
+  border-radius: var(--r-btn);
+}
+
+.bd-artifact-path {
+  color: var(--muted);
+}
+
+/* An image the server could not serve keeps its path and says why. */
+.bd-artifact-missing {
+  gap: var(--sp-1);
+}
+
+.bd-artifact-note {
+  align-self: flex-start;
+  padding: 0 var(--sp-1);
+  font-family: var(--font-ui);
+  font-size: var(--fs-xs);
+  color: var(--warn);
+  background: var(--warn-bg);
+  border-radius: var(--r-tag);
 }

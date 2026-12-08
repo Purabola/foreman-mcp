@@ -122,3 +122,15 @@ export function mergeQuestions(base: Question[], open: Question[]): Question[] {
     (a, b) => a.askedAt - b.askedAt || a.id.localeCompare(b.id),
   );
 }
+
+/**
+ * A stable key for the set of open questions of one task. The detail page
+ * refetches when this changes, so an answer given elsewhere (by Opus) reaches
+ * the Questions list without a manual reload.
+ */
+export function openQuestionKey(questions: Question[]): string {
+  return questions
+    .map((question) => question.id)
+    .sort()
+    .join(",");
+}

@@ -62,11 +62,32 @@ describe("mergeActions", () => {
 describe("conversationActions", () => {
   it("drops builder rows and permission rows", () => {
     const rows = conversationActions([
-      action("tool", { kind: "read" }),
-      action("perm", { kind: "permission" }),
+      action("opus:s1:tool"),
+      action("opus:s1:perm", { kind: "permission" }),
       action("builder", { actor: "builder:tm2" }),
       action("you", { actor: "you", kind: "message" }),
     ]);
-    expect(rows.map((item) => item.id)).toEqual(["tool", "you"]);
+    expect(rows.map((item) => item.id)).toEqual(["opus:s1:tool", "you"]);
+  });
+
+  it("keeps only Opus rows from this dashboard's own sessions", () => {
+    const rows = conversationActions([
+      action("opus:s1:tool", { kind: "command" }),
+      // Actor opus, but parsed from the foreman log of another session.
+      action("log-4412", { kind: "command" }),
+      action("you", { actor: "you", kind: "message" }),
+    ]);
+    expect(rows.map((item) => item.id)).toEqual(["opus:s1:tool", "you"]);
+  });
+
+  it("brings the foreman log rows back when asked", () => {
+    const rows = conversationActions(
+      [
+        action("opus:s1:tool", { kind: "command" }),
+        action("log-4412", { kind: "command" }),
+      ],
+      true,
+    );
+    expect(rows.map((item) => item.id)).toEqual(["opus:s1:tool", "log-4412"]);
   });
 });
