@@ -1,0 +1,110 @@
+{
+  "id": "20261202-101500-F-f5c6",
+  "arm": "F",
+  "stretch": false,
+  "pilot": false,
+  "wall": {
+    "ms": 1320000,
+    "toFirstSmokePassMs": 726000,
+    "capHit": false,
+    "nudges": 0,
+    "startedAt": 1796206500000
+  },
+  "opus": {
+    "model": "claude-opus-5-5",
+    "calls": 80,
+    "tokens": {
+      "input": 171000,
+      "output": 47000,
+      "cacheRead": 7100000,
+      "cacheWrite": 455000
+    },
+    "firstCallCacheRead": 11900,
+    "costUsd": 2.55,
+    "tokPerSec": 58.4
+  },
+  "builders": {
+    "kind": "deepseek",
+    "count": 3,
+    "peakConcurrency": 3,
+    "tokens": {
+      "input": 980000,
+      "output": 340000,
+      "reasoning": 175000,
+      "cacheRead": 1400000,
+      "cacheWrite": 0
+    },
+    "costUsd": 2.55,
+    "tokPerSec": 96.2,
+    "questions": 4,
+    "retries": 2,
+    "modelUsageCrossCheck": {
+      "reportedByResult": null,
+      "fromTranscripts": null,
+      "match": null
+    }
+  },
+  "totals": {
+    "tokens": {
+      "input": 1151000,
+      "output": 387000,
+      "cacheRead": 8500000,
+      "cacheWrite": 455000
+    },
+    "costUsd": 5.1
+  },
+  "limits": {
+    "claude": {
+      "fiveHour": {
+        "before": 56,
+        "after": 67,
+        "delta": 11
+      },
+      "sevenDay": {
+        "before": 23,
+        "after": 26,
+        "delta": 3
+      },
+      "streamFirst": {
+        "fiveHour": 56,
+        "sevenDay": 23
+      },
+      "streamLast": {
+        "fiveHour": 67,
+        "sevenDay": 26
+      }
+    },
+    "go": {
+      "rolling": {
+        "before": 48,
+        "after": 60,
+        "delta": 12
+      },
+      "weekly": {
+        "before": 18,
+        "after": 23,
+        "delta": 5
+      }
+    }
+  },
+  "process": {
+    "toolCalls": 200,
+    "toolCallsByName": {
+      "Bash": 40,
+      "Read": 55,
+      "Task": 3,
+      "Write": 0
+    },
+    "builderCount": 3,
+    "peakConcurrency": 3,
+    "overConcurrency": false,
+    "builderQuestions": 4,
+    "autoRetries": 2,
+    "apiRetries": 0
+  },
+  "prices": {
+    "date": "2026-12-01",
+    "source": "Anthropic list price + models.dev"
+  },
+  "flags": []
+}

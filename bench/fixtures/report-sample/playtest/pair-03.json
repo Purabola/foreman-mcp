@@ -1,0 +1,18 @@
+{
+  "pairId": "pair-03",
+  "labels": {
+    "a": "20261202-101500-F-f5c6",
+    "b": "20261202-123000-C-c5c6"
+  },
+  "scores": {
+    "a": {
+      "feel": 8,
+      "notes": "rally reads well, crowd sfx is a nice touch"
+    },
+    "b": {
+      "feel": 3,
+      "notes": "stuck in a menu loop, couldn't serve"
+    }
+  },
+  "at": 1796720400000
+}

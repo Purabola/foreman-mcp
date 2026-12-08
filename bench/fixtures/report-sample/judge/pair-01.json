@@ -1,0 +1,26 @@
+{
+  "pairId": "pair-01",
+  "labels": {
+    "A": "20261201-110000-C-c1a2",
+    "B": "20261201-100000-F-f1a2"
+  },
+  "scores": {
+    "A": {
+      "look": 5,
+      "readability": 5,
+      "alive": 4,
+      "overall": 5,
+      "notes": "flat, some clipping"
+    },
+    "B": {
+      "look": 6,
+      "readability": 7,
+      "alive": 6,
+      "overall": 6,
+      "notes": "flat, some clipping"
+    }
+  },
+  "model": "claude-opus-5-5",
+  "at": 1796720400000,
+  "stub": true
+}

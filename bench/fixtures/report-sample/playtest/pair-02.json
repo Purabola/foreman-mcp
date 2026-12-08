@@ -1,0 +1,18 @@
+{
+  "pairId": "pair-02",
+  "labels": {
+    "a": "20261201-103000-F-f3b4",
+    "b": "20261201-113000-C-c3b4"
+  },
+  "scores": {
+    "a": {
+      "feel": 7,
+      "notes": "smash feels good, AI a bit passive"
+    },
+    "b": {
+      "feel": 7,
+      "notes": "fun, court colours are muddy"
+    }
+  },
+  "at": 1796720400000
+}
