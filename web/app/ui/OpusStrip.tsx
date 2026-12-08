@@ -2,6 +2,8 @@ import type { OpusPhase, OpusState } from "../../shared/types.ts";
 import { Tag } from "./Tag.tsx";
 import type { TagTone } from "./Tag.tsx";
 import { Button } from "./Button.tsx";
+import { Meter } from "./Meter.tsx";
+import type { MeterTone } from "./Meter.tsx";
 import "./OpusStrip.css";
 
 /** The phase word shown in the tag. Plain words, no hype. */
@@ -38,6 +40,13 @@ function formatCount(value: number): string {
   return `${(value / 1_000_000).toFixed(2)}M`;
 }
 
+/** Context warnings start at 70% used and errors at 90%. */
+function contextTone(ratio: number): MeterTone {
+  if (ratio >= 0.9) return "err";
+  if (ratio >= 0.7) return "warn";
+  return "accent";
+}
+
 /** How long the current phase has lasted: 42s, 4m, 2h 10m, 3d 4h. */
 function formatSpan(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "0s";
@@ -71,6 +80,10 @@ export function OpusStrip({ opus, onOpen }: OpusStripProps) {
   const activity = offline ? "Not started" : (opus?.activity ?? PHASE_WORD[phase]);
   const speed = opus?.speed.recentTokPerSec ?? opus?.speed.avgTokPerSec ?? null;
   const since = opus === undefined ? 0 : Date.now() - opus.since;
+  const context = opus?.context ?? null;
+  const contextRatio =
+    context === null || context.limit <= 0 ? 0 : Math.min(1, context.used / context.limit);
+  const contextPercent = Math.round(contextRatio * 100);
 
   return (
     <section className="panel opus-strip">
@@ -90,6 +103,21 @@ export function OpusStrip({ opus, onOpen }: OpusStripProps) {
           <span className="opus-meta-item">
             {speed === null ? "— tok/s" : `${speed.toFixed(1)} tok/s`}
           </span>
+          {context !== null && (
+            <span
+              className="opus-meta-item opus-context"
+              title={`Context ${formatCount(context.used)} of ${formatCount(context.limit)} tokens`}
+            >
+              <Meter
+                value={contextRatio}
+                tone={contextTone(contextRatio)}
+                label="Context used"
+              />
+              <span className="opus-context-text">
+                {formatCount(context.used)} / {formatCount(context.limit)} · {contextPercent}%
+              </span>
+            </span>
+          )}
         </span>
         {onOpen !== undefined && (
           <Button variant="primary" size="sm" onClick={onOpen}>

@@ -180,6 +180,14 @@ export function IconFile({ size = 16, className }: IconProps) {
   );
 }
 
+export function IconPaperclip({ size = 16, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <path d="M11.5 5.2 L6.2 10.5 a1.8 1.8 0 0 1 -2.6 -2.6 l5.6 -5.6 a3 3 0 0 1 4.2 4.2 l-5.9 5.9 a4.2 4.2 0 0 1 -5.9 -5.9 l5.2 -5.2" />
+    </svg>
+  );
+}
+
 export function IconSearch({ size = 16, className }: IconProps) {
   return (
     <svg {...base(size, className)}>
