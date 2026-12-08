@@ -56,6 +56,7 @@ interface TaskMeta {
   cwd?: string;
   branch?: string | null;
   base?: string | null;
+  mergeCommit?: string;
   started?: string;
   runStarted?: string;
   progress?: string;
@@ -385,7 +386,10 @@ export function createStore(options: StoreOptions = {}): Store {
     for (const [id, meta] of metas) {
       const project = projectOf.get(id) ?? "";
       const eventsFile = path.join(taskDir(id), "events.jsonl");
-      const parsed = cache.read(eventsFile, project, (text) => parseOpencode(text, { task: id, project }));
+      const cwd = str(meta.cwd);
+      const parsed = cache.read(eventsFile, `${project}\n${cwd}`, (text) =>
+        parseOpencode(text, { task: id, project, cwd }),
+      );
       parses.set(id, parsed ?? emptyParse());
 
       questions.set(id, questionsOf(id, project, path.join(taskDir(id), "answers")));
@@ -731,6 +735,27 @@ export function createStore(options: StoreOptions = {}): Store {
       const project = str(meta.project);
       const branch = str(meta.branch);
       const base = str(meta.base);
+      const mergeCommit = str(meta.mergeCommit);
+      const finish = (raw: string): TaskDiff => {
+        let truncated = false;
+        let text = raw;
+        if (text.length > DIFF_MAX) {
+          truncated = true;
+          const cut = text.lastIndexOf("\n", DIFF_MAX);
+          text = text.slice(0, cut > 0 ? cut : DIFF_MAX);
+        }
+        return { task: taskId, files: parseUnifiedDiff(text), truncated };
+      };
+      // A merged task has no branch left to diff; its merge commit is the task.
+      // ^1 is the first parent, so both a --no-ff merge and a squash merge give
+      // exactly the task's change.
+      if (project && taskState(meta.state) === "merged" && mergeCommit) {
+        try {
+          return finish(String(C.git(project, "diff", `${mergeCommit}^1..${mergeCommit}`)));
+        } catch {
+          /* the commit is gone; fall back to the branch diff below */
+        }
+      }
       if (!project || !branch || !base) return empty;
       if (sameHome) {
         try {
@@ -749,13 +774,7 @@ export function createStore(options: StoreOptions = {}): Store {
           return empty;
         }
       }
-      let truncated = false;
-      if (raw.length > DIFF_MAX) {
-        truncated = true;
-        const cut = raw.lastIndexOf("\n", DIFF_MAX);
-        raw = raw.slice(0, cut > 0 ? cut : DIFF_MAX);
-      }
-      return { task: taskId, files: parseUnifiedDiff(raw), truncated };
+      return finish(raw);
     },
 
     refresh,

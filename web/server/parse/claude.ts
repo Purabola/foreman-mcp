@@ -33,8 +33,8 @@ export interface RateWindows {
 
 export interface ClaudeParse {
   actions: Action[];            // oldest first
-  tokens: Tokens;               // summed over assistant messages
-  samples: { at: number; tokens: Tokens }[]; // one per assistant message
+  tokens: Tokens;               // summed over complete assistant messages (or a turn's result line)
+  samples: { at: number; tokens: Tokens }[]; // one per complete model call
   costs: { at: number; costUsd: number }[];  // one per result line
   costUsd: number;              // sum of result.total_cost_usd (an estimate)
   modelMs: number;              // assistant generation time, from tStart to t
@@ -315,6 +315,12 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
   let rateLimit: RateWindows | null = null;
   let lastAt: number | null = null;
   let messageStart: number | null = null;
+  // Whether the turn so far produced a complete assistant message. With
+  // --include-partial-messages the stream also carries partial assistant
+  // messages whose usage is the message_start placeholder (input N, output 1);
+  // only a message with a stop_reason is complete. A turn that never shows one
+  // is counted from its result line instead.
+  let completeInTurn = false;
 
   // One Action per id: the same tool call and the same block arrive again as
   // they change. The first timestamp wins, the last content wins.
@@ -362,7 +368,9 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
       const usageOut = num(usage.output_tokens);
       const cacheRead = num(usage.cache_read_input_tokens);
       const cacheWrite = num(usage.cache_creation_input_tokens);
-      if (!counted.has(messageId)) {
+      const complete = str(message.stop_reason) !== "";
+      if (complete) completeInTurn = true;
+      if (complete && !counted.has(messageId)) {
         counted.add(messageId);
         tokens.input += usageIn;
         tokens.output += usageOut;
@@ -513,6 +521,30 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
     if (type === "result") {
       costUsd += num(parsed.total_cost_usd);
       costs.push({ at, costUsd: num(parsed.total_cost_usd) });
+      // No complete assistant message in this turn (the CLI only sent partial
+      // ones): the result line carries the turn's real usage. Keep `context`
+      // the input size of that last call.
+      if (!completeInTurn) {
+        const usage = isRec(parsed.usage) ? parsed.usage : null;
+        const details = usage && isRec(usage.output_tokens_details) ? usage.output_tokens_details : null;
+        const turn: Tokens = {
+          input: num(usage?.input_tokens),
+          output: num(usage?.output_tokens),
+          reasoning: details ? num(details.thinking_tokens) : 0,
+          cacheRead: num(usage?.cache_read_input_tokens),
+          cacheWrite: num(usage?.cache_creation_input_tokens),
+        };
+        if (turn.input || turn.output || turn.cacheRead || turn.cacheWrite) {
+          tokens.input += turn.input;
+          tokens.output += turn.output;
+          tokens.reasoning += turn.reasoning;
+          tokens.cacheRead += turn.cacheRead;
+          tokens.cacheWrite += turn.cacheWrite;
+          samples.push({ at, tokens: turn });
+          contextTokens = turn.input + turn.cacheRead + turn.cacheWrite;
+        }
+      }
+      completeInTurn = false;
       const text = str(parsed.result);
       if (parsed.is_error === true || (str(parsed.subtype) && parsed.subtype !== "success")) {
         failed = true;

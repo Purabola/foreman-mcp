@@ -89,7 +89,13 @@ async function mergeOne(task_id, squash, by) {
     try { C.git(m.project, "merge", "--abort"); } catch { try { C.git(m.project, "reset", "-q", "--merge"); } catch {} }
     throw new Error(`${task_id}: merge conflict, merge aborted. Reply to the builder to rebase on the current branch, or merge by hand.\n${String(e.stderr || e.message).slice(0, 1200)}`);
   }
-  cleanup(m); C.setMeta(task_id, { state: "merged" }); C.log(by, task_id, "merged", m.title);
+  // The merge commit is the task's diff from now on: the branch and worktree
+  // are removed below. A squash merge is still one commit, so ^1.. works for both.
+  let mergeCommit = "";
+  try { mergeCommit = C.git(m.project, "rev-parse", "HEAD"); } catch {}
+  cleanup(m);
+  C.setMeta(task_id, { state: "merged", ...(mergeCommit ? { mergeCommit } : {}) });
+  C.log(by, task_id, "merged", m.title);
   const planNote = C.advancePlan(m.project, m.plan_step, "merged");
   return `${task_id} merged (${m.title})${planNote ? ` — ${planNote}` : ""}`;
 }

@@ -39,7 +39,8 @@ const SYSTEM_PROMPT =
   "You are the foreman orchestrator. Follow the foreman skill at ~/.claude/skills/foreman/SKILL.md for this whole session. " +
   "The user talks to you through the foreman web dashboard; they cannot answer AskUserQuestion, so ask questions in plain text and end your turn.";
 const DISALLOWED_TOOLS = "Edit,Write,NotebookEdit,AskUserQuestion";
-// Commands the dashboard may run without asking, one rule each.
+// Commands the dashboard may run without asking, one rule each. Read-only only:
+// `find` stays out because `find -exec` and `-delete` change files.
 const BASH_RULES = [
   "git status",
   "git log",
@@ -51,7 +52,6 @@ const BASH_RULES = [
   "head",
   "tail",
   "wc",
-  "find",
   "rg",
   "grep",
   "node --test",

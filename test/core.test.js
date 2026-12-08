@@ -1,0 +1,160 @@
+// Tests for src/core.js: how the OpenCode CLI is resolved and what a builder
+// exit does. No real builder ever runs: FOREMAN_OPENCODE points at a tiny shell
+// script that records how it was called and exits at once.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+// Point foreman at a fresh home before the import: core.js fixes its paths then.
+const home = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-core-home-"));
+process.env.FOREMAN_HOME = home;
+process.env.FOREMAN_OPENCODE = "/bin/true";
+
+const C = await import("../src/core.js");
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(check, label, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await sleep(20);
+  }
+  assert.fail(`timed out waiting for ${label}`);
+}
+
+function makeTask(id, meta = {}) {
+  const dir = C.taskDir(id);
+  fs.mkdirSync(dir, { recursive: true });
+  C.writeJSON(path.join(dir, "meta.json"), {
+    id,
+    title: `Task ${id}`,
+    mode: "build",
+    files: [],
+    project: home,
+    depends_on: [],
+    session: `ses_${id}`,
+    agent: "builder",
+    created: new Date().toISOString(),
+    state: "running",
+    cwd: home,
+    branch: null,
+    base: null,
+    ...meta,
+  });
+  return dir;
+}
+
+function readLog() {
+  let text = "";
+  try { text = fs.readFileSync(C.LOG, "utf8"); } catch { return []; }
+  return text.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+}
+
+// A stand-in CLI: records its own path and arguments, then exits 0.
+function fakeCli(name) {
+  const file = path.join(home, name);
+  fs.writeFileSync(file, `#!/bin/sh\nprintf '%s' "$0" > "$FOREMAN_EXIT.cli"\nprintf '%s' "$*" > "$FOREMAN_EXIT.argv"\n`);
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
+test("the OpenCode CLI is resolved on every run, not once at import", async () => {
+  const dir = makeTask("tresolve");
+  const first = fakeCli("cli-a.sh");
+  const second = fakeCli("cli-b.sh");
+  assert.equal(typeof C.OPENCODE, "string", "the OPENCODE export is kept for compatibility");
+
+  process.env.FOREMAN_OPENCODE = first;
+  C.runBuilder("tresolve", "first run");
+  await until(() => fs.existsSync(path.join(dir, "exit")), "the first run to finish");
+  assert.equal(fs.readFileSync(path.join(dir, "exit.cli"), "utf8"), first);
+  assert.equal(C.meta("tresolve").state, "running");
+
+  // The CLI path changed (an OpenCode update): the next run must use the new one.
+  process.env.FOREMAN_OPENCODE = second;
+  fs.rmSync(path.join(dir, "exit.cli"), { force: true });
+  C.runBuilder("tresolve", "second run");
+  await until(() => fs.existsSync(path.join(dir, "exit.cli")), "the second run to start");
+  assert.equal(fs.readFileSync(path.join(dir, "exit.cli"), "utf8"), second);
+  await until(() => fs.existsSync(path.join(dir, "exit")), "the second run to finish");
+});
+
+// A finished run with no done.json: the exit file is there and events.jsonl
+// holds an error. sweepExits is what the planner calls to notice it.
+function dyingTask(id, message, meta = {}) {
+  const dir = makeTask(id, meta);
+  fs.writeFileSync(
+    path.join(dir, "events.jsonl"),
+    JSON.stringify({ type: "error", timestamp: Date.now(), error: { message } }) + "\n",
+  );
+  fs.rmSync(path.join(dir, "done.json"), { force: true });
+  fs.writeFileSync(path.join(dir, "exit"), "1");
+  return dir;
+}
+
+test("a network error restarts the task in the same session, at most twice", async () => {
+  const cli = fakeCli("cli-retry.sh");
+  process.env.FOREMAN_OPENCODE = cli;
+  const dir = dyingTask("tnet", "Transport: ECONNRESET (socket connection was closed)");
+
+  C.sweepExits();
+
+  let m = C.meta("tnet");
+  assert.equal(m.autoRetries, 1, "the retry is recorded in meta");
+  assert.equal(m.state, "running", "the task runs again");
+  assert.equal(m.exitReported, false);
+  const retry = readLog().filter((l) => l.to === "tnet" && l.kind === "retry");
+  assert.equal(retry.length, 1, "the retry is logged");
+  assert.equal(retry[0].from, "FOREMAN");
+
+  await until(() => fs.existsSync(path.join(dir, "exit")), "the restarted run to end");
+  const argv = fs.readFileSync(path.join(dir, "exit.argv"), "utf8");
+  assert.match(argv, /--session ses_tnet/, "the same session is continued");
+  assert.match(argv, /cut off by a network error, not by anything you did/, "the builder is told what happened");
+
+  // Same failure again: one more retry, then today's behaviour.
+  C.sweepExits();
+  m = C.meta("tnet");
+  assert.equal(m.autoRetries, 2);
+  assert.equal(m.state, "running");
+  await until(() => fs.existsSync(path.join(dir, "exit")), "the second restarted run to end");
+
+  C.sweepExits();
+  m = C.meta("tnet");
+  assert.equal(m.autoRetries, 2, "no third retry");
+  assert.equal(m.state, "stopped");
+  assert.equal(m.exitReported, true);
+  assert.equal(readLog().filter((l) => l.to === "tnet" && l.kind === "retry").length, 2);
+});
+
+test("an exit without a network error keeps today's behaviour", async () => {
+  process.env.FOREMAN_OPENCODE = "/bin/true";
+  const dir = dyingTask("tplain", "Transport: something else broke");
+  C.sweepExits();
+  const m = C.meta("tplain");
+  assert.equal(m.state, "stopped");
+  assert.equal(m.autoRetries, undefined, "no retry is recorded");
+  assert.equal(readLog().filter((l) => l.to === "tplain" && l.kind === "retry").length, 0);
+  assert.ok(fs.existsSync(path.join(dir, "exit")));
+});
+
+test("a network error does not retry a task the architect stopped", async () => {
+  process.env.FOREMAN_OPENCODE = "/bin/true";
+  dyingTask("tstopped", "fetch failed", { stopReason: "stopped" });
+  C.sweepExits();
+  const m = C.meta("tstopped");
+  assert.equal(m.state, "stopped");
+  assert.equal(m.autoRetries, undefined);
+});
+
+test("a run that called done is never retried", async () => {
+  process.env.FOREMAN_OPENCODE = "/bin/true";
+  const dir = dyingTask("tdone", "ECONNRESET");
+  fs.writeFileSync(path.join(dir, "done.json"), JSON.stringify({ summary: "finished" }));
+  C.sweepExits();
+  const m = C.meta("tdone");
+  assert.equal(m.state, "done");
+  assert.equal(m.autoRetries, undefined);
+});

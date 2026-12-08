@@ -45,11 +45,16 @@ const MIME: Record<string, string> = {
 
 const BUILD_HINT = "The foreman dashboard is not built yet.\n\nBuild the app with `cd web && npm run build`, then reload this page.\n";
 
+// Artifacts are the images a builder says it produced (done.json). Only these
+// may be read through /api/artifact: they are the one way into the file system.
+const ARTIFACT_TYPES = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
+
 export interface ServerOptions {
   port?: number;
   home?: string;
   opus?: OpusProvider;
   watch?: boolean;
+  dist?: string; // the built app; default web/dist (tests point it elsewhere)
 }
 
 export interface ServerHandle {
@@ -86,6 +91,66 @@ function sendText(res: ServerResponse, status: number, text: string): void {
     "cache-control": "no-store",
   });
   res.end(text);
+}
+
+// The app shell may change on any rebuild, so it is revalidated every time.
+// Vite's hashed files under assets/ never change under the same name.
+function cacheControlFor(file: string, root: string): string {
+  if (path.basename(file) === "index.html") return "no-cache";
+  const dirs = path.relative(root, file).split(path.sep);
+  return dirs.includes("assets") ? "public, max-age=31536000, immutable" : "no-cache";
+}
+
+function realPath(file: string): string | null {
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    return null;
+  }
+}
+
+function isFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// The file to serve for ?path=, or null when it is not an image that some
+// builder listed as an artifact of its task. Symlinks are resolved on both
+// sides, so an alias of a listed file counts and an alias of a file outside the
+// list does not.
+function artifactFile(store: Store, requested: string): { file: string; type: string } | null {
+  if (!requested || !path.isAbsolute(requested)) return null;
+  const ext = path.extname(requested).toLowerCase();
+  if (!ARTIFACT_TYPES.has(ext)) return null;
+  const wanted = realPath(requested);
+  if (!wanted || !isFile(wanted)) return null;
+  for (const builder of store.snapshot().builders) {
+    for (const artifact of builder.artifacts) {
+      if (realPath(artifact) === wanted) {
+        return { file: wanted, type: MIME[ext] ?? "application/octet-stream" };
+      }
+    }
+  }
+  return null;
+}
+
+function sendArtifact(req: IncomingMessage, res: ServerResponse, file: string, type: string): void {
+  fs.readFile(file, (error, data) => {
+    if (error) {
+      sendJson(res, 404, { error: "artifact not found" });
+      return;
+    }
+    res.writeHead(200, {
+      "content-type": type,
+      "content-length": data.length,
+      "cache-control": "no-store",
+    });
+    if (req.method === "HEAD") res.end();
+    else res.end(data);
+  });
 }
 
 function fail(res: ServerResponse, error: unknown): void {
@@ -196,6 +261,7 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
     });
   const store = createStore({ home: options.home, opus, watch: options.watch });
   storeRef = store;
+  const dist = path.resolve(options.dist ?? DIST);
   const sockets = new Set<ServerResponse>();
   let port = options.port ?? DEFAULT_PORT;
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
@@ -273,7 +339,7 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
   }
 
   function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string): void {
-    if (!fs.existsSync(DIST)) {
+    if (!fs.existsSync(dist)) {
       if (pathname === "/" || pathname === "") {
         sendText(res, 200, BUILD_HINT);
         return;
@@ -288,7 +354,7 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
     } catch {
       throw new HttpError(400, "bad path");
     }
-    const root = path.resolve(DIST);
+    const root = path.resolve(dist);
     const target = path.resolve(root, "." + path.posix.normalize("/" + decoded));
     if (target !== root && !target.startsWith(root + path.sep)) throw new HttpError(403, "forbidden path");
 
@@ -318,7 +384,7 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
       res.writeHead(200, {
         "content-type": type,
         "content-length": data.length,
-        "cache-control": "no-store",
+        "cache-control": cacheControlFor(file, root),
       });
       if (req.method === "HEAD") res.end();
       else res.end(data);
@@ -335,6 +401,14 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
     const area = parts[1] ?? "";
     const id = parts[2] ?? "";
     const action = parts[3] ?? "";
+
+    if (area === "artifact" && parts.length === 2) {
+      if (method !== "GET" && method !== "HEAD") throw new HttpError(405, `method ${method} not allowed`);
+      const found = artifactFile(store, url.searchParams.get("path") ?? "");
+      if (!found) throw new HttpError(404, "artifact not found");
+      sendArtifact(req, res, found.file, found.type);
+      return;
+    }
 
     if (area === "snapshot" && parts.length === 2) {
       if (method !== "GET") throw new HttpError(405, `method ${method} not allowed`);

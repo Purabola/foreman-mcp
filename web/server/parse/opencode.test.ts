@@ -63,6 +63,61 @@ test("a command keeps only the last 40 lines of its output", () => {
   assert.equal(lines[39], "line 50");
 });
 
+// The shell tool starts in the task's worktree, so the `cd` builders like to
+// put in front of every command is noise in the title.
+const WT = "/Users/someone/Projects/app/.foreman/wt/tm1";
+
+function commandAt(command: string, output: string | undefined, ctx = CTX) {
+  const raw = jsonl(tool(1000, "c1", "shell", { status: "completed", input: { command }, output }));
+  return parseOpencode(raw, ctx).actions[0];
+}
+
+test("a leading cd into the task worktree is dropped from the title", () => {
+  const quoted = commandAt(`cd "${WT}" && npm test`, "14 passed");
+  assert.equal(quoted.title, "npm test");
+  assert.equal(quoted.output, "14 passed", "real output wins over the command");
+
+  const plain = commandAt(`cd ${WT};  npm run build`, "");
+  assert.equal(plain.title, "npm run build");
+
+  // Inside a folder of the worktree, not the root.
+  const inside = commandAt(`cd ${WT}/web && npx tsc --noEmit`, "");
+  assert.equal(inside.title, "npx tsc --noEmit");
+});
+
+test("a cd somewhere else stays in the title", () => {
+  assert.equal(commandAt("cd /tmp && ls", "").title, "cd /tmp && ls");
+  // Another task's worktree is not this task's.
+  const other = "/Users/someone/Projects/app/.foreman/wt/tm2";
+  assert.equal(commandAt(`cd ${other} && npm test`, "").title, `cd ${other} && npm test`);
+  // A cwd that does not match, even when the text looks close.
+  assert.equal(commandAt(`cd ${WT}2 && ls`, "", { ...CTX, cwd: WT }).title, `cd ${WT}2 && ls`);
+  // A path that merely contains the task id is not the worktree.
+  assert.equal(commandAt("cd /tmp/tm1 && ls", "").title, "cd /tmp/tm1 && ls");
+});
+
+test("the dropped cd is kept as the command line when there is no output", () => {
+  const a = commandAt(`cd "${WT}" && npm test`, "");
+  assert.equal(a.title, "npm test");
+  assert.equal(a.output, `$ cd "${WT}" && npm test`);
+  assert.equal(a.kind, "command");
+
+  const b = commandAt(`cd ${WT} && npm test`, undefined);
+  assert.equal(b.output, `$ cd ${WT} && npm test`);
+
+  // Without a dropped prefix there is nothing to repeat.
+  assert.equal(commandAt("npm test", "").output, undefined);
+  // Whitespace-only output counts as no output.
+  assert.equal(commandAt(`cd ${WT} && npm test`, "  \n").output, `$ cd ${WT} && npm test`);
+});
+
+test("the worktree from the task meta matches the cd even when it is elsewhere", () => {
+  const cwd = "/Users/other/checkout";
+  assert.equal(commandAt(`cd ${cwd} && npm test`, "", { ...CTX, cwd }).title, "npm test");
+  assert.equal(commandAt(`cd ${cwd}/src && npm test`, "", { ...CTX, cwd }).title, "npm test");
+  assert.equal(commandAt("cd /Users/other/checkout2 && npm test", "", { ...CTX, cwd }).title, "cd /Users/other/checkout2 && npm test");
+});
+
 test("foreman tools are skipped", () => {
   const raw = jsonl(
     tool(1000, "f1", "foreman.done", { status: "completed", input: { task_id: "tm1" }, output: "ok" }),
