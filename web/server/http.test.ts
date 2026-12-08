@@ -57,6 +57,24 @@ fs.writeFileSync(
   JSON.stringify({ t: new Date(Date.now() - 50_000).toISOString(), from: "OPUS", to: "thttp", kind: "spec", text: "HTTP task\nDo it" }) + "\n",
 );
 
+// Artifacts: only images named in a task's done.json may be read back, so the
+// seed lists one image and one text file and leaves another image out.
+const artifactDir = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-artifacts-"));
+const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+const shot = path.join(artifactDir, "shot.png");
+fs.writeFileSync(shot, pngBytes);
+const shotLink = path.join(artifactDir, "shot-link.png");
+fs.symlinkSync(shot, shotLink);
+const unlisted = path.join(artifactDir, "unlisted.png");
+fs.writeFileSync(unlisted, pngBytes);
+const notes = path.join(artifactDir, "notes.txt");
+fs.writeFileSync(notes, "plain text\n");
+writeJson(path.join(taskDir, "done.json"), {
+  summary: "Built it",
+  artifacts: [shot, notes],
+  t: new Date(Date.now() - 5_000).toISOString(),
+});
+
 // A quiet provider: this file tests the HTTP surface, and no Claude Code
 // process may ever start from a test.
 const sent: string[] = [];
@@ -84,6 +102,7 @@ const key = C.projectKey(root);
 after(async () => {
   await server.close();
   fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(artifactDir, { recursive: true, force: true });
 });
 
 // node:http request helper, because fetch manages some headers itself.
@@ -255,6 +274,72 @@ test("unknown API paths are 404 JSON", async () => {
   assert.equal(res.status, 404);
   const body = (await res.json()) as { error: string };
   assert.equal(typeof body.error, "string");
+});
+
+function artifactUrl(file: string): string {
+  return `${server.url}/api/artifact?path=${encodeURIComponent(file)}`;
+}
+
+test("GET /api/artifact serves an artifact image with its own content type", async () => {
+  const res = await fetch(artifactUrl(shot));
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-type"), "image/png");
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.match(res.headers.get("content-length") ?? "", /^\d+$/);
+  assert.deepEqual(Buffer.from(await res.arrayBuffer()), pngBytes);
+});
+
+test("a symlink counts as the artifact it points at", async () => {
+  const res = await fetch(artifactUrl(shotLink));
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-type"), "image/png");
+});
+
+test("an image that no task lists is 404 JSON", async () => {
+  const res = await fetch(artifactUrl(unlisted));
+  assert.equal(res.status, 404);
+  assert.match(res.headers.get("content-type") ?? "", /application\/json/);
+  const body = (await res.json()) as { error: string };
+  assert.match(body.error, /artifact/);
+});
+
+test("a listed file that is not an image is 404", async () => {
+  const res = await fetch(artifactUrl(notes));
+  assert.equal(res.status, 404);
+  const body = (await res.json()) as { error: string };
+  assert.match(body.error, /artifact/);
+});
+
+test("a relative artifact path is 404", async () => {
+  const res = await fetch(artifactUrl("shot.png"));
+  assert.equal(res.status, 404);
+});
+
+test("index.html is revalidated while hashed assets may stay cached", async () => {
+  const dist = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-http-dist-"));
+  fs.mkdirSync(path.join(dist, "assets"), { recursive: true });
+  fs.writeFileSync(path.join(dist, "index.html"), "<!doctype html><title>foreman</title>\n");
+  fs.writeFileSync(path.join(dist, "assets", "app-abc12345.js"), "console.log(1);\n");
+  const staticServer = await createServer({ port: 0, home, dist, watch: false, opus: fakeOpus() });
+  try {
+    const index = await fetch(`${staticServer.url}/`);
+    assert.equal(index.status, 200);
+    assert.match(index.headers.get("content-type") ?? "", /text\/html/);
+    assert.equal(index.headers.get("cache-control"), "no-cache");
+
+    // An unknown app route gets the same entry point, so the same rule.
+    const route = await fetch(`${staticServer.url}/panes/builders`);
+    assert.equal(route.status, 200);
+    assert.equal(route.headers.get("cache-control"), "no-cache");
+
+    const asset = await fetch(`${staticServer.url}/assets/app-abc12345.js`);
+    assert.equal(asset.status, 200);
+    assert.match(asset.headers.get("content-type") ?? "", /javascript/);
+    assert.match(asset.headers.get("cache-control") ?? "", /max-age=31536000/);
+  } finally {
+    await staticServer.close();
+    fs.rmSync(dist, { recursive: true, force: true });
+  }
 });
 
 test("GET / without a built app shows the build hint", { skip: fs.existsSync(new URL("../dist", import.meta.url)) }, async () => {

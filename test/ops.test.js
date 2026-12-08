@@ -113,3 +113,27 @@ test("stop() on a non-running task returns the not-running text", async () => {
   const result = await ops.stop({ task: t, by: "USER" });
   assert.equal(result, `${t} is queued, not running`);
 });
+
+test("merge() records the merge commit in the task meta", async () => {
+  // A real branch with one commit on top of the project's first commit, and a
+  // task whose meta points at it: no builder and no worktree are needed.
+  const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: project, encoding: "utf8" }).trim();
+  const branch = "foreman/tmerge";
+  execFileSync("git", ["checkout", "-q", "-b", branch], { cwd: project });
+  fs.writeFileSync(path.join(project, "merged.txt"), "from the builder\n");
+  execFileSync("git", ["add", "-A"], { cwd: project });
+  execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-qm", "build work"], { cwd: project });
+  execFileSync("git", ["checkout", "-q", "-"], { cwd: project });
+
+  const t = makeTask("merge me");
+  C.setMeta(t, { state: "done", branch, base, cwd: path.join(project, ".foreman", "wt", t) });
+
+  const result = await ops.merge({ taskIds: [t], by: "USER" });
+  assert.match(result, /merged/);
+
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: project, encoding: "utf8" }).trim();
+  const m = C.meta(t);
+  assert.equal(m.state, "merged");
+  assert.equal(m.mergeCommit, head);
+  assert.match(execFileSync("git", ["log", "-1", "--format=%s"], { cwd: project, encoding: "utf8" }), /merge me/);
+});

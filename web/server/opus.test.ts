@@ -163,6 +163,8 @@ test("the spawned command carries the tested flags and the project root", async 
     assert.match(allowed, /Bash\(git status:\*\)/);
     assert.match(allowed, /Bash\(npm test:\*\)/);
     assert.match(allowed, /npx tsc/);
+    // `find` stays out of the pre-allowed rules: -exec and -delete change files.
+    assert.ok(!/Bash\(find/.test(allowed), `find is not pre-allowed (${allowed})`);
     // First process of a new session: no --resume.
     assert.ok(!argv.includes("--resume"));
   } finally {

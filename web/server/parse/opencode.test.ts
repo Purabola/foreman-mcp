@@ -67,7 +67,11 @@ test("a command keeps only the last 40 lines of its output", () => {
 // put in front of every command is noise in the title.
 const WT = "/Users/someone/Projects/app/.foreman/wt/tm1";
 
-function commandAt(command: string, output: string | undefined, ctx = CTX) {
+function commandAt(
+  command: string,
+  output: string | undefined,
+  ctx: { task: string; project: string; cwd?: string } = CTX,
+) {
   const raw = jsonl(tool(1000, "c1", "shell", { status: "completed", input: { command }, output }));
   return parseOpencode(raw, ctx).actions[0];
 }

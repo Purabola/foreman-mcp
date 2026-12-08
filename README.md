@@ -40,5 +40,5 @@ Builder tools: `ask_architect`, `wait_answer`, `report_progress`, `claim_files`,
 ## Notes
 - Builders work from the last commit. Uncommitted changes in your checkout are not visible to them.
 - A builder question waits up to 20 minutes for Opus. After that the builder uses its own default and reports it in `done`.
-- If the OpenCode app updates, the CLI path changes. Set `FOREMAN_OPENCODE` or update `core.js`.
+- The OpenCode CLI is resolved again on every builder run, so an app update does not leave a running planner pointing at a deleted binary. Set `FOREMAN_OPENCODE` only to override it.
 - After you change agent files or the OpenCode MCP config, run `opencode-cli service restart`.
