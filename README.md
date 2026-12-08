@@ -59,7 +59,7 @@ Builder tools: `ask_architect`, `wait_answer`, `report_progress`, `claim_files`,
 - `~/.config/opencode/agent/builder.md`, `scout.md` — DeepSeek's rules (when to ask, when to decide).
 
 ## Settings (environment variables for the planner MCP)
-- `FOREMAN_MODEL` — default `openrouter/deepseek/deepseek-v4.1-flash-1017`
+- `FOREMAN_MODEL` — default `opencode-go/deepseek-v4.1-flash` (DeepSeek V4.1 Flash 1017 on the OpenCode Go subscription)
 - `FOREMAN_MAX_PARALLEL` — no limit by default; set a positive number to cap parallel builders
 - `FOREMAN_OPENCODE` — path to `opencode-cli` (default: newest copy inside the OpenCode desktop app)
 - `FOREMAN_HOME` — default `~/.foreman`

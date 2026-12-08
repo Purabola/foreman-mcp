@@ -30,7 +30,7 @@ export const opencodePath = () => process.env.FOREMAN_OPENCODE || newestCli();
 // Kept for compatibility: the path as it was at import time. Internal code uses
 // opencodePath().
 export const OPENCODE = opencodePath();
-export const MODEL = process.env.FOREMAN_MODEL || "openrouter/deepseek/deepseek-v4.1-flash-1017";
+export const MODEL = process.env.FOREMAN_MODEL || "opencode-go/deepseek-v4.1-flash"; // DeepSeek V4.1 Flash 1017 on OpenCode Go
 // No limit unless FOREMAN_MAX_PARALLEL is set to a positive number.
 export const MAX_PARALLEL = Number(process.env.FOREMAN_MAX_PARALLEL) > 0 ? Number(process.env.FOREMAN_MAX_PARALLEL) : Infinity;
 
