@@ -155,10 +155,6 @@ function wallPanel(results, box) {
         fill: SECONDARY,
       }),
     );
-    if (fmt.isNum(stats.median)) {
-      const barEnd = px(stats.median / 60000);
-      parts.push(rect(plotLeft, row.y - 3, barEnd - plotLeft, 6, { fill: style.base, opacity: 0.55 }));
-    }
     runs.forEach((run, index) => {
       const ms = run.wall?.ms;
       if (!fmt.isNum(ms)) return;
@@ -176,12 +172,17 @@ function wallPanel(results, box) {
     if (times.length === 0) {
       parts.push(text(plotLeft + 4, row.y + 4, "no runs", { size: 10.5, fill: SECONDARY }));
     }
+    if (fmt.isNum(stats.median)) {
+      // A short tick, not a bar from 0: the median position, the dots carry the runs.
+      const tickX = px(stats.median / 60000);
+      parts.push(rect(tickX - 1.5, row.y - 12, 3, 24, { fill: style.shades[0] }));
+    }
   }
 
   return panel({
     name: "wall",
     title: "Wall time",
-    note: "one dot per run, axis in minutes \u00b7 bar = median \u00b7 hollow = hit the cap",
+    note: "one dot per run, axis in minutes \u00b7 tick = median \u00b7 hollow = hit the cap",
     box,
     body: svg(box.w, height, parts.join(""), { title: "Wall time per run and arm" }),
   });
