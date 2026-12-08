@@ -1,0 +1,213 @@
+/* DiffFile: one file of a task diff. Colours come from tokens.css only. */
+
+.diff-file {
+  min-width: 0;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+}
+
+/* Pins to the top of the scrolling main area, so the toggle stays reachable
+   while a long file scrolls under it. */
+.diff-file-head {
+  position: sticky;
+  /* Negative top cancels the main area's 16px padding, so no line of the
+     previous card shows in the strip above the pinned header. */
+  top: calc(-1 * var(--sp-4));
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-height: 30px;
+  padding: 0 var(--sp-2) 0 var(--sp-1);
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+  border-radius: var(--r-panel) var(--r-panel) 0 0;
+}
+
+.diff-file-toggle {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  height: 28px;
+  padding: 0;
+  text-align: left;
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.diff-chevron {
+  flex: none;
+  color: var(--muted);
+  transition: transform var(--motion);
+}
+
+.diff-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.diff-file-path {
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diff-file-toggle:hover .diff-file-path {
+  color: var(--accent);
+}
+
+.diff-file-counts {
+  display: inline-flex;
+  flex: none;
+  gap: var(--sp-1);
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+
+.diff-add-count {
+  color: var(--ok);
+}
+
+.diff-del-count {
+  color: var(--err);
+}
+
+.diff-wrap-toggle {
+  flex: none;
+  height: 20px;
+  padding: 0 var(--sp-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-tag);
+  cursor: pointer;
+  transition:
+    color var(--motion),
+    border-color var(--motion),
+    background-color var(--motion);
+}
+
+.diff-wrap-toggle:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.diff-wrap-toggle[aria-pressed="true"] {
+  color: var(--text);
+  background: var(--neutral-bg);
+  border-color: var(--border-strong);
+}
+
+/* Sideways scrolling stays inside the file: the pane never scrolls sideways. */
+.diff-file-body {
+  overflow-x: auto;
+  border-radius: 0 0 var(--r-panel) var(--r-panel);
+}
+
+.diff-lines {
+  width: max-content;
+  min-width: 100%;
+  padding: var(--sp-1) 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+}
+
+.diff-lines.is-wrap {
+  width: auto;
+  min-width: 0;
+}
+
+.diff-hunk-head {
+  padding: 0 var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.8;
+  color: var(--muted);
+  background: var(--neutral-bg);
+}
+
+.diff-line {
+  display: grid;
+  grid-template-columns: 4ch 4ch auto;
+  min-height: 1.5em;
+  padding-right: var(--sp-3);
+}
+
+.diff-lines.is-wrap .diff-line {
+  grid-template-columns: 4ch 4ch minmax(0, 1fr);
+}
+
+.diff-line-old,
+.diff-line-new {
+  padding-right: var(--sp-1);
+  color: var(--muted);
+  text-align: right;
+  user-select: none;
+}
+
+.diff-line-code {
+  min-width: 0;
+  color: var(--text);
+  white-space: pre;
+}
+
+.diff-lines.is-wrap .diff-line-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diff-mark {
+  display: inline-block;
+  width: 1.5ch;
+  color: var(--muted);
+  user-select: none;
+}
+
+.diff-line-add {
+  background: var(--diff-add-bg);
+}
+
+.diff-line-del {
+  background: var(--diff-del-bg);
+}
+
+.diff-line-add .diff-mark {
+  color: var(--ok);
+}
+
+.diff-line-del .diff-mark {
+  color: var(--err);
+}
+
+.diff-large {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.diff-large .btn {
+  margin-left: auto;
+}
+
+.diff-binary {
+  margin: 0;
+  padding: var(--sp-3);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
