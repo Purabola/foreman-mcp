@@ -8,7 +8,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { ALLOWED, DISALLOWED, promptFor, nudgeText } from "../lib/arms.mjs";
+import { ALLOWED, DISALLOWED, denyRules, promptFor, nudgeText } from "../lib/arms.mjs";
 import { AgentTracker } from "../lib/stream.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -31,7 +31,11 @@ function makeFixture(t) {
     path.join(home, ".claude.json"),
     JSON.stringify({
       mcpServers: {
-        foreman: { command: "node", args: ["server.js"], env: { FOREMAN_MODEL: "opencode-go/deepseek-v4.1-flash" } },
+        foreman: {
+          command: "node",
+          args: ["server.js"],
+          env: { FOREMAN_MODEL: "opencode-go/deepseek-v4.1-flash", FOREMAN_AUTH_TOKEN: "s3cret-token" },
+        },
         "shared-memory": { command: "node", args: ["memory.js"] },
       },
     }),
@@ -115,6 +119,12 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
+function git(cwd, ...args) {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args.join(" ")} failed: ${result.stderr}`);
+  return result.stdout;
+}
+
 // ── tool lists ──
 
 test("the two arms get exactly the specified tool lists", () => {
@@ -139,6 +149,19 @@ test("the two arms get exactly the specified tool lists", () => {
   }
   for (const name of ["Edit", "Write", "NotebookEdit", "Agent", "Task"]) assert.ok(fd.has(name), `F must disallow ${name}`);
   for (const name of ["Task", "Agent", "Edit", "Write", "NotebookEdit"]) assert.ok(!cd.has(name), `C must not disallow ${name}`);
+});
+
+// ── the deny rules: the hidden suite and the other half of the bench ──
+test("a dry run dir is never added to the deny rules", () => {
+  const dirs = ["/root/runs/20261201-100000-F-a1b2", "/root/runs/dry-20261201-080000-C-x1y2"];
+  const rules = denyRules({
+    otherRunDirs: dirs,
+    benchDir: "/repo/bench",
+    hiddenRoot: "/home/.foreman-bench",
+    foremanTasks: "/home/.foreman/tasks",
+  });
+  assert.ok(rules.includes("Read(//root/runs/20261201-100000-F-a1b2/**)"), rules.join(" | "));
+  assert.ok(!rules.some((rule) => rule.includes("dry-")));
 });
 
 // ── dry runs ──
@@ -168,7 +191,7 @@ test("dry run for F and C prints command, env, settings and prompt and spawns no
   }
 });
 
-test("dry run redacts secret-looking environment values", (t) => {
+test("the dry run redacts env blocks and nothing else", (t) => {
   const fixture = makeFixture(t);
   const env = { ...fixture.env, FOREMAN_AUTH_TOKEN: "s3cret-value", FOREMAN_AUTH_EMPTY: "" };
   const result = runCli(RUN, ["F", "--dry-run"], env);
@@ -176,9 +199,20 @@ test("dry run redacts secret-looking environment values", (t) => {
   assert.ok(result.stdout.includes("FOREMAN_AUTH_TOKEN=<redacted>"), result.stdout);
   assert.ok(result.stdout.includes("FOREMAN_AUTH_EMPTY=\n"), "an empty value stays visible");
 
+  // settings.env is an env block: its keys are redacted, empty values stay "".
+  assert.ok(result.stdout.includes('"ANTHROPIC_API_KEY": ""'), "an empty settings env value stays visible");
+  // A settings key that only spells "auth" is not a secret.
+  assert.ok(result.stdout.includes('"plugin-authoring": "off"'), "plugin-authoring must not be redacted");
+  assert.ok(!result.stdout.includes('"plugin-authoring": "<redacted>"'));
+  // mcpServers.<name>.env is an env block too.
+  assert.ok(result.stdout.includes('"FOREMAN_AUTH_TOKEN": "<redacted>"'), "the mcp server token is hidden");
+  assert.ok(result.stdout.includes('"FOREMAN_MODEL": "opencode-go/deepseek-v4.1-flash"'));
+
+  // Redaction is for the printout only: the file on disk is what claude reads.
   const runDir = onlyRunDir(fixture.root);
   const mcp = readJson(path.join(runDir, "config", "opus", "mcp.json"));
   assert.equal(mcp.mcpServers.foreman.env.FOREMAN_MAX_PARALLEL, "3");
+  assert.equal(mcp.mcpServers.foreman.env.FOREMAN_AUTH_TOKEN, "s3cret-token");
   assert.equal(mcp.mcpServers.foreman.env.FOREMAN_MODEL, "opencode-go/deepseek-v4.1-flash");
   assert.ok(mcp.mcpServers["shared-memory"]);
 });
@@ -203,14 +237,16 @@ test("arm C has no foreman server and arm F keeps the rest of its env", (t) => {
   assert.ok(Array.isArray(cSettings.permissions.deny));
 });
 
-test("the deny rules name the hidden suite, the bench folder, the task folders and the other run dirs", (t) => {
+test("the deny rules name the hidden suite, the bench folder, the task folders and the other real run dirs", (t) => {
   const fixture = makeFixture(t);
   const other = path.join(fixture.root, "runs", "20261201-100000-F-a1b2");
-  fs.mkdirSync(other, { recursive: true });
+  const smokeRun = path.join(fixture.root, "runs", "20261201-090000-C-sm0k");
+  const dryRun = path.join(fixture.root, "runs", "dry-20261201-080000-C-x1y2");
+  for (const dir of [other, smokeRun, dryRun]) fs.mkdirSync(dir, { recursive: true });
 
   const result = runCli(RUN, ["C", "--dry-run"], fixture.env);
   assert.equal(result.status, 0, result.stderr);
-  const runDir = runDirs(fixture.root).find((dir) => path.basename(dir).startsWith("dry-"));
+  const runDir = runDirs(fixture.root).find((dir) => fs.existsSync(path.join(dir, "config", "opus", "settings.json")));
   assert.ok(runDir, "a dry run folder");
   const deny = readJson(path.join(runDir, "config", "opus", "settings.json")).permissions.deny;
 
@@ -220,6 +256,9 @@ test("the deny rules name the hidden suite, the bench folder, the task folders a
   assert.ok(deny.includes(rule(BENCH)), "missing bench rule");
   assert.ok(deny.includes(rule(path.join(fixture.home, ".foreman", "tasks"))), "missing foreman tasks rule");
   assert.ok(deny.includes(rule(other)), "missing the other run dir rule");
+  assert.ok(deny.includes(rule(smokeRun)), "a smoke run dir stays in the deny list");
+  // A dry run never holds model work, so it needs no rule.
+  assert.ok(!deny.some((entry) => entry.includes(path.basename(dryRun))), `a dry run dir must stay out: ${deny.join(" | ")}`);
   // The `//` prefix is what makes Claude Code read the path as absolute.
   for (const entry of deny) assert.match(entry, /^Read\(\/\//, `not an absolute Read rule: ${entry}`);
   for (const entry of deny) {
@@ -410,6 +449,64 @@ test("smoke mode reports PASS for a healthy arm F launch", (t) => {
   assert.equal(runJson.smokeChecks.length, 0, "smoke mode runs no smoke test");
   assert.equal(runJson.nudges.length, 0);
   assert.ok(!fs.existsSync(path.join(runDir, "raw", "limits-before.json")), "smoke mode probes no limits");
+});
+
+test("a smoke workspace holds one README and no task", (t) => {
+  const fixture = makeFixture(t);
+  const result = runCli(RUN, ["C", "--smoke", "ok", "--dry-run"], fixture.env, 60_000);
+  assert.equal(result.status, 0, result.stderr);
+  const runDir = onlyRunDir(fixture.root);
+  const ws = path.join(runDir, "ws");
+
+  const entries = fs.readdirSync(ws).filter((name) => name !== ".git");
+  assert.deepEqual(entries, ["README.md"], `unexpected workspace contents: ${entries.join(", ")}`);
+  assert.match(fs.readFileSync(path.join(ws, "README.md"), "utf8"), /Launch check\. Nothing to build\./);
+  assert.ok(!fs.existsSync(path.join(ws, "GAME.md")), "no task spec in a smoke workspace");
+  assert.ok(!fs.existsSync(path.join(ws, "node_modules")), "no dependencies in a smoke workspace");
+  assert.ok(!fs.existsSync(path.join(ws, "package.json")), "no task package.json in a smoke workspace");
+
+  const log = git(ws, "log", "--oneline").trim().split("\n");
+  assert.equal(log.length, 1, `one commit, got ${log.join(" | ")}`);
+  assert.equal(git(ws, "status", "--porcelain").trim(), "");
+});
+
+test("smoke mode asks for one turn and closes stdin after the first result", (t) => {
+  const fixture = makeFixture(t);
+  const result = runCli(RUN, ["C", "--smoke", "Say hello and stop."], fixture.env, 60_000);
+  assert.equal(result.status, 0, result.stderr);
+  const runDir = onlyRunDir(fixture.root);
+
+  const runJson = readJson(path.join(runDir, "raw", "run.json"));
+  const args = runJson.command.args;
+  const at = args.indexOf("--max-turns");
+  assert.ok(at >= 0, `--max-turns is missing from ${args.join(" ")}`);
+  assert.equal(args[at + 1], "1");
+
+  const stdinLines = fs
+    .readFileSync(path.join(runDir, "raw", "stdin.jsonl"), "utf8")
+    .split("\n")
+    .filter(Boolean);
+  assert.equal(stdinLines.length, 1, "only the prompt went in");
+
+  const results = fs
+    .readFileSync(path.join(runDir, "raw", "stream.jsonl"), "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+    .filter((line) => line.type === "result");
+  assert.equal(results.length, 1, "one turn, one result");
+  assert.equal(runJson.finalResultAt !== null, true);
+  assert.equal(runJson.nudges.length, 0);
+  assert.equal(runJson.exitCode === null ? "killed" : "exited", "exited");
+});
+
+test("a real run gets no --max-turns", (t) => {
+  const fixture = makeFixture(t);
+  const result = runCli(RUN, ["C", "--dry-run"], fixture.env, 60_000);
+  assert.equal(result.status, 0, result.stderr);
+  const runDir = onlyRunDir(fixture.root);
+  assert.ok(!readJson(path.join(runDir, "raw", "run.json")).command.args.includes("--max-turns"));
+  assert.ok(fs.existsSync(path.join(runDir, "ws", "GAME.md")), "a real run works in the task repo");
 });
 
 test("smoke mode fails when the Claude login is not the subscription", (t) => {
