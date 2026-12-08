@@ -3,6 +3,7 @@
 // (OpenCode / DeepSeek). Run as `foreman-mcp planner` or `foreman-mcp builder`.
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { execSync } from "node:child_process";
 import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -18,8 +19,68 @@ const ok = (text) => ({ content: [{ type: "text", text }] });
 const fail = (text) => ({ content: [{ type: "text", text }], isError: true });
 const wrap = (fn) => async (a) => { try { return await fn(a); } catch (e) { return fail(String(e.message || e)); } };
 
-if (role === "planner") planner(); else builder();
-await server.connect(new StdioServerTransport());
+// Start the MCP server only when this file is the program being run (by path or
+// through the bin symlink). A test imports the helpers below without starting it.
+const isEntry = (() => {
+  try { return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+})();
+if (isEntry) {
+  if (role === "planner") planner(); else builder();
+  await server.connect(new StdioServerTransport());
+}
+
+// ─────────────────────── wait_any output helpers ───────────────────────
+function fmtEvent(e) {
+  const m = C.meta(e.task) || {};
+  if (e.kind === "user_action") return `USER ACTION on ${e.task} (${m.title}): ${e.text}`;
+  if (e.kind === "question") return `QUESTION from ${e.task} (${m.title}) — question_id ${e.qid}\n${e.question}\nOptions: ${(e.options || []).join(" | ") || "-"}\nBuilder's default: ${e.my_default}\n→ answer(task_id="${e.task}", question_id="${e.qid}", text=...)`;
+  if (e.kind === "done") return `DONE ${e.task} (${m.title})\nSummary: ${e.summary}\nRisks: ${e.risks || "-"}\nDefaults taken without your answer: ${(e.defaults || []).join("; ") || "none"}${m.branch ? `\nWorktree: ${m.cwd}` : ""}${e.artifacts?.length ? `\nArtifacts: ${e.artifacts.map((a) => path.resolve(m.cwd, a)).join(", ")}` : ""}\n→ call result("${e.task}") to review.`;
+  return `${e.kind.toUpperCase()} ${e.task} (${m.title}): ${e.text}`;
+}
+
+const runningTasks = () => C.allTasks().filter((t) => t.state === "running");
+
+// Questions with no answer yet, across the tasks that are running, oldest first.
+// A question file tasks/<id>/questions/<qid>.json with no matching
+// tasks/<id>/answers/<qid>.json is still waiting for the planner.
+export function openQuestions(tasks = runningTasks()) {
+  const out = [];
+  for (const m of tasks) {
+    const qd = path.join(C.taskDir(m.id), "questions");
+    let files = [];
+    try { files = fs.readdirSync(qd).filter((f) => f.endsWith(".json")); } catch { continue; }
+    for (const f of files) {
+      if (fs.existsSync(path.join(C.taskDir(m.id), "answers", f))) continue;
+      const q = C.readJSON(path.join(qd, f), {});
+      out.push({ kind: "question", task: m.id, qid: f.replace(/\.json$/, ""),
+        question: q.question || "", options: q.options || [], my_default: q.my_default || "", t: q.t || "" });
+    }
+  }
+  return out.sort((a, b) => String(a.t).localeCompare(String(b.t)));
+}
+
+// The OPEN QUESTIONS block for a wait_any result, or "". Questions already in the
+// same result as inbox events are not listed twice.
+export function openQuestionsText(events = [], open = openQuestions()) {
+  const shown = new Set(events.filter((e) => e.kind === "question").map((e) => `${e.task}/${e.qid}`));
+  const rest = open.filter((q) => !shown.has(`${q.task}/${q.qid}`));
+  return rest.length ? `OPEN QUESTIONS (not answered yet):\n\n${rest.map(fmtEvent).join("\n\n---\n\n")}` : "";
+}
+
+// wait_any's timeout line: a builder sitting on an unanswered question says so
+// instead of showing stale progress text.
+export function waitingLine(running, open = []) {
+  const newest = new Map();
+  for (const q of open) newest.set(q.task, q); // oldest first, so the newest wins
+  const parts = running.map((t) => {
+    const q = newest.get(t.id);
+    const what = q ? `waiting for your answer to ${q.qid}`
+      : t.state === "queued" ? "queued: " + t.waiting : t.progress || "no progress note";
+    return `${t.id} (${t.title}, ${what})`;
+  });
+  return `No events yet. Still running: ${parts.join("; ")}. Call wait_any again.`;
+}
 
 // ───────────────────────── planner face (Claude Code) ─────────────────────────
 function planner() {
@@ -127,24 +188,23 @@ function planner() {
       while (true) {
         C.sweepExits();
         const files = fs.readdirSync(C.INBOX).filter((f) => f.endsWith(".json")).sort();
+        const running = C.allTasks().filter((t) => ["running", "queued"].includes(t.state));
+        const open = openQuestions(running.filter((t) => t.state === "running"));
         if (files.length) {
           const evs = files.map((f) => { const e = C.readJSON(path.join(C.INBOX, f)); fs.rmSync(path.join(C.INBOX, f)); return e; });
-          return ok(evs.map(fmtEvent).join("\n\n---\n\n"));
+          const text = evs.map(fmtEvent).join("\n\n---\n\n");
+          const block = openQuestionsText(evs, open);
+          return ok(block ? `${text}\n\n${block}` : text);
         }
-        const running = C.allTasks().filter((t) => ["running", "queued"].includes(t.state));
         if (!running.length) return ok("No builders running and no events.");
-        if (Date.now() > end) return ok(`No events yet. Still running: ${running.map((t) => `${t.id} (${t.title}, ${t.state === "queued" ? "queued: " + t.waiting : t.progress || "no progress note"})`).join("; ")}. Call wait_any again.`);
+        if (Date.now() > end) {
+          const text = waitingLine(running, open);
+          const block = openQuestionsText([], open);
+          return ok(block ? `${text}\n\n${block}` : text);
+        }
         await C.sleep(1500);
       }
     }));
-
-  function fmtEvent(e) {
-    const m = C.meta(e.task) || {};
-    if (e.kind === "user_action") return `USER ACTION on ${e.task} (${m.title}): ${e.text}`;
-    if (e.kind === "question") return `QUESTION from ${e.task} (${m.title}) — question_id ${e.qid}\n${e.question}\nOptions: ${(e.options || []).join(" | ") || "-"}\nBuilder's default: ${e.my_default}\n→ answer(task_id="${e.task}", question_id="${e.qid}", text=...)`;
-    if (e.kind === "done") return `DONE ${e.task} (${m.title})\nSummary: ${e.summary}\nRisks: ${e.risks || "-"}\nDefaults taken without your answer: ${(e.defaults || []).join("; ") || "none"}${m.branch ? `\nWorktree: ${m.cwd}` : ""}${e.artifacts?.length ? `\nArtifacts: ${e.artifacts.map((a) => path.resolve(m.cwd, a)).join(", ")}` : ""}\n→ call result("${e.task}") to review.`;
-    return `${e.kind.toUpperCase()} ${e.task} (${m.title}): ${e.text}`;
-  }
 
   server.tool("answer", "Answer a builder's question. Unblocks it at once.",
     { task_id: z.string(), question_id: z.string(), text: z.string() },
