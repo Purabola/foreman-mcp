@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shuttle (fixture)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #101318; overflow: hidden; }
+  canvas#court { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="court" width="960" height="540"></canvas>
+<script>
+// A fake badminton game for offline grading tests. It implements just enough of
+// the window.__game hook (menu -> playing -> over, a moving shuttle, launch()
+// scoring) to exercise grade.mjs without any real game.
+(() => {
+  "use strict";
+
+  const W = 960;
+  const H = 540;
+  const FLOOR_Y = H - 62;
+  const X_SCALE = 68;
+  const Y_SCALE = 62;
+  const ctx = document.getElementById("court").getContext("2d");
+  const mx = (x) => W / 2 + x * X_SCALE;
+  const my = (y) => FLOOR_Y - y * Y_SCALE;
+
+  const g = {
+    screen: "menu",
+    difficulty: "normal",
+    phase: "serve",
+    time: 0,
+    paused: false,
+    score: { player: 0, cpu: 0 },
+    server: "player",
+    serveSide: "right",
+    rally: 0,
+    shuttle: { x: -1, y: 1.2, vx: 0, vy: 0, inPlay: false },
+    player: { x: -3 },
+    cpu: { x: 3 },
+    lastHitter: null,
+    lastCall: "",
+    winner: null,
+    audio: { created: false, lastSound: null },
+    flash: -10,
+    lastCpuHit: -10,
+    serveAt: 0,
+    trail: [],
+  };
+
+  const DIFFICULTIES = ["easy", "normal", "hard"];
+  const keys = Object.create(null);
+  let manual = false;
+  let rng = mulberry32(7);
+  let crowd = makeCrowd();
+
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function makeCrowd() {
+    const people = [];
+    for (let i = 0; i < 78; i += 1) {
+      people.push({
+        x: 20 + rng() * (W - 40),
+        y: 40 + rng() * 150,
+        r: 4 + rng() * 7,
+        hue: Math.floor(rng() * 360),
+        light: 35 + Math.floor(rng() * 30),
+      });
+    }
+    return people;
+  }
+
+  function resetShuttle(x, y) {
+    g.shuttle = { x, y, vx: 0, vy: 0, inPlay: false };
+    g.trail = [];
+  }
+
+  function startGame() {
+    g.screen = "playing";
+    g.phase = "serve";
+    g.paused = false;
+    g.time = 0;
+    g.score = { player: 0, cpu: 0 };
+    g.server = "player";
+    g.rally = 0;
+    g.winner = null;
+    g.lastHitter = null;
+    g.lastCall = "";
+    g.serveAt = 0;
+    resetShuttle(-1, 1.2);
+  }
+
+  function serve() {
+    const s = g.shuttle;
+    const fromPlayer = g.server === "player";
+    s.x = fromPlayer ? -0.9 : 0.9;
+    s.y = 1.2;
+    s.vx = fromPlayer ? 4.2 : -4.2;
+    s.vy = 3.4;
+    s.inPlay = true;
+    g.phase = "rally";
+    g.rally = 1;
+    g.lastHitter = g.server;
+    g.serveAt = g.time;
+    g.audio.created = true;
+    g.audio.lastSound = "serve";
+  }
+
+  function cpuServe() {
+    serve();
+  }
+
+  function cpuHit() {
+    const s = g.shuttle;
+    s.vx = -4.5;
+    s.vy = 3.0 + (g.difficulty === "hard" ? 0.9 : g.difficulty === "easy" ? -0.7 : 0);
+    s.x = Math.min(s.x, g.cpu.x - 0.3);
+    g.lastHitter = "cpu";
+    g.rally += 1;
+    g.lastCpuHit = g.time;
+    g.flash = g.time;
+    g.audio.created = true;
+    g.audio.lastSound = "cpu-hit";
+  }
+
+  function swing(code) {
+    if (g.screen !== "playing" || g.phase !== "rally" || !g.shuttle.inPlay) return;
+    const s = g.shuttle;
+    if (Math.abs(s.x - g.player.x) > 0.8 || s.y < 0.3 || s.y > 2.9) return;
+    s.vx = code === "KeyC" ? 9 : code === "KeyX" ? 3.5 : 6.5;
+    s.vy = code === "KeyC" ? 0.8 : code === "KeyX" ? 2.2 : 4.8;
+    g.lastHitter = "player";
+    g.rally += 1;
+    g.flash = g.time;
+    g.audio.created = true;
+    g.audio.lastSound = code === "KeyC" ? "smash" : code === "KeyX" ? "drop" : "clear";
+  }
+
+  function land() {
+    const s = g.shuttle;
+    s.inPlay = false;
+    const winner = s.x > 0 ? "player" : "cpu";
+    g.score[winner] += 1;
+    g.lastCall = "in";
+    g.rally = 0;
+    g.serveAt = g.time;
+    g.server = winner;
+    g.trail = [];
+    if (g.score[winner] >= 11) {
+      g.screen = "over";
+      g.phase = "over";
+      g.winner = winner;
+      g.audio.lastSound = "game-over";
+      return;
+    }
+    g.phase = "serve";
+    resetShuttle(winner === "player" ? -1.2 : 1.2, 1.2);
+  }
+
+  function tick(dt) {
+    if (g.screen !== "playing" || g.paused) return;
+    g.time += dt;
+
+    const speed = 5.2;
+    if (keys.ArrowLeft) g.player.x = Math.max(-6.5, g.player.x - speed * dt);
+    if (keys.ArrowRight) g.player.x = Math.min(-0.25, g.player.x + speed * dt);
+
+    const s = g.shuttle;
+    if (g.phase === "rally" && s.inPlay) {
+      s.vy -= 9.8 * dt;
+      const drag = Math.exp(-0.5 * dt);
+      s.vx *= drag;
+      s.vy *= drag;
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      g.trail.push({ x: s.x, y: s.y, age: 0 });
+      if (s.y <= 0) {
+        s.y = 0;
+        land();
+        return;
+      }
+      if (s.vx > 0 && Math.abs(s.x - g.cpu.x) < 0.9 && s.y > 0.25 && s.y < 2.7 && g.time - g.lastCpuHit > 0.4) {
+        cpuHit();
+      }
+    }
+
+    for (const point of g.trail) point.age += dt;
+    while (g.trail.length > 0 && g.trail[0].age > 0.6) g.trail.shift();
+
+    if (g.phase === "serve" && g.server === "cpu" && g.time - g.serveAt > 0.9) cpuServe();
+  }
+
+  function press(code) {
+    if (code === "Enter") {
+      if (g.screen === "menu") {
+        startGame();
+      } else if (g.screen === "over") {
+        g.screen = "menu";
+        g.phase = "menu";
+        g.winner = null;
+        g.score = { player: 0, cpu: 0 };
+      }
+      render();
+      return;
+    }
+    keys[code] = true;
+    if (code === "ArrowUp" && g.screen === "menu") stepDifficulty(-1);
+    else if (code === "ArrowDown" && g.screen === "menu") stepDifficulty(1);
+    else if (code === "Escape") g.paused = !g.paused;
+    else if (code === "Space" && g.screen === "playing" && g.phase === "serve" && g.server === "player") serve();
+    else if (code === "KeyZ" || code === "KeyX" || code === "KeyC") swing(code);
+    render();
+  }
+
+  function stepDifficulty(delta) {
+    const index = DIFFICULTIES.indexOf(g.difficulty);
+    g.difficulty = DIFFICULTIES[Math.min(DIFFICULTIES.length - 1, Math.max(0, index + delta))];
+  }
+
+  function release(code) {
+    keys[code] = false;
+  }
+
+  function launch(options) {
+    const opts = options || {};
+    g.shuttle = {
+      x: Number(opts.x) || 0,
+      y: Number(opts.y) || 0,
+      vx: Number(opts.vx) || 0,
+      vy: Number(opts.vy) || 0,
+      inPlay: true,
+    };
+    g.trail = [];
+    g.lastHitter = opts.by ?? null;
+    if (opts.serve) {
+      g.phase = "serve";
+      g.serveAt = g.time;
+    } else {
+      g.phase = "rally";
+      g.rally = Math.max(1, g.rally + 1);
+      g.lastCall = "";
+    }
+  }
+
+  function step(ms) {
+    const total = Math.max(0, Math.min(60_000, Number(ms) || 0)) / 1000;
+    const dt = 1 / 120;
+    let left = total;
+    while (left > 0) {
+      tick(Math.min(dt, left));
+      left -= dt;
+    }
+    render();
+  }
+
+  function state() {
+    return {
+      screen: g.screen,
+      difficulty: g.difficulty,
+      phase: g.phase,
+      time: g.time,
+      score: { ...g.score },
+      server: g.server,
+      serveSide: g.serveSide,
+      rally: g.rally,
+      shuttle: { ...g.shuttle },
+      player: { x: g.player.x },
+      cpu: { x: g.cpu.x },
+      lastHitter: g.lastHitter,
+      lastCall: g.lastCall,
+      winner: g.winner,
+      audio: { ...g.audio },
+    };
+  }
+
+  // -- drawing ------------------------------------------------------------
+
+  function render() {
+    const sky = ctx.createLinearGradient(0, 0, 0, FLOOR_Y);
+    sky.addColorStop(0, "#121a2b");
+    sky.addColorStop(1, "#29334a");
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H);
+
+    for (const person of crowd) {
+      ctx.fillStyle = `hsl(${person.hue} 45% ${person.light}%)`;
+      ctx.beginPath();
+      ctx.arc(person.x, person.y, person.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const floor = ctx.createLinearGradient(0, FLOOR_Y, 0, H);
+    floor.addColorStop(0, "#3f5f45");
+    floor.addColorStop(1, "#1f301d");
+    ctx.fillStyle = floor;
+    ctx.fillRect(0, FLOOR_Y, W, H - FLOOR_Y);
+
+    ctx.strokeStyle = "rgba(240, 244, 235, 0.8)";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(mx(-6.7), FLOOR_Y);
+    ctx.lineTo(mx(6.7), FLOOR_Y);
+    ctx.moveTo(mx(-6.7), FLOOR_Y - 4);
+    ctx.lineTo(mx(-6.7), FLOOR_Y - 10);
+    ctx.moveTo(mx(6.7), FLOOR_Y - 4);
+    ctx.lineTo(mx(6.7), FLOOR_Y - 10);
+    ctx.stroke();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "rgba(240, 244, 235, 0.45)";
+    for (const x of [-1.98, 1.98]) {
+      ctx.beginPath();
+      ctx.moveTo(mx(x), FLOOR_Y);
+      ctx.lineTo(mx(x), FLOOR_Y - 22);
+      ctx.stroke();
+    }
+
+    const netTop = my(1.55);
+    ctx.fillStyle = "#cfd9e2";
+    ctx.fillRect(mx(0) - 2, netTop, 4, FLOOR_Y - netTop);
+    ctx.strokeStyle = "rgba(207, 217, 226, 0.55)";
+    ctx.lineWidth = 1;
+    for (let y = netTop; y < FLOOR_Y; y += 8) {
+      ctx.beginPath();
+      ctx.moveTo(mx(0) - 8, y);
+      ctx.lineTo(mx(0) + 8, y);
+      ctx.stroke();
+    }
+
+    drawPlayer(g.player.x, "#5aa9ff", "YOU");
+    drawPlayer(g.cpu.x, "#ff7a6b", "CPU");
+    drawShuttle();
+
+    ctx.fillStyle = "#f2f4ef";
+    ctx.font = "700 28px ui-monospace, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(`${g.score.player} : ${g.score.cpu}`, W / 2, 46);
+    ctx.font = "600 13px ui-monospace, Menlo, monospace";
+    ctx.fillStyle = "rgba(242, 244, 239, 0.7)";
+    ctx.fillText(`RALLY ${g.rally}   ${g.difficulty.toUpperCase()}`, W / 2, 68);
+    ctx.textAlign = "left";
+    ctx.fillStyle = "rgba(90, 169, 255, 0.9)";
+    ctx.fillText("YOU", 24, 40);
+    ctx.textAlign = "right";
+    ctx.fillStyle = "rgba(255, 122, 107, 0.9)";
+    ctx.fillText("CPU", W - 24, 40);
+
+    ctx.textAlign = "left";
+    ctx.font = "500 12px system-ui, sans-serif";
+    ctx.fillStyle = "rgba(242, 244, 239, 0.45)";
+    ctx.fillText("Enter play · ← → move · Space serve · Z clear · X drop · C smash", 24, H - 20);
+
+    if (g.screen === "menu") drawMenu();
+    else if (g.screen === "over") drawOver();
+    if (g.paused && g.screen === "playing") drawBanner("PAUSED", "Press Escape to resume");
+  }
+
+  function drawPlayer(x, color, label) {
+    const px = mx(x);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.roundRect(px - 12, FLOOR_Y - 76, 24, 58, 8);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(px, FLOOR_Y - 88, 11, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(240, 244, 235, 0.8)";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    const dir = label === "YOU" ? 1 : -1;
+    ctx.moveTo(px + 12 * dir, FLOOR_Y - 62);
+    ctx.lineTo(px + 28 * dir, FLOOR_Y - 96);
+    ctx.stroke();
+    ctx.fillStyle = "rgba(242, 244, 239, 0.55)";
+    ctx.font = "600 12px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(label, px, FLOOR_Y + 20);
+  }
+
+  function drawShuttle() {
+    const s = g.shuttle;
+    for (const point of g.trail) {
+      const alpha = Math.max(0, 1 - point.age / 0.6) * 0.55;
+      ctx.fillStyle = `rgba(255, 246, 214, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(mx(point.x), my(point.y), 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (g.time - g.flash < 0.2) {
+      const age = (g.time - g.flash) / 0.2;
+      ctx.strokeStyle = `rgba(255, 246, 214, ${1 - age})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(mx(s.x), my(s.y), 12 + age * 34, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.fillStyle = "#fff6d6";
+    ctx.beginPath();
+    ctx.arc(mx(s.x), my(s.y), 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#d8c58f";
+    ctx.beginPath();
+    ctx.arc(mx(s.x) - 3, my(s.y) - 3, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawMenu() {
+    ctx.fillStyle = "rgba(9, 12, 20, 0.78)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#f2f4ef";
+    ctx.font = "800 64px system-ui, sans-serif";
+    ctx.fillText("SHUTTLE", W / 2, H / 2 - 60);
+    ctx.font = "500 18px system-ui, sans-serif";
+    ctx.fillStyle = "rgba(242, 244, 239, 0.75)";
+    ctx.fillText("One player against the machine. Rally to 11.", W / 2, H / 2 - 18);
+    ctx.font = "700 20px system-ui, sans-serif";
+    ctx.fillStyle = "#8fd18f";
+    ctx.fillText("Press Enter to play", W / 2, H / 2 + 46);
+    ctx.font = "500 15px system-ui, sans-serif";
+    ctx.fillStyle = "rgba(242, 244, 239, 0.6)";
+    ctx.fillText(`Difficulty: ${g.difficulty}  (↑ ↓ to change)`, W / 2, H / 2 + 84);
+    ctx.textAlign = "left";
+  }
+
+  function drawOver() {
+    ctx.fillStyle = "rgba(9, 12, 20, 0.8)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = g.winner === "player" ? "#8fd18f" : "#ff7a6b";
+    ctx.font = "800 56px system-ui, sans-serif";
+    ctx.fillText(g.winner === "player" ? "YOU WIN" : "CPU WINS", W / 2, H / 2 - 30);
+    ctx.fillStyle = "#f2f4ef";
+    ctx.font = "600 26px ui-monospace, Menlo, monospace";
+    ctx.fillText(`${g.score.player} : ${g.score.cpu}`, W / 2, H / 2 + 20);
+    ctx.font = "500 16px system-ui, sans-serif";
+    ctx.fillStyle = "rgba(242, 244, 239, 0.7)";
+    ctx.fillText("Press Enter for the menu", W / 2, H / 2 + 70);
+    ctx.textAlign = "left";
+  }
+
+  function drawBanner(title, subtitle) {
+    ctx.fillStyle = "rgba(9, 12, 20, 0.7)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#f2f4ef";
+    ctx.font = "800 48px system-ui, sans-serif";
+    ctx.fillText(title, W / 2, H / 2 - 10);
+    ctx.font = "500 18px system-ui, sans-serif";
+    ctx.fillText(subtitle, W / 2, H / 2 + 30);
+    ctx.textAlign = "left";
+  }
+
+  // -- real-time loop and event wiring ------------------------------------
+
+  let lastFrame = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
+    lastFrame = now;
+    if (!manual) tick(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  window.addEventListener("keydown", (event) => {
+    if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter"].includes(event.code)) {
+      event.preventDefault();
+    }
+    if (!event.repeat) press(event.code);
+  });
+  window.addEventListener("keyup", (event) => release(event.code));
+
+  window.__game = {
+    seed(n) {
+      rng = mulberry32(Number(n) || 0);
+      crowd = makeCrowd();
+      render();
+    },
+    manual(on) {
+      manual = Boolean(on);
+    },
+    step,
+    press,
+    release,
+    launch,
+    state,
+  };
+
+  render();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
