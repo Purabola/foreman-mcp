@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { DragEvent } from "react";
 import type { Action, OpusSessionInfo, OpusState, PermissionRequest, Project } from "../../../shared/types.ts";
 import {
   getActions,
@@ -7,6 +8,7 @@ import {
   messageOpus,
   newOpusSession,
   resolvePermission,
+  uploadFile,
 } from "../../api.ts";
 import { useRoute } from "../../router.ts";
 import { useStore } from "../../store.ts";
@@ -17,9 +19,12 @@ import { OpusStrip } from "../../ui/OpusStrip.tsx";
 import { Panel } from "../../ui/Panel.tsx";
 import { PermissionCard } from "../../ui/PermissionCard.tsx";
 import { Tag } from "../../ui/Tag.tsx";
-import { IconChevron } from "../../ui/icons.tsx";
+import { IconChevron, IconFile } from "../../ui/icons.tsx";
 import { Composer } from "./Composer.tsx";
+import type { ComposerHandle } from "./Composer.tsx";
+import { ContextPanel } from "./ContextPanel.tsx";
 import { RichText } from "./markdown.tsx";
+import { SettingsPickers } from "./SettingsPickers.tsx";
 import { conversationActions, groupTimeline, isTurnRunning, mergeActions } from "./timeline.ts";
 import "./opus.css";
 
@@ -189,6 +194,29 @@ function ToolGroup({ actions, autoOpen }: ToolGroupProps) {
   );
 }
 
+/** A you-message stores its attachment names one per line in `output`. */
+function attachmentNames(action: Action): string[] {
+  if (action.output === undefined) return [];
+  return action.output
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+function MessageAttachments({ names }: { names: string[] }) {
+  if (names.length === 0) return null;
+  return (
+    <ul className="msg-attachments" aria-label="Attachments">
+      {names.map((name, index) => (
+        <li key={`${name}-${index}`} className="msg-attachment">
+          <IconFile size={12} />
+          <span>{name}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function messageText(action: Action): string {
   if (
     action.output === undefined ||
@@ -231,7 +259,11 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
   const [confirmNew, setConfirmNew] = useState(false);
   const [busy, setBusy] = useState<"new" | "interrupt" | null>(null);
   const [opError, setOpError] = useState<string | null>(null);
+  const [showContext, setShowContext] = useState(false);
+  const [dropActive, setDropActive] = useState(false);
 
+  const composerRef = useRef<ComposerHandle | null>(null);
+  const dragDepth = useRef(0);
   const threadRef = useRef<HTMLDivElement | null>(null);
   const [pinned, setPinned] = useState(true);
   // The sample store uses synthetic ids, so its rows cannot be classified as
@@ -307,6 +339,9 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
     setPinned(true);
     setConfirmNew(false);
     setOpError(null);
+    setShowContext(false);
+    setDropActive(false);
+    dragDepth.current = 0;
   }, [key]);
 
   const onScroll = () => {
@@ -322,9 +357,39 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
     if (thread !== null) thread.scrollTop = thread.scrollHeight;
   };
 
-  const send = async (text: string): Promise<void> => {
-    await messageOpus(key, text);
+  const send = async (text: string, attachmentIds: string[]): Promise<void> => {
+    await messageOpus(key, text, attachmentIds);
     setPinned(true);
+  };
+
+  const hasFiles = (event: DragEvent<HTMLElement>): boolean =>
+    Array.from(event.dataTransfer.types).includes("Files");
+
+  const onDragEnter = (event: DragEvent<HTMLElement>) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    dragDepth.current += 1;
+    setDropActive(true);
+  };
+
+  const onDragOver = (event: DragEvent<HTMLElement>) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  };
+
+  const onDragLeave = () => {
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDropActive(false);
+  };
+
+  const onDrop = (event: DragEvent<HTMLElement>) => {
+    dragDepth.current = 0;
+    setDropActive(false);
+    const files = Array.from(event.dataTransfer.files);
+    if (files.length === 0) return;
+    event.preventDefault();
+    composerRef.current?.addFiles(files);
   };
 
   const interrupt = async () => {
@@ -379,8 +444,21 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
           >
             Include foreman log
           </Button>
+          <SettingsPickers
+            project={key}
+            model={opus?.model ?? null}
+            effort={opus?.effort ?? "high"}
+          />
         </div>
         <div className="opus-toolbar-actions">
+          <Button
+            size="sm"
+            className="opus-toggle"
+            aria-pressed={showContext}
+            onClick={() => setShowContext((value) => !value)}
+          >
+            Context
+          </Button>
           <Button size="sm" onClick={() => setConfirmNew(true)} disabled={busy !== null}>
             New session
           </Button>
@@ -424,7 +502,15 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
         </p>
       )}
 
-      <section className="panel opus-chat">
+      {showContext && <ContextPanel opus={opus} />}
+
+      <section
+        className={dropActive ? "panel opus-chat is-drop-target" : "panel opus-chat"}
+        onDragEnter={onDragEnter}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+      >
         <div className="opus-thread" ref={threadRef} onScroll={onScroll}>
           {blocks.length === 0 && streaming.length === 0 && permissions.length === 0 && (
             <EmptyState
@@ -443,7 +529,8 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
                 <div key={`you-${block.action.id}`} className="msg msg-you">
                   <span className="msg-label">you</span>
                   <div className="msg-body">
-                    <RichText text={messageText(block.action)} />
+                    <RichText text={block.action.title} />
+                    <MessageAttachments names={attachmentNames(block.action)} />
                   </div>
                 </div>
               );
@@ -489,7 +576,13 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
         )}
 
         <div className="opus-compose">
-          <Composer placeholder={placeholder} onSend={send} />
+          <Composer
+            key={key}
+            ref={composerRef}
+            placeholder={placeholder}
+            onUpload={(file) => uploadFile(key, file)}
+            onSend={send}
+          />
         </div>
       </section>
     </div>
