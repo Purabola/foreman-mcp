@@ -538,6 +538,8 @@ export function createStore(options: StoreOptions = {}): Store {
         root,
         name: path.basename(root),
         branch: branchOf(root, now),
+        registered: false, // placeholder: refined by the projects task
+        active: own.some((b) => b.state === "running" || b.state === "starting" || b.state === "queued"),
         lastActivityAt,
       });
     }
@@ -604,6 +606,7 @@ export function createStore(options: StoreOptions = {}): Store {
     }
 
     const usage: Usage = {
+      opencodeGo: null, // placeholder: filled by the services task
       builders: {
         today,
         month: thisMonth,
@@ -618,6 +621,7 @@ export function createStore(options: StoreOptions = {}): Store {
 
     const snap: Snapshot = {
       at: now,
+      services: { opencode: { state: "unknown", startedByForeman: false, idleSince: null, stopsAt: null }, idleMinutes: 60 }, // placeholder: services task
       projects,
       plans,
       builders,

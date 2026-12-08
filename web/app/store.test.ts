@@ -19,11 +19,14 @@ const project: Project = {
   name: "foreman-mcp",
   branch: "main",
   lastActivityAt: 1000,
+  registered: false,
+  active: false,
 };
 
 const zeroTokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
 
 const usage: Usage = {
+  opencodeGo: null,
   builders: {
     today: { tokens: zeroTokens, costUsd: 0 },
     month: { tokens: zeroTokens, costUsd: 0 },
@@ -42,6 +45,7 @@ const usage: Usage = {
 function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   return {
     at: 1000,
+    services: { opencode: { state: "unknown", startedByForeman: false, idleSince: null, stopsAt: null }, idleMinutes: 60 },
     projects: [project],
     plans: [],
     builders: [],
@@ -113,6 +117,9 @@ function makeOpus(overrides: Partial<OpusState> = {}): OpusState {
   return {
     project: project.key,
     sessionId: "session-1",
+    processAlive: false,
+    effort: "high",
+    context: null,
     phase: "idle",
     since: 1000,
     model: "claude-opus-4-1",

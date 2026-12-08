@@ -499,6 +499,8 @@ export const sampleProjects: Project[] = [
     name: "foreman-mcp",
     branch: "main",
     lastActivityAt: at(49),
+    registered: true,
+    active: true,
   },
   {
     key: P2,
@@ -506,6 +508,8 @@ export const sampleProjects: Project[] = [
     name: "blog-engine",
     branch: "feat/rss-feed",
     lastActivityAt: at(46, 50),
+    registered: false,
+    active: true,
   },
 ];
 
@@ -678,6 +682,13 @@ export const samplePermission: PermissionRequest = {
 };
 
 export const sampleUsage: Usage = {
+  opencodeGo: {
+    rolling: { percent: 37, limited: false, resetsAt: at(170) },
+    weekly: { percent: 12, limited: false, resetsAt: at(3 * 24 * 60) },
+    monthly: { percent: 4, limited: false, resetsAt: at(22 * 24 * 60) },
+    usageURL: "https://opencode.ai/console",
+    fetchedAt: at(49),
+  },
   builders: {
     today: {
       tokens: tokens(1_842_000, 268_400, 61_300, 9_240_000, 742_000),
@@ -737,7 +748,7 @@ export const sampleSnapshot: Snapshot = {
       phase: "reviewing",
       activity: "foreman.diff tm2",
       since: at(43),
-      model: "claude-opus-4-1",
+      model: "claude-opus-5-5",
       tokens: tokens(12_400, 1_180, 0, 86_000, 9_200),
       apiEquivCostUsd: 0.38,
       speed: { avgTokPerSec: 38.2, recentTokPerSec: 44.1 },
@@ -745,6 +756,18 @@ export const sampleSnapshot: Snapshot = {
       rateLimit: {
         fiveHour: { utilization: 0.42, resetsAt: at(120) },
         sevenDay: { utilization: 0.31, resetsAt: at(4 * 24 * 60) },
+      },
+      processAlive: true,
+      effort: "high",
+      context: {
+        used: 96_400,
+        limit: 1_000_000,
+        startupTokens: 21_300,
+        compactions: 0,
+        lastCompactAt: null,
+        skills: ["foreman", "antialgorithm", "antislop-design", "ste80-humanizer"],
+        mcpServers: ["foreman", "shared-memory"],
+        toolCount: 24,
       },
     },
     {
@@ -757,9 +780,16 @@ export const sampleSnapshot: Snapshot = {
       apiEquivCostUsd: 0,
       speed: { avgTokPerSec: null, recentTokPerSec: null },
       contextTokens: null,
+      processAlive: false,
+      effort: "high",
+      context: null,
     },
   ],
   usage: sampleUsage,
+  services: {
+    opencode: { state: "running", startedByForeman: true, idleSince: null, stopsAt: null },
+    idleMinutes: 60,
+  },
 };
 
 /** Streaming Opus reply text, one entry per project. */

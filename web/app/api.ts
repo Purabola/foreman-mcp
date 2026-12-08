@@ -4,7 +4,11 @@ import type {
   Action,
   ActionKind,
   Actor,
+  AddProjectRequest,
+  Attachment,
   OkResult,
+  OpusEffort,
+  Project,
   OpusSessionInfo,
   ProjectKey,
   Snapshot,
@@ -104,8 +108,42 @@ export function getOpusSessions(project: ProjectKey): Promise<OpusSessionInfo[]>
   return request<OpusSessionInfo[]>(`${BASE}/opus/${encodeURIComponent(project)}/sessions`);
 }
 
-export function messageOpus(project: ProjectKey, text: string): Promise<OkResult> {
-  return post<OkResult>(`${BASE}/opus/${encodeURIComponent(project)}/message`, { text });
+export function messageOpus(project: ProjectKey, text: string, attachments: string[] = []): Promise<OkResult> {
+  return post<OkResult>(
+    `${BASE}/opus/${encodeURIComponent(project)}/message`,
+    attachments.length > 0 ? { text, attachments } : { text },
+  );
+}
+
+export function setOpusSettings(
+  project: ProjectKey,
+  settings: { model?: string; effort?: OpusEffort },
+): Promise<OkResult> {
+  return post<OkResult>(`${BASE}/opus/${encodeURIComponent(project)}/settings`, settings);
+}
+
+// Reads the file in the browser and sends it as base64. Max 20 MB.
+export async function uploadFile(project: ProjectKey, file: File): Promise<Attachment> {
+  const buf = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < buf.length; i += 0x8000) binary += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  return post<Attachment>(`${BASE}/uploads`, {
+    project,
+    name: file.name || "pasted-image.png",
+    type: file.type || "application/octet-stream",
+    data: btoa(binary),
+  });
+}
+
+export function addProject(body: AddProjectRequest): Promise<Project> {
+  return post<Project>(`${BASE}/projects`, body);
+}
+
+export function forgetProject(key: ProjectKey): Promise<OkResult> {
+  return request<OkResult>(`${BASE}/projects/${encodeURIComponent(key)}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+  });
 }
 
 export function newOpusSession(project: ProjectKey): Promise<OkResult> {

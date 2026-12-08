@@ -160,6 +160,11 @@ export function applyEvent(state: State, event: ServerEvent): State {
       return { ...state, snapshot: { ...state.snapshot, usage } };
     }
 
+    case "services": {
+      if (state.snapshot === null) return state;
+      return { ...state, snapshot: { ...state.snapshot, services: event.data } };
+    }
+
     default: {
       const never: never = event;
       return never;

@@ -383,6 +383,9 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       apiEquivCostUsd: parse.costUsd,
       speed: { avgTokPerSec, recentTokPerSec },
       contextTokens: parse.contextTokens,
+      processAlive: rt.child !== null,
+      effort: "high", // placeholder: refined by the Opus task
+      context: null, // placeholder: refined by the Opus task
     };
     if (rt.activity) state.activity = rt.activity;
     if (rt.rateLimit) {
