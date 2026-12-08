@@ -21,6 +21,10 @@ const MAX_CONCURRENCY = 3;
 // within this relative difference.
 const MODEL_USAGE_TOLERANCE = 0.02;
 
+// Our priced Claude cost and the CLI's own total_cost_usd should agree to
+// within this relative difference before a run is flagged.
+const COST_TOLERANCE = 0.03;
+
 function isRec(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -42,7 +46,10 @@ function toMs(v) {
   return null;
 }
 
-const zeroTokens = () => ({ input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 });
+// cacheWrite is the total of both cache tiers; cacheWrite5m and cacheWrite1h
+// split it when the usage says how (Claude 2.1.330 writes 1-hour entries), so
+// cost can use the $5 / $8 per MTok rates.
+const zeroTokens = () => ({ input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cacheWrite5m: 0, cacheWrite1h: 0 });
 
 function addTokens(into, add) {
   into.input += add.input || 0;
@@ -50,6 +57,8 @@ function addTokens(into, add) {
   into.reasoning += add.reasoning || 0;
   into.cacheRead += add.cacheRead || 0;
   into.cacheWrite += add.cacheWrite || 0;
+  into.cacheWrite5m += add.cacheWrite5m || 0;
+  into.cacheWrite1h += add.cacheWrite1h || 0;
   return into;
 }
 
@@ -172,12 +181,17 @@ export function scanStream(raw) {
     results: new Map(),          // tool_use id -> { at, isError, text }
     notifications: new Map(),    // tool_use id -> at of its task-notification
     rateLimits: [],              // { at, fiveHour, sevenDay } in percent
-    resultLines: [],             // { at, modelUsage }
+    resultLines: [],             // { at, modelUsage, costUsd, cacheWrite5m, cacheWrite1h }
     apiRetries: 0,
     assistantIds: new Set(),
     firstAt: null,
     lastAt: null,
+    // Cache-write split of the whole stream: { five, one } in tokens.
+    cacheWriteSplit: { five: 0, one: 0 },
   };
+  // usage.cache_creation is repeated on every line of a message, so keep the
+  // largest value per message id.
+  const splitById = new Map();
   for (const parsed of jsonLines(raw)) {
     const at = toMs(parsed.t) ?? toMs(parsed.timestamp);
     if (at !== null) {
@@ -191,6 +205,14 @@ export function scanStream(raw) {
       if (!message) continue;
       const id = str(message.id);
       if (id) out.assistantIds.add(id);
+      const creation = isRec(message.usage) && isRec(message.usage.cache_creation) ? message.usage.cache_creation : null;
+      if (id && creation) {
+        const prev = splitById.get(id) ?? { five: 0, one: 0 };
+        splitById.set(id, {
+          five: Math.max(prev.five, num(creation.ephemeral_5m_input_tokens)),
+          one: Math.max(prev.one, num(creation.ephemeral_1h_input_tokens)),
+        });
+      }
       for (const block of Array.isArray(message.content) ? message.content : []) {
         if (!isRec(block) || block.type !== "tool_use") continue;
         out.toolUses.push({
@@ -245,7 +267,15 @@ export function scanStream(raw) {
     }
 
     if (type === "result") {
-      out.resultLines.push({ at, modelUsage: isRec(parsed.modelUsage) ? parsed.modelUsage : null });
+      const usage = isRec(parsed.usage) ? parsed.usage : null;
+      const creation = usage && isRec(usage.cache_creation) ? usage.cache_creation : null;
+      out.resultLines.push({
+        at,
+        modelUsage: isRec(parsed.modelUsage) ? parsed.modelUsage : null,
+        costUsd: typeof parsed.total_cost_usd === "number" && Number.isFinite(parsed.total_cost_usd) ? parsed.total_cost_usd : null,
+        cacheWrite5m: creation ? num(creation.ephemeral_5m_input_tokens) : 0,
+        cacheWrite1h: creation ? num(creation.ephemeral_1h_input_tokens) : 0,
+      });
       continue;
     }
 
@@ -255,7 +285,30 @@ export function scanStream(raw) {
       out.apiRetries += 1;
     }
   }
+  // A turn with no complete assistant line is counted from its result line, so
+  // its split comes from there too.
+  if (splitById.size === 0) {
+    for (const result of out.resultLines) {
+      out.cacheWriteSplit.five += result.cacheWrite5m;
+      out.cacheWriteSplit.one += result.cacheWrite1h;
+    }
+  } else {
+    for (const entry of splitById.values()) {
+      out.cacheWriteSplit.five += entry.five;
+      out.cacheWriteSplit.one += entry.one;
+    }
+  }
   return out;
+}
+
+// Put the stream's cache-write split on a token count, never letting the tiers
+// exceed the total (a partial message can be counted in one place and not the
+// other).
+export function withWriteSplit(tokens, split) {
+  const total = tokens.cacheWrite || 0;
+  const five = Math.max(0, Math.min(split?.five || 0, total));
+  const one = Math.max(0, Math.min(split?.one || 0, total - five));
+  return { ...tokens, cacheWrite5m: five, cacheWrite1h: one };
 }
 
 // modelUsage: per model, { inputTokens, outputTokens, cacheReadInputTokens,
@@ -291,6 +344,7 @@ export function transcriptTokens(texts) {
       if (!id || seen.has(id)) continue;
       seen.add(id);
       const usage = isRec(message.usage) ? message.usage : {};
+      const creation = isRec(usage.cache_creation) ? usage.cache_creation : null;
       // Thinking tokens are a subset of output_tokens, so they are not put in
       // `reasoning`: the output rate already pays for them.
       addTokens(tokens, {
@@ -299,6 +353,8 @@ export function transcriptTokens(texts) {
         reasoning: 0,
         cacheRead: num(usage.cache_read_input_tokens),
         cacheWrite: num(usage.cache_creation_input_tokens),
+        cacheWrite5m: creation ? num(creation.ephemeral_5m_input_tokens) : 0,
+        cacheWrite1h: creation ? num(creation.ephemeral_1h_input_tokens) : 0,
       });
     }
   }
@@ -423,18 +479,36 @@ function windowDelta(before, after) {
 // USD for one token count at one model's rates, per million tokens.
 // `reasoningAsOutput` is true for the OpenCode builders, which bill reasoning
 // tokens at the output rate; Claude's thinking tokens are already in output.
+//
+// Cache writes are priced per tier when both the table and the usage know the
+// split (5-minute writes cost 1.25x input, 1-hour writes 2x). A write the
+// usage does not classify is priced at the 1-hour rate, which is what Claude
+// Code 2.1.330 actually buys.
 export function costOf(tokens, rates, reasoningAsOutput = false) {
   if (!isRec(rates)) return null;
   for (const key of ["input", "output", "cacheRead", "cacheWrite"]) {
     if (typeof rates[key] !== "number" || !Number.isFinite(rates[key])) return null;
   }
+  const rate5m = typeof rates.cacheWrite5m === "number" ? rates.cacheWrite5m : rates.cacheWrite;
+  const rate1h = typeof rates.cacheWrite1h === "number" ? rates.cacheWrite1h : rates.cacheWrite;
+  const five = Math.max(0, tokens.cacheWrite5m || 0);
+  const one = Math.max(0, tokens.cacheWrite1h || 0);
+  const unclassified = Math.max(0, (tokens.cacheWrite || 0) - five - one);
   const output = (tokens.output || 0) + (reasoningAsOutput ? tokens.reasoning || 0 : 0);
   return (
     (tokens.input || 0) * rates.input +
     output * rates.output +
     (tokens.cacheRead || 0) * rates.cacheRead +
-    (tokens.cacheWrite || 0) * rates.cacheWrite
+    five * rate5m +
+    (one + unclassified) * rate1h
   ) / 1e6;
+}
+
+// Do two dollar figures agree within a relative tolerance?
+function within(a, b, tolerance) {
+  if (a === null || b === null) return null;
+  if (a === 0 && b === 0) return true;
+  return Math.abs(a - b) / Math.max(a, b) <= tolerance;
 }
 
 function withinTolerance(a, b) {
@@ -466,8 +540,9 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
   });
   const now = toMs(run.endedAt) ?? toMs(run.finalResultAt) ?? stream.lastAt ?? 0;
 
-  // Opus orchestrator.
-  const opusTokens = billedTokens(parse.tokens);
+  // Opus orchestrator. The token total comes from parseClaude; the cache-write
+  // split (5m vs 1h) comes from the stream so the two rates can be priced.
+  const opusTokens = withWriteSplit(billedTokens(parse.tokens), stream.cacheWriteSplit);
   const firstAssistant = parse.samples[0] ?? null;
   const firstCallCacheRead = firstAssistant ? firstAssistant.tokens.cacheRead : null;
   const opusSpeed = claudeSpeedOf(parse, now).avgTokPerSec;
@@ -529,7 +604,7 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
     // between messages include the subagent's tool runs, so generation speed
     // cannot be separated from tool time: null rather than a wrong number.
     buildersTokPerSec = null;
-    crossCheck.fromTranscripts = builderTokens;
+    crossCheck.fromTranscripts = { ...billedTokens(builderTokens), reasoning: builderTokens.reasoning };
     const resultLine = stream.resultLines.length ? stream.resultLines[stream.resultLines.length - 1] : null;
     const usage = resultLine ? modelUsageTokens(resultLine.modelUsage) : null;
     if (usage) {
@@ -563,6 +638,30 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
   const costKnown = claudeCost !== null && builderCost !== null;
   const opusCostUsd = costKnown ? claudeCost : null;
   const buildersCostUsd = costKnown ? builderCost : null;
+
+  // What the CLI itself says the session cost. `total_cost_usd` is the result
+  // line's own number; several turns add up.
+  const reportedResults = stream.resultLines.filter((line) => line.costUsd !== null);
+  const opusCostReported = reportedResults.length
+    ? reportedResults.reduce((n, line) => n + line.costUsd, 0)
+    : null;
+  // For a C run, modelUsage's costUSD covers the orchestrator and every
+  // subagent. The orchestrator's share is what our table charges for its
+  // tokens, so the rest is the builders' reported cost.
+  let buildersCostReported = null;
+  if (!isForeman && opusCostUsd !== null) {
+    const lastResult = stream.resultLines.length ? stream.resultLines[stream.resultLines.length - 1] : null;
+    const entries = lastResult && isRec(lastResult.modelUsage) ? Object.values(lastResult.modelUsage) : [];
+    const reported = entries.filter((entry) => isRec(entry) && typeof entry.costUSD === "number" && Number.isFinite(entry.costUSD));
+    if (reported.length) {
+      const modelUsageCost = reported.reduce((n, entry) => n + entry.costUSD, 0);
+      buildersCostReported = Math.max(0, modelUsageCost - opusCostUsd);
+    }
+  }
+  // The Claude side against the CLI's own number: orchestrator plus, for a C
+  // run, the subagents (an F run's builders are DeepSeek and are not in it).
+  const ourClaudeCost = costKnown ? opusCostUsd + (isForeman ? 0 : buildersCostUsd) : null;
+  const costMismatch = within(ourClaudeCost, opusCostReported, COST_TOLERANCE) === false;
   const totalTokens = billedTokens({
     input: opusTokens.input + builderTokens.input,
     output: opusTokens.output + builderTokens.output,
@@ -590,6 +689,7 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
   if (run.capHit === true) flags.push("cap-hit");
   if (finalResultAt === null) flags.push("no-final-result");
   if (crossCheck.match === false) flags.push("modelUsage-mismatch");
+  if (costMismatch) flags.push("cost-mismatch");
   if (!streamText) flags.push("no-stream");
   if (!limitsBefore) flags.push("no-limits-before");
   if (!limitsAfter) flags.push("no-limits-after");
@@ -613,9 +713,13 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
     opus: {
       model: parse.model ?? (str(run.model) || null),
       calls: stream.assistantIds.size,
-      tokens: opusTokens,
+      tokens: billedTokens(opusTokens),
       firstCallCacheRead,
       costUsd: opusCostUsd,
+      // The CLI's own total_cost_usd for the session. In a C run it covers the
+      // subagents too, so it is not the orchestrator's share; do not add the
+      // builders' reported cost to it.
+      costUsdReported: opusCostReported,
       tokPerSec: opusSpeed,
     },
     builders: {
@@ -624,6 +728,9 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
       peakConcurrency: peak,
       tokens: { ...billedTokens(builderTokens), reasoning: builderTokens.reasoning },
       costUsd: buildersCostUsd,
+      // C only: modelUsage's costUSD minus the orchestrator's priced share,
+      // so it already sits inside opus.costUsdReported.
+      costUsdReported: buildersCostReported,
       tokPerSec: buildersTokPerSec,
       questions: builderQuestions,
       retries,
