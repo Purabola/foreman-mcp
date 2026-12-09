@@ -1,4 +1,5 @@
-// The starting workspace for one run: a fresh copy of bench/task, its
+// The starting workspace for one run: a fresh copy of the task's start repo
+// (by default bench/task; Ballast's is bench/tasks/ballast/task), its
 // dependencies cloned from the shared cache, and one git commit.
 import fs from "node:fs";
 import path from "node:path";
@@ -11,14 +12,20 @@ export function benchRoot() {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 }
 
-export function taskDirFromEnv(env = process.env) {
-  const given = env.BENCH_TASK_DIR?.trim();
-  return given ? path.resolve(given) : path.join(benchRoot(), "task");
+// The start repo of a task: its descriptor's taskDir, or the fixture a test
+// points the harness at (BENCH_BALLAST_TASK_DIR for Ballast, as
+// BENCH_TASK_DIR is for Shuttle).
+export function taskDirForTask(task, env = process.env) {
+  const name = task.name === "ballast" ? "BENCH_BALLAST_TASK_DIR" : "BENCH_TASK_DIR";
+  const given = env[name]?.trim();
+  return given ? path.resolve(given) : task.taskDir;
 }
 
-export function stretchFileFromEnv(env = process.env) {
+// Ballast has no stretch section; Shuttle keeps its env override.
+export function stretchFileForTask(task, env = process.env) {
+  if (!task.stretchFile) return null;
   const given = env.BENCH_STRETCH_FILE?.trim();
-  return given ? path.resolve(given) : path.join(benchRoot(), "stretch", "GAME-stretch.md");
+  return given ? path.resolve(given) : task.stretchFile;
 }
 
 function run(cmd, args, options) {
@@ -53,7 +60,7 @@ function cloneTree(from, to) {
 }
 
 export function makeWorkspace({ ws, taskDir, stretch, stretchFile }) {
-  if (!fs.existsSync(taskDir)) throw new Error(`the task repo is missing: ${taskDir} (set BENCH_TASK_DIR)`);
+  if (!fs.existsSync(taskDir)) throw new Error(`the task repo is missing: ${taskDir} (set BENCH_TASK_DIR or BENCH_BALLAST_TASK_DIR)`);
   fs.mkdirSync(ws, { recursive: true });
   for (const entry of fs.readdirSync(taskDir, { withFileTypes: true })) {
     if (SKIP.has(entry.name)) continue;

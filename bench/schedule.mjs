@@ -2,12 +2,15 @@
 // Pilot, then interleaved pairs: one run at a time, the order inside each pair
 // set by a seeded coin flip, and the Claude 5-hour window respected.
 //
-//   node bench/schedule.mjs pilot [--dry-run] [--root <dir>] [--claude-bin <path>]
-//   node bench/schedule.mjs pairs [--n 5] [--stretch] [--seed <n>] [--dry-run]
-//                                 [--root <dir>] [--cap-min 35] [--claude-bin <path>]
+//   node bench/schedule.mjs pilot [--task shuttle|ballast] [--dry-run]
+//                                 [--root <dir>] [--claude-bin <path>]
+//   node bench/schedule.mjs pairs [--task shuttle|ballast] [--n 5] [--stretch]
+//                                 [--seed <n>] [--dry-run] [--root <dir>]
+//                                 [--cap-min 35] [--claude-bin <path>]
 //
-// State lives in <root>/schedule.json, so a stopped schedule continues where it
-// left off.
+// State lives in <root>/schedule.json for Shuttle and <root>/schedule-ballast.json
+// for Ballast, so a stopped schedule continues where it left off and the two
+// tasks never share a state file.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { probeClaudeLimits, fiveHourPct, describeReset, HEADROOM_PCT } from "./lib/limits.mjs";
 import { armEnv } from "./lib/arms.mjs";
+import { getTask } from "./lib/tasks.mjs";
 import { restoreStale } from "./lib/lock.mjs";
 import { pairDeltaPct } from "./lib/spread.mjs";
 import { writeSpawnConfig, skillsFromEnv } from "../web/server/opus.ts";
@@ -28,12 +32,14 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 function parseArgs(argv) {
   const out = {
     mode: null,
+    task: null,
+    taskName: null,
     n: 5,
     seed: null,
     stretch: false,
     dryRun: false,
     root: null,
-    capMin: 35,
+    capMin: null,
     claudeBin: null,
     passThrough: [],
   };
@@ -46,7 +52,8 @@ function parseArgs(argv) {
       i += 1;
       return next;
     };
-    if (arg === "--n") out.n = Number(value());
+    if (arg === "--task") out.taskName = value();
+    else if (arg === "--n") out.n = Number(value());
     else if (arg === "--seed") out.seed = Number(value());
     else if (arg === "--stretch") out.stretch = true;
     else if (arg === "--dry-run") out.dryRun = true;
@@ -61,9 +68,18 @@ function parseArgs(argv) {
   if (positional.length !== 1) throw new Error("usage: node bench/schedule.mjs <pilot|pairs> [options]");
   out.mode = positional[0];
   if (out.mode !== "pilot" && out.mode !== "pairs") throw new Error("the mode must be pilot or pairs");
+  out.task = getTask(out.taskName ?? "shuttle");
   if (!Number.isInteger(out.n) || out.n <= 0) throw new Error("--n must be a positive number of pairs");
   if (out.seed !== null && !Number.isFinite(out.seed)) throw new Error("--seed must be a number");
-  if (!Number.isFinite(out.capMin) || out.capMin <= 0) throw new Error("--cap-min must be a positive number of minutes");
+  if (out.capMin !== null && (!Number.isFinite(out.capMin) || out.capMin <= 0)) {
+    throw new Error("--cap-min must be a positive number of minutes");
+  }
+  // Ballast has no stretch section, so a schedule of it cannot offer one.
+  if (out.stretch && !out.task.stretchFile) {
+    throw new Error(`--stretch is not available for the ${out.task.name} task; it has no stretch section`);
+  }
+  // An explicit --cap-min wins; otherwise the task sets it (75 for Ballast).
+  if (out.capMin === null) out.capMin = out.task.capMin;
   return out;
 }
 
@@ -89,21 +105,21 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ── state ──
 
-function stateFile(root) {
-  return path.join(root, "schedule.json");
+function stateFile(root, task) {
+  return path.join(root, task.scheduleFile);
 }
 
-function readState(root) {
+function readState(root, task) {
   try {
-    return JSON.parse(fs.readFileSync(stateFile(root), "utf8"));
+    return JSON.parse(fs.readFileSync(stateFile(root, task), "utf8"));
   } catch {
     return null;
   }
 }
 
-function writeState(root, state) {
+function writeState(root, state, task) {
   fs.mkdirSync(root, { recursive: true });
-  const file = stateFile(root);
+  const file = stateFile(root, task);
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(state, null, 2) + "\n");
   fs.renameSync(`${file}.tmp`, file);
 }
@@ -124,8 +140,8 @@ function newPair(state, { pilot }) {
   return pair;
 }
 
-function ensureState(root, { seed, mode, n }) {
-  const existing = readState(root);
+function ensureState(root, task, { seed, mode, n }) {
+  const existing = readState(root, task);
   const state = existing ?? { seed: seed ?? Math.floor(Math.random() * 2 ** 31), pairs: [] };
   if (seed !== null && !existing) state.seed = seed;
   if (mode === "pilot") {
@@ -212,12 +228,12 @@ function runChild(args, { onLine, echo = true } = {}) {
   });
 }
 
-// ── the two commands another builder owns ──
+// ── the commands another builder owns ──
 
-async function afterRun(root, id) {
+async function afterRun(root, id, task) {
   for (const [script, args] of [
-    ["collect.mjs", ["--root", root, "--run", id]],
-    ["grade.mjs", ["run", id, "--root", root]],
+    ["collect.mjs", ["--root", root, "--run", id, "--task", task.name]],
+    ["grade.mjs", ["run", id, "--root", root, "--task", task.name]],
   ]) {
     const file = path.join(HERE, script);
     if (!fs.existsSync(file)) {
@@ -229,20 +245,37 @@ async function afterRun(root, id) {
   }
 }
 
-async function judgePair(root, pairId) {
+// Shuttle has a screenshot judge ("judge"); Ballast is graded from code
+// ("judge-code").
+function judgeCommand(task) {
+  return task.grade === "ballast" ? "judge-code" : "judge";
+}
+
+async function judgePair(root, pairId, task) {
   const file = path.join(HERE, "grade.mjs");
   if (!fs.existsSync(file)) {
     console.warn(`bench: warning: bench/grade.mjs does not exist yet; skipped the judge for ${pairId}`);
     return;
   }
-  const { code } = await runChild([file, "judge", pairId, "--root", root]);
+  const args = [judgeCommand(task), pairId, "--task", task.name, "--root", root];
+  const { code } = await runChild([file, ...args]);
   if (code !== 0) console.warn(`bench: warning: the judge for ${pairId} exited ${code}`);
 }
 
 // ── one arm of one pair ──
 
-function runArgs({ arm, root, stretch, pilot, capMin, claudeBin, passThrough = [] }) {
-  const args = [path.join(HERE, "run.mjs"), arm, "--root", root, "--cap-min", String(capMin), ...passThrough];
+function runArgs({ arm, root, stretch, pilot, capMin, claudeBin, task, passThrough = [] }) {
+  const args = [
+    path.join(HERE, "run.mjs"),
+    arm,
+    "--task",
+    task.name,
+    "--root",
+    root,
+    "--cap-min",
+    String(capMin),
+    ...passThrough,
+  ];
   if (stretch) args.push("--stretch");
   if (pilot) args.push("--pilot");
   if (claudeBin) args.push("--claude-bin", claudeBin);
@@ -276,7 +309,11 @@ async function runArm(options, { pair, arm }) {
 // ── the dry run plan ──
 
 function printPlan(state, options, mode) {
-  console.log(`bench: schedule ${mode}, seed ${state.seed}, root ${options.root}${options.stretch ? ", stretch" : ""}${options.dryRun ? " (dry run)" : ""}`);
+  const task = options.task;
+  console.log(
+    `bench: schedule ${mode}, task ${task.name}, seed ${state.seed}, root ${options.root}${options.stretch ? ", stretch" : ""}${options.dryRun ? " (dry run)" : ""}`,
+  );
+  console.log(`bench: state file ${stateFile(options.root, task)}`);
   const pairs = mode === "pilot" ? state.pairs.filter((pair) => pair.pilot) : state.pairs.filter((pair) => !pair.pilot);
   for (const pair of pairs) {
     const done = pair.runs.F && pair.runs.C;
@@ -290,9 +327,9 @@ function printPlan(state, options, mode) {
       console.log(`  arm ${arm}: would run: node ${path.relative(process.cwd(), args[0]) || args[0]} ${args.slice(1).join(" ")}`);
     }
     if (!done) {
-      console.log(`  after both runs: node bench/collect.mjs --root ${options.root} --run <id>`);
-      console.log(`                   node bench/grade.mjs run <id> --root ${options.root}`);
-      console.log(`                   node bench/grade.mjs judge ${pair.id} --root ${options.root}`);
+      console.log(`  after both runs: node bench/collect.mjs --root ${options.root} --run <id> --task ${task.name}`);
+      console.log(`                   node bench/grade.mjs run <id> --root ${options.root} --task ${task.name}`);
+      console.log(`                   node bench/grade.mjs ${judgeCommand(task)} ${pair.id} --task ${task.name} --root ${options.root}`);
     }
   }
   console.log("\n(dry run: nothing started, no limits probed)");
@@ -302,22 +339,23 @@ function printPlan(state, options, mode) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const task = opts.task;
   const root = resolveRoot(opts.root);
   const claudeBin = opts.claudeBin ?? process.env.BENCH_CLAUDE_BIN?.trim() ?? null;
-  const options = { root, stretch: opts.stretch, capMin: opts.capMin, claudeBin, dryRun: opts.dryRun, passThrough: opts.passThrough };
+  const options = { root, task, stretch: opts.stretch, capMin: opts.capMin, claudeBin, dryRun: opts.dryRun, passThrough: opts.passThrough };
 
-  // A run killed with SIGKILL leaves schedule.json at mode 000 (the lock hides
+  // A run killed with SIGKILL leaves the state file at mode 000 (the lock hides
   // it from builders); give it back before it is read.
   if (!opts.dryRun) restoreStale(root);
-  const state = ensureState(root, { seed: opts.seed, mode: opts.mode, n: opts.n });
+  const state = ensureState(root, task, { seed: opts.seed, mode: opts.mode, n: opts.n });
 
   if (opts.dryRun) {
     printPlan(state, options, opts.mode);
     return;
   }
 
-  writeState(root, state);
-  console.log(`bench: schedule ${opts.mode}, seed ${state.seed}, root ${root}`);
+  writeState(root, state, task);
+  console.log(`bench: schedule ${opts.mode}, task ${task.name}, seed ${state.seed}, root ${root}`);
 
   const pairs = opts.mode === "pilot" ? state.pairs.filter((pair) => pair.pilot) : state.pairs.filter((pair) => !pair.pilot);
   const bin = claudeBin ?? "claude";
@@ -372,12 +410,12 @@ async function main() {
       if (headroom !== null) console.log(`bench: ${pair.id}: headroom ok at ${headroom}%`);
       const id = await runArm(options, { pair, arm });
       pair.runs[arm] = id;
-      writeState(root, state);
-      await afterRun(root, id);
+      writeState(root, state, task);
+      await afterRun(root, id, task);
       if (pair.runs.F && pair.runs.C) {
         const delta = pairDeltaPct(root, pair);
         console.log(`bench: ${pair.id} complete${delta !== null ? `, the pair used ${delta.toFixed(1)} points of the five-hour window` : ""}`);
-        await judgePair(root, pair.id);
+        await judgePair(root, pair.id, task);
       }
     }
   }

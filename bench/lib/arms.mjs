@@ -21,13 +21,19 @@ export const WRAP_F = "Use foreman. At most 3 builders at once.";
 export const WRAP_C = "Use up to 3 parallel subagents (Task tool) for implementation. At most 3 at once.";
 export const WRAP_BOTH = "Work until the visible tests pass and the spec is covered, then stop. Do not ask the user anything.";
 
-export function taskText(stretch) {
-  return stretch ? TASK + STRETCH_SUFFIX : TASK;
+// `task` is a descriptor from lib/tasks.mjs (which imports TASK from here, so
+// this module takes the descriptor as an argument instead of importing it
+// back). Without one the text is Shuttle's, unchanged: only a task that has a
+// stretch file gets the stretch sentence.
+export function taskText(stretch, task = null) {
+  const base = task ? task.prompt : TASK;
+  const canStretch = task ? Boolean(task.stretchFile) : true;
+  return stretch && canStretch ? base + STRETCH_SUFFIX : base;
 }
 
-export function promptFor(arm, stretch) {
+export function promptFor(arm, stretch, task = null) {
   const wrapper = arm === "F" ? WRAP_F : WRAP_C;
-  return `${taskText(stretch)}\n\n${wrapper} ${WRAP_BOTH}`;
+  return `${taskText(stretch, task)}\n\n${wrapper} ${WRAP_BOTH}`;
 }
 
 export function nudgeText(reason) {
@@ -191,8 +197,10 @@ function readRule(absolute) {
   return `Read(//${absolute.replace(/^\/+/, "")}/**)`;
 }
 
-export function denyRules({ otherRunDirs, benchDir, hiddenRoot, foremanTasks, memoryVault = path.join(os.homedir(), "AI-Memory") }) {
-  const rules = [readRule(hiddenRoot), readRule(benchDir), readRule(foremanTasks), readRule(memoryVault)];
+export function denyRules({ otherRunDirs, benchDir, hiddenRoot, foremanTasks, hiddenDirs = [], memoryVault = path.join(os.homedir(), "AI-Memory") }) {
+  // hiddenRoot (the bench root that holds an installed suite) plus every
+  // task's installed hidden folder: ballast's can live in another tree.
+  const rules = [readRule(hiddenRoot), ...hiddenDirs.map(readRule), readRule(benchDir), readRule(foremanTasks), readRule(memoryVault)];
   for (const dir of otherRunDirs) {
     // A dry run never holds model work, so it needs no deny rule. Smoke and
     // real runs do: they hold another arm's attempt at the same job.
@@ -264,7 +272,7 @@ export const BUILDER_ROUTE_MODELS = {
   deepseek: "deepseek/deepseek-flash",
 };
 
-export function writeRunConfig({ runDir, arm, otherRunDirs = [], skills = skillsFromEnv(), claudeHome = os.homedir(), builderRoute = null }) {
+export function writeRunConfig({ runDir, arm, otherRunDirs = [], skills = skillsFromEnv(), claudeHome = os.homedir(), builderRoute = null, hiddenDirs = [] }) {
   const configDir = path.join(runDir, "config");
   const spawn = writeSpawnConfig(configDir, claudeHome, skills);
   const mcpFile = spawn.mcpConfig;
@@ -303,6 +311,7 @@ export function writeRunConfig({ runDir, arm, otherRunDirs = [], skills = skills
       otherRunDirs,
       benchDir: benchDir(),
       hiddenRoot: hiddenRoot(claudeHome),
+      hiddenDirs,
       foremanTasks: path.join(process.env.FOREMAN_HOME?.trim() || path.join(claudeHome, ".foreman"), "tasks"),
     }),
   };
