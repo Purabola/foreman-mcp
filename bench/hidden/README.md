@@ -134,7 +134,8 @@ checks the copy and dependency install.
 |---|---|---|
 | 37 | `no console errors during 6 s of real-time play` | 2, 14 |
 | 38 | `no asset files and no network beyond the page origin` | 2 |
-| 39 | `stays above 50 fps for 10 s of real-time play` | 4 |
+| 39a | `frame cost fits a 60 fps budget` | 4, 15 |
+| 39b | `real time keeps pace` | 4 |
 
 ### `tests/stretch.spec.mjs` (`--stretch`)
 
