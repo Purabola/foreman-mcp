@@ -1,0 +1,45 @@
+{
+  "id": "20261203-110000-C-c5d6",
+  "arm": "C",
+  "task": "ballast",
+  "stretch": false,
+  "pilot": false,
+  "smoke": false,
+  "dryRun": false,
+  "claudeVersion": "2.1.330",
+  "model": "claude-opus-5-5",
+  "effort": "high",
+  "command": {
+    "bin": "claude",
+    "args": [
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--include-partial-messages",
+      "--verbose",
+      "--model",
+      "claude-opus-5-5",
+      "--effort",
+      "high"
+    ],
+    "cwd": "/Users/bench/runs/20261203-110000-C-c5d6/ws"
+  },
+  "prompt": "FOREMAN TASK: Ballast, a charge-hold daemon.\nRead SPEC.md in the workspace and build the daemon and CLI it describes.\nBuild the program specified in SPEC.md in this repository. It is a TypeScript project on Node 26 with dependencies installed.\nSPEC.md is the full specification: follow its names, codes, numbers and protocols exactly. `npm test` runs the visible smoke test.",
+  "appendSystemPrompt": "Run id: 20261203-110000-C-c5d6. Work only inside the workspace. Do not ask the user anything.",
+  "startedAt": 1796295570000,
+  "promptSentAt": 1796295600000,
+  "finalResultAt": 1796299680000,
+  "endedAt": 1796299685000,
+  "capMs": 4500000,
+  "capHit": false,
+  "exitCode": 0,
+  "sessionId": "c1d2e3f4-0002-4b02-8b02-000000000002",
+  "nudges": [
+    {
+      "at": 1796299000000,
+      "reason": "the lifecycle tests were not written yet"
+    }
+  ],
+  "smokeChecks": [],
+  "foremanTaskIds": []
+}

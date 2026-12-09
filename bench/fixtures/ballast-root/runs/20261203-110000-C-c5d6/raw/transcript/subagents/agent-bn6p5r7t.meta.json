@@ -1,0 +1,9 @@
+{
+  "agentType": "general-purpose",
+  "isBuiltIn": true,
+  "description": "schedule",
+  "toolUseId": "toolu_01BenchC010",
+  "spawnDepth": 1,
+  "model": "claude-opus-5-5",
+  "finished": true
+}

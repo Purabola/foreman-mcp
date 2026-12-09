@@ -1,0 +1,22 @@
+{
+  "id": "tmxbl2c6d",
+  "title": "faults: device error and backoff",
+  "mode": "build",
+  "files": [
+    "src/device.ts"
+  ],
+  "test_cmd": "npm test",
+  "project": "/Users/bench/runs/20261203-120000-F-b3c4/ws",
+  "cwd": "/Users/bench/runs/20261203-120000-F-b3c4/ws/.foreman/wt/tmxbl2c6d",
+  "branch": "foreman/tmxbl2c6d",
+  "base": "0000000000000000000000000000000000000000",
+  "session": "ses_bench_tmxbl2c6d",
+  "agent": "builder",
+  "created": "2026-12-03T12:02:55.000Z",
+  "state": "merged",
+  "pid": 40000,
+  "exitReported": true,
+  "progress": "done",
+  "exitCode": "0",
+  "autoRetries": 1
+}

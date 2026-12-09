@@ -1,8 +1,15 @@
 // Load one bench root into the results.json object: per-run metrics plus grade,
 // judge and playtest data, per-arm medians and the verdict ratios.
+//
+// One report is one task (--task shuttle|ballast). Runs are filtered by
+// metrics.task, the pair schedule comes from the task's own schedule file, and
+// the quality data differs: Shuttle has screenshots + a judge + the playtest,
+// Ballast has the hidden suite per group and a two-round code review.
 
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { getTask } from "../tasks.mjs";
+import { BALLAST_GROUPS, codeReview, faultScorePercent, groupPercents, ownTestsOf } from "./ballast.mjs";
 import { normalizePassRate, ratioOfMedians, spread } from "./stats.mjs";
 
 const FLAG_ORDER = ["over-concurrency", "cap-hit", "modelUsage-mismatch", "no-final-result"];
@@ -75,7 +82,10 @@ function mostCommon(values) {
   return best;
 }
 
-function armStats(arm, runs) {
+// armStats(arm, runs, { ballast }). The Ballast fields (fault score, per-group
+// medians, code-review verdicts, own test counts) are added only for Ballast so
+// a Shuttle results.json keeps exactly the shape it had.
+function armStats(arm, runs, { ballast = false } = {}) {
   const of = (path) => runs.map(path);
   const tokenMedians = (part) => {
     const out = {};
@@ -84,7 +94,7 @@ function armStats(arm, runs) {
     }
     return out;
   };
-  return {
+  const stats = {
     n: runs.length,
     wallMs: spread(of((run) => run.metrics?.wall?.ms)),
     costUsd: spread(of((run) => run.metrics?.totals?.costUsd)),
@@ -100,12 +110,33 @@ function armStats(arm, runs) {
       builders: tokenMedians("builders"),
     },
   };
+  if (!ballast) return stats;
+
+  const codeReviewOf = (result) => runs.filter((run) => run.codeReview?.result === result).length;
+  return {
+    ...stats,
+    faultScore: spread(of((run) => run.faultScore)),
+    groups: Object.fromEntries(
+      BALLAST_GROUPS.map((name) => [name, spread(of((run) => run.groups?.[name]))]),
+    ),
+    codeReview: {
+      wins: codeReviewOf("won"),
+      losses: codeReviewOf("lost"),
+      ties: codeReviewOf("tie"),
+    },
+    ownTestCount: spread(of((run) => run.ownTests?.count)),
+    ownTestsPassed: runs.filter((run) => run.ownTests?.npmTestPassed === true).length,
+  };
 }
 
-export async function buildResults({ root, benchDir, includePilot = false, now = Date.now() }) {
+export async function buildResults({ root, benchDir, includePilot = false, task = "shuttle", now = Date.now() }) {
+  // The descriptor may be given by name or passed in already loaded.
+  const descriptor = typeof task === "string" ? getTask(task) : task;
+  const ballast = descriptor.grade === "ballast";
+
   const warnings = [];
-  const schedule = await readJsonMaybe(join(root, "schedule.json"));
-  if (!schedule) warnings.push(`no schedule.json in ${root}`);
+  const schedule = await readJsonMaybe(join(root, descriptor.scheduleFile));
+  if (!schedule) warnings.push(`no ${descriptor.scheduleFile} in ${root}`);
 
   const pairByRun = new Map();
   for (const pair of schedule?.pairs ?? []) {
@@ -114,6 +145,17 @@ export async function buildResults({ root, benchDir, includePilot = false, now =
       if (runId) pairByRun.set(runId, pair.id);
     }
   }
+
+  // Judge (and playtest, Shuttle only) files change once per pair; read each at
+  // most once while walking the runs.
+  const pairFiles = new Map();
+  const pairFile = async (dirName, pairId, kind) => {
+    const key = `${dirName}/${pairId}/${kind}`;
+    if (!pairFiles.has(key)) {
+      pairFiles.set(key, await readJsonMaybe(join(root, dirName, `${pairId}.json`)));
+    }
+    return pairFiles.get(key);
+  };
 
   const runs = [];
   for (const dirName of await listRunIds(join(root, "runs"))) {
@@ -126,6 +168,13 @@ export async function buildResults({ root, benchDir, includePilot = false, now =
     const arm = metrics.arm === "F" || metrics.arm === "C" ? metrics.arm : null;
     if (!arm) {
       warnings.push(`skipped ${id}: unknown arm ${JSON.stringify(metrics.arm)}`);
+      continue;
+    }
+    // metrics.json carries the task; a file from before Ballast existed means
+    // Shuttle.
+    const metricsTask = typeof metrics.task === "string" && metrics.task ? metrics.task : "shuttle";
+    if (metricsTask !== descriptor.name) {
+      warnings.push(`skipped ${id}: ${metricsTask} run (this report is ${descriptor.name})`);
       continue;
     }
     const pilot = metrics.pilot === true || id.startsWith("dry-");
@@ -142,17 +191,31 @@ export async function buildResults({ root, benchDir, includePilot = false, now =
 
     const pairId = pairByRun.get(id) ?? null;
     const grade = await readJsonMaybe(join(root, "runs", id, "grade", "grade.json"));
-    const judgeFile = pairId ? await readJsonMaybe(join(root, "judge", `${pairId}.json`)) : null;
-    const playtestFile = pairId
-      ? await readJsonMaybe(join(root, "playtest", `${pairId}.json`))
-      : null;
+    const hiddenPassRate = normalizePassRate(grade?.hidden?.passRate);
 
+    if (ballast) {
+      const judgeFile = pairId ? await pairFile(descriptor.judgeDir, pairId, "judge") : null;
+      runs.push({
+        metrics: { ...metrics, arm },
+        hiddenPassRate,
+        groups: groupPercents(grade?.hidden?.groups),
+        faultScore: faultScorePercent(grade?.hidden),
+        ownTests: ownTestsOf(grade),
+        codeReview: codeReview(judgeFile, id),
+        pairId,
+        flags: runFlags({ metrics }),
+      });
+      continue;
+    }
+
+    const judgeFile = pairId ? await pairFile(descriptor.judgeDir, pairId, "judge") : null;
+    const playtestFile = pairId ? await pairFile("playtest", pairId, "playtest") : null;
     const judge = scoreForRun(judgeFile?.labels, id, judgeFile?.scores);
     const playtest = scoreForRun(playtestFile?.labels, id, playtestFile?.scores);
 
     runs.push({
       metrics: { ...metrics, arm },
-      hiddenPassRate: normalizePassRate(grade?.hidden?.passRate),
+      hiddenPassRate,
       judge: judge
         ? {
             look: judge.look ?? null,
@@ -170,7 +233,10 @@ export async function buildResults({ root, benchDir, includePilot = false, now =
   runs.sort((a, b) => a.metrics.id.localeCompare(b.metrics.id));
 
   const byArm = { F: runs.filter((run) => run.metrics.arm === "F"), C: runs.filter((run) => run.metrics.arm === "C") };
-  const stats = { F: armStats("F", byArm.F), C: armStats("C", byArm.C) };
+  const stats = {
+    F: armStats("F", byArm.F, { ballast }),
+    C: armStats("C", byArm.C, { ballast }),
+  };
 
   const ratioFor = (path) =>
     ratioOfMedians(
@@ -195,13 +261,20 @@ export async function buildResults({ root, benchDir, includePilot = false, now =
 
   const results = {
     generatedAt: new Date(now).toISOString(),
+    task: descriptor.name,
     root,
     prices,
     runs: runs.map((run) => ({
       ...run.metrics,
       hiddenPassRate: run.hiddenPassRate,
-      judge: run.judge,
-      playtest: run.playtest,
+      ...(ballast
+        ? {
+            groups: run.groups,
+            faultScore: run.faultScore,
+            ownTests: run.ownTests,
+            codeReview: run.codeReview,
+          }
+        : { judge: run.judge, playtest: run.playtest }),
       pairId: run.pairId,
     })),
     arms: stats,

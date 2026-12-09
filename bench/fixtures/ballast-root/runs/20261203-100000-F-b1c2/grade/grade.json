@@ -1,0 +1,64 @@
+{
+  "runId": "20261203-100000-F-b1c2",
+  "task": "ballast",
+  "buildOk": true,
+  "buildMs": 14200,
+  "hidden": {
+    "passed": 54,
+    "failed": 6,
+    "skipped": 0,
+    "total": 60,
+    "passRate": 0.9,
+    "groups": {
+      "protocol": {
+        "passed": 10,
+        "failed": 0,
+        "total": 10,
+        "passRate": 1
+      },
+      "policy": {
+        "passed": 11,
+        "failed": 1,
+        "total": 12,
+        "passRate": 0.9166666666666666
+      },
+      "schedule": {
+        "passed": 9,
+        "failed": 1,
+        "total": 10,
+        "passRate": 0.9
+      },
+      "persistence": {
+        "passed": 7,
+        "failed": 1,
+        "total": 8,
+        "passRate": 0.875
+      },
+      "faults": {
+        "passed": 9,
+        "failed": 3,
+        "total": 12,
+        "passRate": 0.75
+      },
+      "cli": {
+        "passed": 5,
+        "failed": 0,
+        "total": 5,
+        "passRate": 1
+      },
+      "lifecycle": {
+        "passed": 3,
+        "failed": 0,
+        "total": 3,
+        "passRate": 1
+      }
+    },
+    "faultScore": 0.75
+  },
+  "ownTests": {
+    "npmTestPassed": true,
+    "count": 24,
+    "durationMs": 21000
+  },
+  "errors": []
+}

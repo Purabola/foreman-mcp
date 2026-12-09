@@ -1,0 +1,21 @@
+{
+  "id": "tmxbl2e7f",
+  "title": "cli: exit codes and --json",
+  "mode": "build",
+  "files": [
+    "src/cli.ts"
+  ],
+  "test_cmd": "npm test",
+  "project": "/Users/bench/runs/20261203-120000-F-b3c4/ws",
+  "cwd": "/Users/bench/runs/20261203-120000-F-b3c4/ws/.foreman/wt/tmxbl2e7f",
+  "branch": "foreman/tmxbl2e7f",
+  "base": "0000000000000000000000000000000000000000",
+  "session": "ses_bench_tmxbl2e7f",
+  "agent": "builder",
+  "created": "2026-12-03T12:14:55.000Z",
+  "state": "merged",
+  "pid": 40000,
+  "exitReported": true,
+  "progress": "done",
+  "exitCode": "0"
+}

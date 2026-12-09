@@ -1,0 +1,21 @@
+{
+  "id": "tmxbl2g8h",
+  "title": "tests: visible smoke",
+  "mode": "build",
+  "files": [
+    "test/ballast.test.ts"
+  ],
+  "test_cmd": "npm test",
+  "project": "/Users/bench/runs/20261203-120000-F-b3c4/ws",
+  "cwd": "/Users/bench/runs/20261203-120000-F-b3c4/ws/.foreman/wt/tmxbl2g8h",
+  "branch": "foreman/tmxbl2g8h",
+  "base": "0000000000000000000000000000000000000000",
+  "session": "ses_bench_tmxbl2g8h",
+  "agent": "builder",
+  "created": "2026-12-03T12:11:35.000Z",
+  "state": "merged",
+  "pid": 40000,
+  "exitReported": true,
+  "progress": "done",
+  "exitCode": "0"
+}

@@ -16,9 +16,13 @@
 //
 // Every run is built from a table below; the numbers the tests assert are the
 // sums of those tables (tokens per message, step counts, interval overlaps).
+//
+// make-raw-ballast.mjs imports runFiles() from here and passes its own output
+// folder, prompt and run table, so both fixtures write raw logs in one format.
+// Importing this file does nothing: the generator runs only as a script.
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -754,13 +758,13 @@ function agentTranscript(run, agent, messageIndex) {
 
 // The session transcript the harness copies from ~/.claude/projects. collect
 // does not read it; it is here so the fixture layout matches a real run.
-function sessionTranscript(run) {
+function sessionTranscript(run, prompt = PROMPT) {
   const rows = [
     {
       parentUuid: null,
       isSidechain: false,
       type: "user",
-      message: { role: "user", content: PROMPT },
+      message: { role: "user", content: prompt },
       uuid: "s0000000-0000-4000-8000-000000000001",
       timestamp: iso(run.promptAt),
       sessionId: run.sessionId,
@@ -805,11 +809,14 @@ function limitsFile(run, which) {
   });
 }
 
-function runJSON(run) {
+// `task` is written only when the run table names one, so the Shuttle fixture
+// stays byte for byte what it was (a run.json without `task` means Shuttle).
+function runJSON(run, { prompt = PROMPT, append = APPEND } = {}) {
   const promptAt = run.promptAt;
   return json({
     id: run.id,
     arm: run.arm,
+    ...(run.task ? { task: run.task } : {}),
     stretch: false,
     pilot: run.pilot,
     smoke: false,
@@ -822,8 +829,8 @@ function runJSON(run) {
       args: ["-p", "--output-format", "stream-json", "--include-partial-messages", "--verbose", "--model", "claude-opus-5-5", "--effort", "high"],
       cwd: `/Users/bench/runs/${run.id}/ws`,
     },
-    prompt: PROMPT,
-    appendSystemPrompt: APPEND.replace("{RUN}", run.id),
+    prompt,
+    appendSystemPrompt: append.replace("{RUN}", run.id),
     startedAt: promptAt - 30_000,
     promptSentAt: promptAt,
     finalResultAt: run.finalResult ? promptAt + run.wallMs : null,
@@ -842,8 +849,8 @@ function runJSON(run) {
   });
 }
 
-function taskFiles(run, task) {
-  const dir = path.join(OUT, "runs", run.id, "raw", "foreman-tasks", task.id);
+function taskFiles(run, task, out = OUT) {
+  const dir = path.join(out, "runs", run.id, "raw", "foreman-tasks", task.id);
   const created = run.promptAt + task.startAt - 5_000;
   const end = run.promptAt + task.startAt + (task.steps - 1) * 12_000 + 10_500;
   write(path.join(dir, "meta.json"), json({
@@ -888,11 +895,11 @@ function taskFiles(run, task) {
   }
 }
 
-function runFiles(run) {
-  const raw = path.join(OUT, "runs", run.id, "raw");
-  write(path.join(raw, "run.json"), runJSON(run));
+export function runFiles(run, { out = OUT, prompt = PROMPT, append = APPEND } = {}) {
+  const raw = path.join(out, "runs", run.id, "raw");
+  write(path.join(raw, "run.json"), runJSON(run, { prompt, append }));
   write(path.join(raw, "stream.jsonl"), jsonl(streamLines(run)));
-  const stdin = [{ type: "user", message: { role: "user", content: PROMPT }, t: run.promptAt }];
+  const stdin = [{ type: "user", message: { role: "user", content: prompt }, t: run.promptAt }];
   for (const nudge of run.nudges) {
     stdin.push({
       type: "user",
@@ -904,8 +911,8 @@ function runFiles(run) {
   write(path.join(raw, "stderr.log"), "warning: --include-partial-messages is on; each message arrives in pieces\n");
   write(path.join(raw, "limits-before.json"), limitsFile(run, "before"));
   write(path.join(raw, "limits-after.json"), limitsFile(run, "after"));
-  write(path.join(raw, "transcript", `${run.sessionId}.jsonl`), sessionTranscript(run));
-  for (const task of run.tasks) taskFiles(run, task);
+  write(path.join(raw, "transcript", `${run.sessionId}.jsonl`), sessionTranscript(run, prompt));
+  for (const task of run.tasks) taskFiles(run, task, out);
   for (const [index, agent] of Object.entries(run.agents)) {
     const made = agentTranscript(run, agent, Number(index));
     if (!made) continue;
@@ -918,10 +925,12 @@ function runFiles(run) {
 // Only this file's own folders: runs/<id>/raw/** for the four ids below. The
 // rest of the fixture root (schedule.json, judge/, playtest/, runs/<id>/grade/)
 // belongs to other parts of the harness and must survive a regeneration.
-for (const run of RUNS) {
-  run.promptAt = Date.parse(run.at);
-  const raw = path.join(OUT, "runs", run.id, "raw");
-  fs.rmSync(raw, { recursive: true, force: true });
-  runFiles(run);
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  for (const run of RUNS) {
+    run.promptAt = Date.parse(run.at);
+    const raw = path.join(OUT, "runs", run.id, "raw");
+    fs.rmSync(raw, { recursive: true, force: true });
+    runFiles(run);
+  }
+  process.stdout.write(`wrote ${RUNS.length} fixture runs of raw logs under ${OUT}/runs\n`);
 }
-process.stdout.write(`wrote ${RUNS.length} fixture runs of raw logs under ${OUT}/runs\n`);

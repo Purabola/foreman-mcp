@@ -2,7 +2,7 @@
 // bench/report.mjs — read every run's metrics and grade output, write
 // results.json, then render report.png from an HTML page with Playwright.
 //
-//   node bench/report.mjs [--root <dir>] [--out <dir>] [--include-pilot]
+//   node bench/report.mjs [--root <dir>] [--out <dir>] [--task <name>] [--include-pilot]
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -13,17 +13,20 @@ import { chromium } from "playwright";
 import { buildResults } from "./lib/report/data.mjs";
 import { renderReportHtml } from "./lib/report/render.mjs";
 import { fmtMoney, fmtMinutes, fmtPercent, fmtRatio, fmtRatioRange } from "./lib/report/format.mjs";
+import { getTask } from "./lib/tasks.mjs";
 
 const BENCH_DIR = dirname(fileURLToPath(import.meta.url));
 const VIEWPORT = { width: 1600, height: 1000 };
 
 function usage() {
   return [
-    "usage: node bench/report.mjs [--root <dir>] [--out <dir>] [--include-pilot]",
+    "usage: node bench/report.mjs [--root <dir>] [--out <dir>] [--task shuttle|ballast] [--include-pilot]",
     "",
-    "  --root <dir>     bench root with runs/, schedule.json, judge/, playtest/",
-    "                   default: $BENCH_ROOT or ~/foreman-bench",
-    "  --out <dir>      output directory, default: bench/results",
+    "  --root <dir>     bench root with runs/, the task's schedule file, judge/ (shuttle)",
+    "                   or judge-ballast/ (ballast); default: $BENCH_ROOT or ~/foreman-bench",
+    "  --out <dir>      output directory, default: bench/results for shuttle,",
+    "                   bench/results/ballast for ballast",
+    "  --task <name>    which task's runs to report, default: shuttle",
     "  --include-pilot  also include pilot runs (and dry or smoke runs)",
   ].join("\n");
 }
@@ -103,7 +106,7 @@ function summary(results) {
   const { ratios, arms } = results;
   const line = (name, ratio) =>
     `${name} ${fmtRatio(ratio.value)} ${fmtRatioRange(ratio.lo, ratio.hi)}`;
-  return [
+  const lines = [
     `runs: ${arms.F.n} foreman, ${arms.C.n} Claude Code`,
     `wall time median: ${fmtMinutes(arms.F.wallMs.median)} min vs ${fmtMinutes(arms.C.wallMs.median)} min`,
     `cost median: ${fmtMoney(arms.F.costUsd.median)} vs ${fmtMoney(arms.C.costUsd.median)}`,
@@ -112,7 +115,15 @@ function summary(results) {
       "claude 5h",
       ratios.claudeLimit,
     )} \u00b7 ${line("hidden", ratios.hidden)}`,
-  ].join("\n");
+  ];
+  if (results.task === "ballast") {
+    const review = (stats) =>
+      `${stats.codeReview.wins}W/${stats.codeReview.losses}L/${stats.codeReview.ties}T`;
+    lines.push(`fault score median: ${fmtPercent(arms.F.faultScore.median)} vs ${fmtPercent(arms.C.faultScore.median)}`);
+    lines.push(`code review: F ${review(arms.F)} \u00b7 C ${review(arms.C)}`);
+    lines.push(`own test count median: ${arms.F.ownTestCount.median ?? "n/a"} vs ${arms.C.ownTestCount.median ?? "n/a"}`);
+  }
+  return lines.join("\n");
 }
 
 async function main() {
@@ -122,6 +133,7 @@ async function main() {
       options: {
         root: { type: "string" },
         out: { type: "string" },
+        task: { type: "string" },
         "include-pilot": { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -137,14 +149,17 @@ async function main() {
     return;
   }
 
+  const descriptor = getTask(values.task ?? "shuttle");
   const root = resolve(values.root ?? process.env.BENCH_ROOT ?? join(homedir(), "foreman-bench"));
-  const out = resolve(values.out ?? join(BENCH_DIR, "results"));
+  const defaultOut =
+    descriptor.grade === "ballast" ? join(BENCH_DIR, "results", "ballast") : join(BENCH_DIR, "results");
+  const out = resolve(values.out ?? defaultOut);
   const includePilot = values["include-pilot"] === true;
 
-  const { results, warnings } = await buildResults({ root, benchDir: BENCH_DIR, includePilot });
+  const { results, warnings } = await buildResults({ root, benchDir: BENCH_DIR, includePilot, task: descriptor });
   for (const warning of warnings) process.stderr.write(`note: ${warning}\n`);
   if (results.runs.length === 0) {
-    throw new Error(`no runs with metrics.json under ${join(root, "runs")}`);
+    throw new Error(`no ${descriptor.name} runs with metrics.json under ${join(root, "runs")}`);
   }
 
   await mkdir(out, { recursive: true });
