@@ -677,6 +677,14 @@ Every command's success result is listed here exactly; nothing else may be added
 {"id": 3, "ok": true, "result": {"mode": "hold", "target": 70}}
 ```
 
+`{"id": 4, "cmd": "mode", "args": {"mode": "full"}}`
+
+```json
+{"id": 4, "ok": true, "result": {"mode": "full", "target": 60}}
+```
+
+The result is always `{"mode": <the mode now in force>, "target": <the current hold target>}`, for `hold`, `full` and `pause` alike.
+
 `args.mode` must be `hold`, `full` or `pause`; anything else is `E_BAD_ARGS` with `field: "mode"`, except `topup`, which is `E_STATE`. `args.target` is optional, only valid with `hold`, an integer 20–100.
 
 #### `config.get`
