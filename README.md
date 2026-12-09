@@ -33,11 +33,14 @@ Start at login, as a macOS launch agent:
 
 ```
 npm run web -- --install-login-item     # write ~/Library/LaunchAgents/com.foreman.web.plist and start it
+npm run web -- --restart-login-item     # stop the job and start it again (launchctl kickstart -k)
 npm run web -- --login-item-status      # plist, launchctl job, and is the server answering
-npm run web -- --uninstall-login-item   # stop it and delete the plist
+npm run web -- --uninstall-login-item   # bootout and delete the plist: stopped for good
 ```
 
-The login item runs the server with `--no-open`, so login starts the server but opens no tab; `npm run web` still opens the browser, since the server is already running. Output goes to `~/.foreman/web.log`. The server starts the OpenCode service when it is needed, and stops it after the idle time only if the server started it.
+The login item runs the server with `--no-open`, so login starts the server but opens no tab; `npm run web` still opens the browser, since the server is already running. The job comes back after any exit, a crash or a SIGTERM included, and launchd waits 10 seconds between restarts so a crash loop cannot spin. Only `--uninstall-login-item` stops it for good. After a code change, `--restart-login-item` puts the new code in charge.
+
+Output goes to `~/.foreman/web.log`, and every shutdown leaves a timestamped line there: the signal and its sender when Node can see it (it usually cannot, so the line says `sender unknown` and names the parent process), or the exception, its stack and a non-zero exit. The server starts the OpenCode service when it is needed, and stops it after the idle time only if the server started it.
 
 Projects under `~/Documents`, `~/Desktop` or `~/Downloads` need macOS's permission for background processes. When it is refused, the server still starts: the project shows without a branch and one line lands in `~/.foreman/web.log`, `foreman web: macOS blocked access to …`. `npm run web -- --login-item-status` prints that line; allow the node binary in System Settings › Privacy & Security › Files and Folders (or Full Disk Access) to end it.
 

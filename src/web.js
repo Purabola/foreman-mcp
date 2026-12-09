@@ -20,6 +20,10 @@ const LOGIN_LABEL = "com.foreman.web";
 
 const log = (msg) => console.log(`foreman web: ${msg}`);
 
+// Every line that lands in ~/.foreman/web.log carries the time it happened, so a
+// later reader can tell a crash loop from a single restart.
+const logAt = (msg) => console.log(`${new Date().toISOString()} foreman web: ${msg}`);
+
 // ── options ──
 
 const noOpen = process.argv.slice(2).includes("--no-open");
@@ -59,6 +63,13 @@ function loginItemPath(nodePath, home) {
 }
 
 // Pure: the launchd plist for the login item. No filesystem, no launchctl.
+//
+// KeepAlive is `true`, not { SuccessfulExit: false }: the job must come back
+// after any exit, including a clean exit 0 from a SIGTERM the launcher handled.
+// Seen for real: launchd or something else sent SIGTERM, the server logged a
+// normal shutdown and exited 0, and the dashboard stayed down until it was
+// started by hand. ThrottleInterval 10 stops a crash loop from spinning.
+// `--uninstall-login-item` (bootout) is what stops the job for good.
 export function buildPlist(options = {}) {
   const home = options.home ?? os.homedir();
   const nodePath = options.nodePath ?? process.execPath;
@@ -85,10 +96,9 @@ export function buildPlist(options = {}) {
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HOME</key>
@@ -221,6 +231,16 @@ function domain() {
   return `gui/${process.getuid()}`;
 }
 
+// The parent's command line: launchd when the job runs under launchd, a shell
+// when a person started it. Node cannot report who sent a signal, so the parent
+// is the closest the log can get to the sender.
+function parentInfo(pid = process.ppid) {
+  const result = spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: 1_000 });
+  if (result.error || result.status !== 0) return "";
+  const first = String(result.stdout ?? "").trim().split(/\r?\n/)[0];
+  return first ? `parent pid ${pid}: ${first}` : "";
+}
+
 function installLoginItem() {
   const home = os.homedir();
   const file = plistPath(home);
@@ -242,12 +262,28 @@ function installLoginItem() {
   launchctl(["bootout", `${domain()}/${LOGIN_LABEL}`], true);
   launchctl(["bootstrap", domain(), file], false);
   log(`installed the login item; it runs on every login and writes to ${logFile}`);
+  log("restart it with: npm run web -- --restart-login-item");
   log("uninstall with: npm run web -- --uninstall-login-item");
+}
+
+// Restart the running job in place: kickstart -k stops the job and starts it
+// again, which is how a new plist or a new build is picked up without a logout.
+function restartLoginItem() {
+  const target = `${domain()}/${LOGIN_LABEL}`;
+  try {
+    launchctl(["kickstart", "-k", target], false);
+  } catch (error) {
+    log(`could not restart the login item (${target}); install it with: npm run web -- --install-login-item`);
+    throw error;
+  }
+  log(`restarted the login item (${target}); it writes to ${logPath()}`);
 }
 
 function uninstallLoginItem() {
   const home = os.homedir();
   const file = plistPath(home);
+  // bootout unloads the job first: KeepAlive is true now, so removing the plist
+  // alone would leave the running server behind (launchd keeps it until unload).
   launchctl(["bootout", `${domain()}/${LOGIN_LABEL}`], true);
   if (fs.existsSync(file)) {
     fs.unlinkSync(file);
@@ -255,6 +291,7 @@ function uninstallLoginItem() {
   } else {
     log(`no login item at ${file}`);
   }
+  log("the login item is unloaded: it will not start at login, and launchd will not restart it");
 }
 
 async function loginItemStatus() {
@@ -277,6 +314,8 @@ async function loginItemStatus() {
     if (line) {
       console.log(`foreman web: ${logPath(home)} says:`);
       console.log(line.startsWith("foreman web:") ? line : `foreman web: ${line}`);
+    } else {
+      console.log(`foreman web: restart it with: npm run web -- --restart-login-item`);
     }
   }
 }
@@ -367,7 +406,7 @@ async function main() {
   if (needsBuild()) build();
   else log("app is up to date");
 
-  log(`starting the server on ${url}`);
+  logAt(`starting the server on ${url}`);
   const child = spawn(process.execPath, [SERVER], {
     cwd: ROOT,
     stdio: "inherit",
@@ -380,6 +419,10 @@ async function main() {
   child.on("exit", (code) => process.exit(code ?? 0));
   for (const signal of ["SIGINT", "SIGTERM"]) {
     process.on(signal, () => {
+      // launchd sends the signal when the job is stopped or restarted, and the
+      // log has to say so; the server logs its own side of the same shutdown.
+      const parent = parentInfo();
+      logAt(`stopping on ${signal}${parent ? ` (${parent})` : ""}`);
       if (child.exitCode === null) child.kill(signal);
     });
   }
@@ -401,6 +444,7 @@ async function cli() {
   const args = process.argv.slice(2);
   if (args.includes("--install-login-item")) return installLoginItem();
   if (args.includes("--uninstall-login-item")) return uninstallLoginItem();
+  if (args.includes("--restart-login-item")) return restartLoginItem();
   if (args.includes("--login-item-status")) return loginItemStatus();
   return main();
 }
