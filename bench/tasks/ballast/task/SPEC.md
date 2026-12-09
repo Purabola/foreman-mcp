@@ -519,7 +519,25 @@ At startup, a file that does not parse, or that parses but fails validation, is 
 
 `status.warnings` lists these objects; it is an empty array when there are none, and the list lives for the daemon's lifetime. Each warning is also logged as a `warning` event. A missing file is not a warning.
 
-Validation: `config.json` must be a JSON object; each known key must have the type and range of §10.1; unknown keys are ignored. `state.json` must be a JSON object with a known `mode`, a known `prevMode`, an integer `target` in 20–100, a `rate` object whose `ewma` is null or a finite number and whose `updates` is an integer `>= 0`, and a `lastSchedule` that is null or a valid `{leaveAt, result}`; unknown keys are ignored.
+**Validation.** `config.json` must be a JSON object.
+
+| file content | result |
+|---|---|
+| `{"timezone": "UTC"}` | kept: every absent key takes its default (§10.1) — here `leave` `{}`, `topupTarget` 90, `minLeadMin` 15, `defaultRatePctPerMin` 1.0 — and there is no warning |
+| `{"topupTarget": 10}` | corrupt: `topupTarget` is outside 50–100; a wrong type such as `"90"` is corrupt too |
+| `{"leave": {"xyz": "07:30"}}` | corrupt: `xyz` is not a weekday |
+| `{"leave": {"mon": "7:30"}}` | corrupt: `7:30` is not `"HH:MM"` |
+| `{"timezone": "UTC", "colour": "red"}` | kept: `colour` is an unknown top-level key and is ignored |
+
+So: an absent known key is filled with its default and the file is kept; a present known key with the wrong type or a value outside its range in §10.1 makes the whole file corrupt; a `leave` key that is not one of the seven weekdays, or a `leave` value that is not a valid `"HH:MM"`, makes the whole file corrupt; unknown top-level keys are ignored.
+
+`state.json` must be a JSON object in which **every** field is required: `mode` (a known mode), `prevMode` (a known mode), `target` (an integer 20–100), `rate` (an object whose `ewma` is null or a finite number and whose `updates` is an integer `>= 0`) and `lastSchedule` (null or a valid `{leaveAt, result}`). A missing or invalid field makes the whole file corrupt, and the defaults of §11.2 are used.
+
+| file content | result |
+|---|---|
+| `{"mode": "hold", "prevMode": "hold", "target": 60, "rate": {"ewma": null, "updates": 0}}` | corrupt: `lastSchedule` is missing |
+| `{"mode": "hold", "prevMode": "hold", "target": 60, "rate": {"ewma": "fast", "updates": 0}, "lastSchedule": null}` | corrupt: `ewma` is not a number |
+| a valid state file plus `"note": "hi"` | kept: `note` is an unknown key and is ignored |
 
 ### 11.5 `events.jsonl`
 
