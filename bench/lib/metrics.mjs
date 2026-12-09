@@ -672,6 +672,11 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
   const endedAt = toMs(run.endedAt);
   const endForWall = finalResultAt ?? endedAt;
   const wallMs = promptSentAt !== null && endForWall !== null ? endForWall - promptSentAt : null;
+  // The task's own cap, so the flag and the report never assume Shuttle's 35
+  // minutes: a run is at the cap when the harness says so, or when its wall
+  // time reached the cap it was given (75 min for Ballast).
+  const capMs = typeof run.capMs === "number" && Number.isFinite(run.capMs) && run.capMs > 0 ? run.capMs : null;
+  const capHit = run.capHit === true || (capMs !== null && wallMs !== null && wallMs >= capMs);
   const smokeTimes = smokePassTimes({ run, stream, foremanTasks });
   const firstSmoke = smokeTimes.length ? smokeTimes[0] : null;
   const toFirstSmokePassMs = firstSmoke !== null && promptSentAt !== null ? firstSmoke - promptSentAt : null;
@@ -740,7 +745,7 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
   const flags = [];
   if (claudeFive.reset || claudeSeven.reset) flags.push("window-reset");
   if (overConcurrency) flags.push("over-concurrency");
-  if (run.capHit === true) flags.push("cap-hit");
+  if (capHit) flags.push("cap-hit");
   if (finalResultAt === null) flags.push("no-final-result");
   if (crossCheck.match === false) flags.push("modelUsage-mismatch");
   if (costMismatch) flags.push("cost-mismatch");
@@ -755,6 +760,9 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
   return {
     id: str(run.id),
     arm,
+    // Which benchmark task this run belongs to. A run.json without `task` was
+    // recorded before Ballast existed, so it means Shuttle.
+    task: str(run.task) || "shuttle",
     stretch: run.stretch === true,
     pilot: run.pilot === true,
     // Carried so report/data.mjs can exclude launch checks and dry runs.
@@ -763,7 +771,8 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
     wall: {
       ms: wallMs,
       toFirstSmokePassMs,
-      capHit: run.capHit === true,
+      capHit,
+      capMs,
       nudges: Array.isArray(run.nudges) ? run.nudges.length : 0,
       startedAt: startedAt === null ? promptSentAt : startedAt,
     },

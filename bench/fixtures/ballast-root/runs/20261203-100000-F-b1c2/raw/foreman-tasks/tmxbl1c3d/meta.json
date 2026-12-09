@@ -1,0 +1,21 @@
+{
+  "id": "tmxbl1c3d",
+  "title": "policy: modes, phases, bands",
+  "mode": "build",
+  "files": [
+    "src/policy.ts"
+  ],
+  "test_cmd": "npm test",
+  "project": "/Users/bench/runs/20261203-100000-F-b1c2/ws",
+  "cwd": "/Users/bench/runs/20261203-100000-F-b1c2/ws/.foreman/wt/tmxbl1c3d",
+  "branch": "foreman/tmxbl1c3d",
+  "base": "0000000000000000000000000000000000000000",
+  "session": "ses_bench_tmxbl1c3d",
+  "agent": "builder",
+  "created": "2026-12-03T10:03:15.000Z",
+  "state": "merged",
+  "pid": 40000,
+  "exitReported": true,
+  "progress": "done",
+  "exitCode": "0"
+}

@@ -1,0 +1,21 @@
+{
+  "id": "tmxbl2a5b",
+  "title": "persistence: atomic state files",
+  "mode": "build",
+  "files": [
+    "src/store.ts"
+  ],
+  "test_cmd": "npm test",
+  "project": "/Users/bench/runs/20261203-120000-F-b3c4/ws",
+  "cwd": "/Users/bench/runs/20261203-120000-F-b3c4/ws/.foreman/wt/tmxbl2a5b",
+  "branch": "foreman/tmxbl2a5b",
+  "base": "0000000000000000000000000000000000000000",
+  "session": "ses_bench_tmxbl2a5b",
+  "agent": "builder",
+  "created": "2026-12-03T12:00:55.000Z",
+  "state": "merged",
+  "pid": 40000,
+  "exitReported": true,
+  "progress": "done",
+  "exitCode": "0"
+}

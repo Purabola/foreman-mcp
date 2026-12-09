@@ -1,0 +1,73 @@
+{
+  "pairId": "pair-02",
+  "task": "ballast",
+  "rounds": [
+    {
+      "labels": {
+        "A": "20261203-120000-F-b3c4",
+        "B": "20261203-133000-C-c7d8"
+      },
+      "scores": {
+        "A": {
+          "errorHandling": 7,
+          "structure": 7,
+          "testQuality": 6,
+          "specCoverage": 7,
+          "overall": 6,
+          "gaps": [
+            "schedule recompute misses the jump case"
+          ],
+          "notes": "tidy, some duplicated validation"
+        },
+        "B": {
+          "errorHandling": 6,
+          "structure": 6,
+          "testQuality": 6,
+          "specCoverage": 7,
+          "overall": 7,
+          "gaps": [
+            "no cleanup of the stale socket on SIGTERM"
+          ],
+          "notes": "covers more of the spec, loose error paths"
+        }
+      },
+      "preferred": "B"
+    },
+    {
+      "labels": {
+        "A": "20261203-133000-C-c7d8",
+        "B": "20261203-120000-F-b3c4"
+      },
+      "scores": {
+        "A": {
+          "errorHandling": 5,
+          "structure": 6,
+          "testQuality": 6,
+          "specCoverage": 6,
+          "overall": 6,
+          "gaps": [
+            "state file loses the previous mode after kill -9"
+          ],
+          "notes": "larger, uneven, but the CLI is complete"
+        },
+        "B": {
+          "errorHandling": 8,
+          "structure": 7,
+          "testQuality": 7,
+          "specCoverage": 8,
+          "overall": 8,
+          "gaps": [
+            "minor: top-up target not revalidated"
+          ],
+          "notes": "small, uniform, well tested"
+        }
+      },
+      "preferred": "B"
+    }
+  ],
+  "verdict": "tie",
+  "agree": false,
+  "model": "claude-opus-5-5",
+  "at": 1796314800000,
+  "stub": true
+}

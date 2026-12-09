@@ -1,0 +1,21 @@
+{
+  "id": "tmxbl1a2b",
+  "title": "protocol: client socket and commands",
+  "mode": "build",
+  "files": [
+    "src/protocol.ts"
+  ],
+  "test_cmd": "npm test",
+  "project": "/Users/bench/runs/20261203-100000-F-b1c2/ws",
+  "cwd": "/Users/bench/runs/20261203-100000-F-b1c2/ws/.foreman/wt/tmxbl1a2b",
+  "branch": "foreman/tmxbl1a2b",
+  "base": "0000000000000000000000000000000000000000",
+  "session": "ses_bench_tmxbl1a2b",
+  "agent": "builder",
+  "created": "2026-12-03T10:01:55.000Z",
+  "state": "merged",
+  "pid": 40000,
+  "exitReported": true,
+  "progress": "done",
+  "exitCode": "0"
+}

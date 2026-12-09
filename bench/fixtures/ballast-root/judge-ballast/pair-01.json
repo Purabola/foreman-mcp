@@ -1,0 +1,74 @@
+{
+  "pairId": "pair-01",
+  "task": "ballast",
+  "rounds": [
+    {
+      "labels": {
+        "A": "20261203-110000-C-c5d6",
+        "B": "20261203-100000-F-b1c2"
+      },
+      "scores": {
+        "A": {
+          "errorHandling": 5,
+          "structure": 5,
+          "testQuality": 4,
+          "specCoverage": 5,
+          "overall": 5,
+          "gaps": [
+            "no stale-seq check",
+            "DST handled as UTC"
+          ],
+          "notes": "works, one flat module, no fault tests"
+        },
+        "B": {
+          "errorHandling": 8,
+          "structure": 7,
+          "testQuality": 7,
+          "specCoverage": 8,
+          "overall": 8,
+          "gaps": [
+            "log rotation keeps only one file"
+          ],
+          "notes": "layered, atomic writes, faults tested"
+        }
+      },
+      "preferred": "B"
+    },
+    {
+      "labels": {
+        "A": "20261203-100000-F-b1c2",
+        "B": "20261203-110000-C-c5d6"
+      },
+      "scores": {
+        "A": {
+          "errorHandling": 7,
+          "structure": 8,
+          "testQuality": 7,
+          "specCoverage": 7,
+          "overall": 7,
+          "gaps": [
+            "min lead rounding off by one"
+          ],
+          "notes": "clear modules, policy table reads well"
+        },
+        "B": {
+          "errorHandling": 5,
+          "structure": 5,
+          "testQuality": 5,
+          "specCoverage": 4,
+          "overall": 5,
+          "gaps": [
+            "no backoff after the third bad reading"
+          ],
+          "notes": "one long file, tests only cover the happy path"
+        }
+      },
+      "preferred": "A"
+    }
+  ],
+  "verdict": "20261203-100000-F-b1c2",
+  "agree": true,
+  "model": "claude-opus-5-5",
+  "at": 1796313600000,
+  "stub": true
+}

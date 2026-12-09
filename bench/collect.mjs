@@ -2,18 +2,20 @@
 // Turn one run's raw logs into metrics.json. See docs/benchmark.md ("What is
 // measured") for what each number means and the shared spec for the layouts.
 //
-//   node bench/collect.mjs [--root <dir>] [--run <runId>] [--prices <file>]
+//   node bench/collect.mjs [--root <dir>] [--run <runId>] [--prices <file>] [--task <name>]
 //
 // Without --run it collects every run under <root>/runs that has raw/run.json
 // and is a real benchmark run: a dry run or a smoke (launch-check) run is
-// skipped, and both are only collected when named with --run. All the arithmetic lives in lib/metrics.mjs; this file
-// only reads files, reports missing pieces as nulls plus a flag, and writes
-// runs/<id>/metrics.json.
+// skipped, and both are only collected when named with --run. --task narrows
+// that to one task (shuttle or ballast); without it every task is collected.
+// All the arithmetic lives in lib/metrics.mjs; this file only reads files,
+// reports missing pieces as nulls plus a flag, and writes runs/<id>/metrics.json.
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { buildMetrics } from "./lib/metrics.mjs";
+import { getTask } from "./lib/tasks.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.join(os.homedir(), "foreman-bench");
@@ -21,12 +23,17 @@ const DEFAULT_PRICES = path.join(HERE, "prices.json");
 
 function usage(message) {
   if (message) process.stderr.write(`collect: ${message}\n`);
-  process.stderr.write("usage: node bench/collect.mjs [--root <dir>] [--run <runId>] [--prices <file>]\n");
+  process.stderr.write("usage: node bench/collect.mjs [--root <dir>] [--run <runId>] [--prices <file>] [--task shuttle|ballast]\n");
   process.exit(2);
 }
 
 function parseArgs(argv) {
-  const args = { root: process.env.BENCH_ROOT || DEFAULT_ROOT, run: null, prices: process.env.BENCH_PRICES || DEFAULT_PRICES };
+  const args = {
+    root: process.env.BENCH_ROOT || DEFAULT_ROOT,
+    run: null,
+    prices: process.env.BENCH_PRICES || DEFAULT_PRICES,
+    task: null,
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = () => {
@@ -37,6 +44,7 @@ function parseArgs(argv) {
     if (arg === "--root") args.root = path.resolve(next());
     else if (arg === "--run") args.run = next();
     else if (arg === "--prices") args.prices = path.resolve(next());
+    else if (arg === "--task") args.task = next();
     else if (arg === "--help" || arg === "-h") usage();
     else usage(`unknown argument ${arg}`);
   }
@@ -119,11 +127,14 @@ function summary(metrics) {
   const wall = metrics.wall.ms === null ? "no wall" : `${(metrics.wall.ms / 60000).toFixed(1)}m`;
   const cost = metrics.totals.costUsd === null ? "no cost" : `$${metrics.totals.costUsd.toFixed(2)}`;
   const flags = metrics.flags.length ? ` [${metrics.flags.join(", ")}]` : "";
-  return `${metrics.id}: ${metrics.arm} ${wall} ${cost}${flags}`;
+  const task = metrics.task === "shuttle" ? "" : ` ${metrics.task}`;
+  return `${metrics.id}: ${metrics.arm}${task} ${wall} ${cost}${flags}`;
 }
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
+  // Validate the task name before touching any run, so a typo fails loudly.
+  const task = args.task ? getTask(args.task).name : null;
   const prices = readJSON(args.prices);
   if (!prices) throw new Error(`no price table at ${args.prices}`);
   const runsDir = path.join(args.root, "runs");
@@ -144,13 +155,19 @@ function main() {
       if (args.run) throw new Error(`no readable raw/run.json for run ${id}`);
       continue;
     }
+    // The task filter comes before the dry/smoke rule: it is a property of the
+    // run, not of how it was asked for.
+    const runTask = typeof run.task === "string" && run.task ? run.task : "shuttle";
+    if (task !== null && runTask !== task) continue;
     if ((run.dryRun === true || run.smoke === true) && !args.run) continue;
     const metrics = readRun(runDir, prices);
     if (!metrics) continue;
     process.stdout.write(summary(metrics) + "\n");
     done += 1;
   }
-  if (done === 0) process.stdout.write(`no runs to collect under ${runsDir}\n`);
+  if (done === 0) {
+    process.stdout.write(`no ${task === null ? "" : `${task} `}runs to collect under ${runsDir}\n`);
+  }
 }
 
 try {

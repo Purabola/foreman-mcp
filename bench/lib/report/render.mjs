@@ -3,6 +3,8 @@
 
 import { ARMS, FONT_STACK, GROUND, HAIRLINE, INK, PAGE, SECONDARY, TOKEN_PARTS, col } from "./theme.mjs";
 import * as fmt from "./format.mjs";
+import { getTask } from "../tasks.mjs";
+import { BALLAST_GROUPS } from "./ballast.mjs";
 import { numeric } from "./stats.mjs";
 import { circle, esc, line, rect, scale, svg, text } from "./svg.mjs";
 
@@ -106,7 +108,7 @@ function verdict(results) {
 
 // ----------------------------------------------------------------- wall time
 
-function wallPanel(results, box) {
+function wallPanel(results, box, { capMin }) {
   const height = box.h - PANEL_HEAD;
   const labelWidth = 92;
   const plotLeft = labelWidth;
@@ -120,8 +122,9 @@ function wallPanel(results, box) {
     ...rows.map((row) => results.arms[row.arm].wallMs.max ?? 0),
     ...results.runs.map((run) => run.wall?.ms ?? 0),
   );
-  // The cap sits at 35 min, so 36 is the floor of the axis; longer runs widen it.
-  const domainMinutes = Math.max(36, Math.ceil(longest / 60000));
+  // The task's cap sits just inside the right edge, so cap + 1 min is the floor
+  // of the axis; longer runs widen it.
+  const domainMinutes = Math.max(capMin + 1, Math.ceil(longest / 60000));
   const px = scale(0, domainMinutes, plotLeft, plotRight);
   const step = [10, 15, 20, 30, 60].find((candidate) => domainMinutes / candidate <= 5) ?? 120;
   const ticks = [];
@@ -139,9 +142,9 @@ function wallPanel(results, box) {
     );
   }
 
-  const capX = px(35);
+  const capX = px(capMin);
   parts.push(line(capX, 38, capX, 186, { stroke: INK, width: 1, opacity: 0.45, dash: "3 3" }));
-  parts.push(text(capX - 4, 34, "35 min cap", { size: 9.5, fill: SECONDARY, anchor: "end" }));
+  parts.push(text(capX - 4, 34, `${capMin} min cap`, { size: 9.5, fill: SECONDARY, anchor: "end" }));
 
   for (const row of rows) {
     const style = ARMS[row.arm];
@@ -555,6 +558,134 @@ function qualityPanel(results, box) {
   });
 }
 
+// ------------------------------------------------------------ ballast quality
+
+/** A 0-100 dot row section: title, two arm rows, a hairline axis and 0/100
+ *  labels. Shared by the hidden pass rate and the fault score. */
+function percentSection(parts, { title, y, axisLeft, axisRight, armValues, armStats }) {
+  const px = scale(0, 100, axisLeft, axisRight);
+  parts.push(text(0, y, title, { size: 10.5, fill: SECONDARY }));
+  parts.push(line(axisLeft, y + 50, axisRight, y + 50, { stroke: HAIRLINE }));
+  parts.push(text(axisLeft, y + 60, "0", { size: 9, fill: SECONDARY }));
+  parts.push(text(axisRight, y + 60, "100%", { size: 9, fill: SECONDARY, anchor: "end" }));
+  armRows(parts, {
+    values: armValues,
+    px,
+    zero: axisLeft,
+    axisLeft,
+    formatMedian: (value) => (fmt.isNum(value) ? fmt.fmtPercent(value, 0) : "n/a"),
+    rows: [
+      { arm: "F", y: y + 20, stats: armStats.F },
+      { arm: "C", y: y + 38, stats: armStats.C },
+    ],
+  });
+  return parts;
+}
+
+// The groups in two blocks so the table stays short: four on the left, three
+// on the right. Column x positions are the right edge of each cell (the numbers
+// are right-aligned); the better arm's cell gets a faint tint of its own hue.
+const GROUP_BLOCKS = [4, 3];
+const GROUP_BLOCK_X = [0, 256];
+const GROUP_CELL_END = [
+  [170, 232],
+  [426, 488],
+];
+
+function groupTable(parts, results, top) {
+  let cursor = 0;
+  GROUP_BLOCKS.forEach((count, block) => {
+    const names = BALLAST_GROUPS.slice(cursor, cursor + count);
+    cursor += count;
+    const x = GROUP_BLOCK_X[block];
+    const [fEnd, cEnd] = GROUP_CELL_END[block];
+    parts.push(text(x, top, "group", { size: 9, fill: SECONDARY }));
+    parts.push(text(fEnd, top, "F", { size: 9, weight: 600, fill: ARMS.F.base, anchor: "end" }));
+    parts.push(text(cEnd, top, "C", { size: 9, weight: 600, fill: ARMS.C.base, anchor: "end" }));
+    names.forEach((name, index) => {
+      const y = top + 12 + index * 12;
+      parts.push(text(x, y, name, { size: 9.5, fill: SECONDARY }));
+      const f = results.arms.F.groups?.[name]?.median;
+      const c = results.arms.C.groups?.[name]?.median;
+      const better = fmt.isNum(f) && fmt.isNum(c) ? (f > c ? "F" : c > f ? "C" : null) : null;
+      const cell = (value, arm, end) => {
+        const strong = better === arm;
+        if (strong) {
+          // A short underline and bolder ink: the better cell of the row, no
+          // block of colour that would run into the next row.
+          parts.push(line(end - 15, y + 3.5, end + 1, y + 3.5, { stroke: ARMS[arm].base, width: 1.5, opacity: 0.7 }));
+        }
+        parts.push(
+          text(end, y, fmt.fmtPercent(value, 0), {
+            size: 9.5,
+            weight: strong ? 600 : 400,
+            fill: strong ? INK : SECONDARY,
+            anchor: "end",
+          }),
+        );
+      };
+      cell(f, "F", fEnd);
+      cell(c, "C", cEnd);
+    });
+  });
+}
+
+function qualityPanelBallast(results, box) {
+  const height = box.h - PANEL_HEAD;
+  const parts = [];
+  const axisLeft = 58;
+  const axisRight = box.w - 12;
+  const armValues = (pick) => ({
+    F: armRuns(results, "F").map(pick),
+    C: armRuns(results, "C").map(pick),
+  });
+
+  percentSection(parts, {
+    title: "hidden tests \u00b7 %",
+    y: 12,
+    axisLeft,
+    axisRight,
+    armValues: armValues((run) => run.hiddenPassRate),
+    armStats: { F: results.arms.F.hiddenPassRate, C: results.arms.C.hiddenPassRate },
+  });
+  percentSection(parts, {
+    title: "fault handling \u00b7 %",
+    y: 94,
+    axisLeft,
+    axisRight,
+    armValues: armValues((run) => run.faultScore),
+    armStats: { F: results.arms.F.faultScore, C: results.arms.C.faultScore },
+  });
+  groupTable(parts, results, 164);
+
+  const { F, C } = results.arms;
+  const review = (stats) => `${stats.codeReview.wins} win / ${stats.codeReview.losses} lost / ${stats.codeReview.ties} tie`;
+  parts.push(
+    text(0, 230, `code review \u00b7 F ${review(F)} \u00b7 C ${review(C)}`, {
+      size: 9.5,
+      fill: SECONDARY,
+    }),
+  );
+  parts.push(
+    text(
+      0,
+      242,
+      `a pair's verdict counts only when both judge rounds agree \u00b7 own tests (median) F ${fmt.fmtInt(
+        F.ownTestCount.median,
+      )} / C ${fmt.fmtInt(C.ownTestCount.median)}`,
+      { size: 9.5, fill: SECONDARY },
+    ),
+  );
+
+  return panel({
+    name: "quality",
+    title: "Quality",
+    note: "hidden suite, fault score, code review",
+    box,
+    body: svg(box.w, height, parts.join(""), { title: "Quality per arm" }),
+  });
+}
+
 // ------------------------------------------------------------------- notes
 
 function flaggedText(results) {
@@ -604,12 +735,25 @@ function priceLines(results) {
   return [heading, ...rates, "Claude tokens priced at Opus rates, builder tokens at DeepSeek rates."];
 }
 
-function notes(results) {
+function notes(results, descriptor) {
   const { F, C } = results.arms;
   const pairs = new Set(results.runs.map((run) => run.pairId).filter(Boolean));
   const generated = results.generatedAt.replace("T", " ").slice(0, 16) + " UTC";
   const priceSource = results.prices?.source ?? "n/a";
   const priceDate = results.prices?.date ?? "n/a";
+  // The Shuttle page keeps exactly the footnote it always had; the Ballast
+  // one names its cap and what replaces the playtest.
+  const reading = [
+    ...(descriptor.playtest
+      ? []
+      : [
+          `Runs are capped at ${descriptor.capMin} min; a run at the cap is flagged cap-hit.`,
+          `Quality: the hidden suite per group, the fault score and a two-round code review. No playtest for ${descriptor.label}.`,
+        ]),
+    "Limit numbers are approximate: both services report whole percents.",
+    "Ratio ranges: bootstrap 95%, 2000 resamples of the medians.",
+    `Generated ${generated}.`,
+  ];
   const columns = [
     {
       box: col(1, 4),
@@ -627,11 +771,7 @@ function notes(results) {
     {
       box: col(10, 3),
       title: "Reading",
-      lines: [
-        "Limit numbers are approximate: both services report whole percents.",
-        "Ratio ranges: bootstrap 95%, 2000 resamples of the medians.",
-        `Generated ${generated}.`,
-      ],
+      lines: reading,
     },
   ];
   const html = columns
@@ -653,6 +793,7 @@ function notes(results) {
 // -------------------------------------------------------------------- page
 
 export function renderReportHtml(results) {
+  const descriptor = getTask(results.task ?? "shuttle");
   const wall = { ...col(1, 5), y: LAYOUT.row1.y, h: LAYOUT.row1.h };
   const tokens = { ...col(6, 7), y: LAYOUT.row1.y, h: LAYOUT.row1.h };
   const cost = { ...col(1, 4), y: LAYOUT.row2.y, h: LAYOUT.row2.h };
@@ -661,22 +802,26 @@ export function renderReportHtml(results) {
 
   const generated = results.generatedAt.replace("T", " ").slice(0, 16) + " UTC";
   const nPerArm = `${results.arms.F.n} foreman / ${results.arms.C.n} Claude Code runs`;
+  const subject =
+    descriptor.name === "ballast"
+      ? "one charge-hold daemon build (Ballast), same task, no human at the keyboard"
+      : "one badminton build (Shuttle), same task, no human at the keyboard";
 
   const body = [
     `<header class="masthead" data-block="masthead" style="left:${LAYOUT.masthead.x}px;top:${LAYOUT.masthead.y}px;width:${LAYOUT.masthead.w}px;height:${LAYOUT.masthead.h}px">` +
-      `<span class="masthead-title">foreman vs Claude Code \u00b7 one badminton build, same task, no human at the keyboard</span>` +
+      `<span class="masthead-title">foreman vs Claude Code \u00b7 ${esc(subject)}</span>` +
       `<span class="masthead-meta">ratios are foreman \u00f7 Claude Code \u00b7 ${esc(nPerArm)} \u00b7 ${esc(generated)}</span>` +
       `</header>`,
     `<div class="rule" style="left:${LAYOUT.verdict.x}px;top:${LAYOUT.verdict.y}px;width:${LAYOUT.verdict.w}px"></div>`,
     verdict(results),
     `<div class="rule" style="left:${LAYOUT.verdict.x}px;top:${LAYOUT.verdict.y + LAYOUT.verdict.h}px;width:${LAYOUT.verdict.w}px"></div>`,
-    wallPanel(results, wall),
+    wallPanel(results, wall, { capMin: descriptor.capMin }),
     tokensPanel(results, tokens),
     costPanel(results, cost),
     limitsPanel(results, limits),
-    qualityPanel(results, quality),
+    descriptor.grade === "ballast" ? qualityPanelBallast(results, quality) : qualityPanel(results, quality),
     `<div class="rule" style="left:${LAYOUT.notes.x}px;top:${LAYOUT.notes.y}px;width:${LAYOUT.notes.w}px"></div>`,
-    notes(results),
+    notes(results, descriptor),
   ].join("\n");
 
   return `<!doctype html>

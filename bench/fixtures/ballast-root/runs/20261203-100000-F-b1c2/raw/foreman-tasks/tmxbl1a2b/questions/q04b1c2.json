@@ -1,0 +1,10 @@
+{
+  "question": "Should the shuttle trail fade over one second or over two?",
+  "options": [
+    "one second (my default)",
+    "two seconds",
+    "no trail"
+  ],
+  "my_default": "one second",
+  "t": "2026-12-03T10:02:55.000Z"
+}

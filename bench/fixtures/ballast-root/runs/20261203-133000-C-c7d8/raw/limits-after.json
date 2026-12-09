@@ -1,0 +1,19 @@
+{
+  "at": 1796309110000,
+  "claude": {
+    "fiveHour": {
+      "pct": 76,
+      "resetsAt": 1801000000000
+    },
+    "sevenDay": {
+      "pct": 60,
+      "resetsAt": 1801600000000
+    }
+  },
+  "go": null,
+  "source": {
+    "claude": "probe",
+    "go": "none"
+  },
+  "errors": []
+}
