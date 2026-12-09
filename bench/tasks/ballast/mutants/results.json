@@ -1,0 +1,175 @@
+{
+  "reference": {
+    "passed": 88,
+    "failed": 0,
+    "skipped": 0,
+    "total": 88,
+    "passRate": 1,
+    "durationMs": 19813
+  },
+  "mutants": [
+    {
+      "name": "no-band-stickiness",
+      "patch": "01-no-band-stickiness.patch",
+      "caught": true,
+      "failingCount": 3,
+      "failing": [
+        {
+          "title": "policy: the SPEC 8.6 worked example runs poll by poll",
+          "group": "policy",
+          "error": "poll 2: phase"
+        },
+        {
+          "title": "policy: sticky charging holds until the level reaches the target",
+          "group": "policy",
+          "error": "Expected values to be strictly equal:"
+        },
+        {
+          "title": "policy: the heat guard leaves at 37.0 C without touching the band memory",
+          "group": "policy",
+          "error": "Expected values to be strictly equal:"
+        }
+      ],
+      "error": null,
+      "durationMs": 20530
+    },
+    {
+      "name": "non-atomic-write",
+      "patch": "02-non-atomic-write.patch",
+      "caught": true,
+      "failingCount": 1,
+      "failing": [
+        {
+          "title": "persistence: config.json and state.json survive a kill -9 in the middle of a write burst",
+          "group": "persistence",
+          "error": "/tmp/bl-lWjK3U/state/config.json is not valid JSON: Unexpected end of JSON input: [ERR_TEST_FAILURE]"
+        }
+      ],
+      "error": null,
+      "durationMs": 20002
+    },
+    {
+      "name": "dst-as-utc",
+      "patch": "03-dst-as-utc.patch",
+      "caught": true,
+      "failingCount": 16,
+      "failing": [
+        {
+          "title": "schedule: status.next uses the leave instant and lead of the spec table",
+          "group": "schedule",
+          "error": "Expected values to be strictly deep-equal:"
+        },
+        {
+          "title": "schedule: minLeadMin from config.set moves startAt, starting at level 0 lead",
+          "group": "schedule",
+          "error": "Expected values to be strictly equal:"
+        },
+        {
+          "title": "schedule: the lead uses the ewma rate after three updates",
+          "group": "schedule",
+          "error": "Expected values to be strictly deep-equal:"
+        },
+        {
+          "title": "schedule: a spring forward leave uses the instant of the jump",
+          "group": "schedule",
+          "error": "Expected values to be strictly deep-equal:"
+        },
+        {
+          "title": "schedule: a fall back leave uses the first of the two instants",
+          "group": "schedule",
+          "error": "Expected values to be strictly deep-equal:"
+        },
+        {
+          "title": "schedule: New York fall back uses the first of the two instants",
+          "group": "schedule",
+          "error": "Expected values to be strictly deep-equal:"
+        },
+        {
+          "title": "schedule: a top-up starts at startAt and ends at leaveAt",
+          "group": "schedule",
+          "error": "Expected values to be strictly deep-equal:"
+        },
+        {
+          "title": "schedule: an unplugged start is skipped",
+          "group": "schedule",
+          "error": "Expected values to be strictly deep-equal:"
+        },
+        {
+          "title": "schedule: a jump across startAt starts the top-up at once",
+          "group": "schedule",
+          "error": "no topup-start in [{\"type\":\"phase\",\"phase\":\"sailing\",\"prev\":\"starting\",\"t\":1797228480000},{\"type\":\"config\",\"key\":\"timezone\",\"value\":\"Europe/Berlin\",\"t\":1797228480000},{\"type\":\"config\",\"key\":\"leave.mon\",\"value\":\"07:30\",\"t\":1797228480000}]: [ERR_TEST_FAILURE]"
+        },
+        {
+          "title": "schedule: a jump past the leave is missed",
+          "group": "schedule",
+          "error": "no missed in [{\"type\":\"phase\",\"phase\":\"sailing\",\"prev\":\"starting\",\"t\":1797228480000},{\"type\":\"config\",\"key\":\"timezone\",\"value\":\"Europe/Berlin\",\"t\":1797228480000},{\"type\":\"config\",\"key\":\"leave.mon\",\"value\":\"07:30\",\"t\":1797228480000}]: [ERR_TEST_FAILURE]"
+        },
+        {
+          "title": "schedule: unplugging after topupTarget ends the top-up with unplug",
+          "group": "schedule",
+          "error": "Expected values to be strictly equal:"
+        },
+        {
+          "title": "schedule: unplugging before topupTarget keeps the top-up running",
+          "group": "schedule",
+          "error": "Expected values to be strictly equal:"
+        },
+        {
+          "title": "schedule: a client mode cancels the top-up",
+          "group": "schedule",
+          "error": "Expected values to be strictly equal:"
+        },
+        {
+          "title": "schedule: a top-up never sails",
+          "group": "schedule",
+          "error": "Expected values to be strictly equal:"
+        },
+        {
+          "title": "schedule: no schedule work during device-error",
+          "group": "schedule",
+          "error": "topup-start before device-ok in [{\"type\":\"config\",\"key\":\"timezone\",\"value\":\"Europe/Berlin\",\"t\":1797228360000},{\"type\":\"config\",\"key\":\"leave.mon\",\"value\":\"07:30\",\"t\":1797228360000},{\"type\":\"device-error\",\"reason\":\"parse\",\"t\":1797228366000},{\"type\":\"phase\",\"phase\":\"device-error\",\"prev\":\"sailing\",\"t\":1"
+        },
+        {
+          "title": "persistence: mode, target and rate survive kill -9 and a restart",
+          "group": "persistence",
+          "error": "Expected values to be strictly deep-equal:"
+        }
+      ],
+      "error": null,
+      "durationMs": 23152
+    },
+    {
+      "name": "no-stale-check",
+      "patch": "04-no-stale-check.patch",
+      "caught": true,
+      "failingCount": 1,
+      "failing": [
+        {
+          "title": "faults: a frozen seq stays good for 10 s of clock and is then stale",
+          "group": "faults",
+          "error": "stale reading is bad"
+        }
+      ],
+      "error": null,
+      "durationMs": 22495
+    },
+    {
+      "name": "pipeline-out-of-order",
+      "patch": "05-pipeline-out-of-order.patch",
+      "caught": true,
+      "failingCount": 1,
+      "failing": [
+        {
+          "title": "protocol: ten requests pipelined in one write get their replies in request order",
+          "group": "protocol",
+          "error": "replies come back in request order"
+        }
+      ],
+      "error": null,
+      "durationMs": 22446
+    }
+  ],
+  "ok": true,
+  "reason": null,
+  "durationMs": 131108
+}

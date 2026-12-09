@@ -1,0 +1,18 @@
+diff --git a/src/device.ts b/src/device.ts
+index c6d469f..ef72bc7 100644
+--- a/src/device.ts
++++ b/src/device.ts
+@@ -219,12 +219,7 @@ function parseReading(reply: Record<string, unknown>): Reading | null {
+ 
+ /** §6.3: compares `seq` with the last good one and decides whether it is stale. */
+ function isStale(core: Core, seq: number): boolean {
+-  if (core.lastSeq !== null && seq === core.lastSeq) {
+-    return core.seqSince !== null && core.now - core.seqSince >= STALE_MS;
+-  }
+-  // Any change of `seq` starts a new sequence, even a smaller one (§6.3).
+-  core.lastSeq = seq;
+-  core.seqSince = core.now;
++  // The stale rule is not applied: a seq that never changes stays good.
+   return false;
+ }
+ 
