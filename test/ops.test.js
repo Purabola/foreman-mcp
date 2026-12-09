@@ -137,3 +137,24 @@ test("merge() records the merge commit in the task meta", async () => {
   assert.equal(m.mergeCommit, head);
   assert.match(execFileSync("git", ["log", "-1", "--format=%s"], { cwd: project, encoding: "utf8" }), /merge me/);
 });
+
+test("merge() refuses a branch with nothing to merge and keeps it", async () => {
+  // The builder wrote its file into the project checkout by absolute path, so
+  // its own branch has no commits beyond the target.
+  const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: project, encoding: "utf8" }).trim();
+  const branch = "foreman/tempty";
+  execFileSync("git", ["branch", branch], { cwd: project });
+  fs.writeFileSync(path.join(project, "stray.txt"), "written outside the worktree\n");
+
+  const t = makeTask("empty branch");
+  C.setMeta(t, { state: "done", branch, base, files: ["stray.txt"], cwd: path.join(project, ".foreman", "wt", t) });
+
+  const result = await ops.merge({ taskIds: [t], by: "USER" });
+  assert.match(result, /STOPPED: .*nothing to merge/);
+  assert.match(result, /stray\.txt/);
+
+  assert.equal(C.meta(t).state, "done", "the task is not marked merged");
+  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: project, encoding: "utf8" }).trim(), base, "no merge commit");
+  assert.ok(execFileSync("git", ["branch", "--list", branch], { cwd: project, encoding: "utf8" }).includes(branch), "the branch is kept");
+  fs.rmSync(path.join(project, "stray.txt"));
+});

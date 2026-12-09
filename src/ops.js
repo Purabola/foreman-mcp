@@ -84,6 +84,22 @@ function cleanup(m) {
   try { C.git(m.project, "branch", "-D", m.branch); } catch {}
 }
 
+// Commits on the task's branch that the project's checked-out branch lacks;
+// null when git cannot tell (the merge then goes ahead and reports any error).
+function aheadOfTarget(m) {
+  try { return Number(C.git(m.project, "rev-list", "--count", `HEAD..${m.branch}`)); } catch { return null; }
+}
+
+// Task files that are changed or untracked in the project checkout itself: the
+// usual sign of a builder that wrote by absolute path outside its worktree.
+function strayNote(m) {
+  if (!m.files?.length) return "";
+  let out = "";
+  try { out = C.git(m.project, "status", "--porcelain", "--", ...m.files); } catch { return ""; }
+  const stray = out.split("\n").map((l) => l.slice(3).trim()).filter(Boolean);
+  return stray.length ? `These task files are changed or untracked in the project checkout instead (the builder probably wrote them by absolute path): ${stray.join(", ")}. ` : "";
+}
+
 async function mergeOne(task_id, squash, by) {
   let m = need(task_id);
   if (m.mode !== "build") throw new Error(`${task_id}: scout tasks have nothing to merge`);
@@ -98,6 +114,12 @@ async function mergeOne(task_id, squash, by) {
   const problem = C.mergeTargetProblem(m);
   if (problem) throw new Error(`${task_id}: not merged: ${problem}`);
   C.commitWorktree(task_id);
+  // A branch with nothing the target lacks merges as a silent "Already up to
+  // date": no commit, and the cleanup below would then delete the worktree as
+  // if the work had landed. Refuse it and keep everything instead.
+  if (aheadOfTarget(m) === 0) {
+    throw new Error(`${task_id}: not merged: its branch has no commits that the checked-out branch lacks, so there is nothing to merge. ${strayNote(m)}The worktree and branch are kept. Reply to the builder to write its files inside its worktree (${m.cwd}) with repo-relative paths, or discard the task if it needed no change.`);
+  }
   try {
     if (squash) {
       C.git(m.project, "merge", "--squash", "-q", m.branch);

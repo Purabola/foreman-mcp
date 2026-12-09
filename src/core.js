@@ -753,6 +753,7 @@ function launch(m) {
     `FOREMAN TASK ${id}: ${m.title}`,
     `Your task_id is "${id}". Pass it to every foreman tool call.`,
     m.mode === "build" ? `Files you own: ${m.files.join(", ") || "(none listed; ask before big changes)"}` : "This is a READ-ONLY scout task. Do not edit anything.",
+    m.mode === "build" ? `Your worktree is ${cwd}. Write files only inside it, with repo-relative paths. The project checkout at ${proj} is read-only for you, even where the spec names absolute paths in it: only your worktree's commits are merged.` : "",
     m.test_cmd ? `Acceptance test command: ${m.test_cmd}` : "",
     rulesBlock(m.project),
     ...kindBlocks(m),
