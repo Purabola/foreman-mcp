@@ -246,11 +246,12 @@ function gitProject(name) {
   return root;
 }
 
-test("the cap config names the model from FOREMAN_MODEL and only its window", () => {
+test("the cap config names both builder routes and only their window", () => {
   const text = C.builderConfigText(400_000);
   const parsed = JSON.parse(text);
   assert.equal(parsed.providers["opencode-go"].models["deepseek-v4.1-flash"].limit.context, 400_000);
   assert.deepEqual(Object.keys(parsed.providers["opencode-go"].models["deepseek-v4.1-flash"]), ["limit"]);
+  assert.deepEqual(Object.keys(parsed.providers.deepseek.models["deepseek-flash"]), ["limit"]);
   assert.equal(C.BUILDER_CONTEXT, 400_000, "400k by default");
 });
 

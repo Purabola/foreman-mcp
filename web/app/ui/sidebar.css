@@ -104,6 +104,53 @@
   padding: var(--sp-1) 0 0;
 }
 
+/* ── reorder and leave ──
+   One order for both lists, changed only by the user. The accent line shows
+   where a dragged project will land. A section that leaves fades in place,
+   then the rest glide up (listMotion.ts), so no project jumps. */
+
+.project-head[draggable="true"] {
+  cursor: grab;
+}
+
+.project-section.is-dragging,
+.other-row.is-dragging {
+  opacity: 0.45;
+}
+
+.project-section.is-drop-before,
+.other-row.is-drop-before {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.project-section.is-drop-after,
+.other-row.is-drop-after {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.project-section.is-leaving {
+  pointer-events: none;
+  animation: sidebar-leave 180ms ease-in forwards;
+}
+
+@keyframes sidebar-leave {
+  to {
+    opacity: 0;
+  }
+}
+
+.sidebar-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* ── other projects ── */
 
 .other-section {

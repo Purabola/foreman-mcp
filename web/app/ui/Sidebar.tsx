@@ -1,8 +1,10 @@
-// The project sidebar. One full section per project that is active or is the
-// project in the current route; the rest collapse into "Other projects".
-// Brand and Add project stay pinned, the body scrolls.
-import { useRef, useState } from "react";
-import type { ComponentType } from "react";
+// The project sidebar. One full section per project that is active or was one
+// of the last VISITED_KEEP projects opened; the rest collapse into "Other
+// projects". Both lists follow one order that only the user changes: drag a
+// project, or press Option+Up/Down on its name. Moves glide, leaving sections
+// fade, so nothing jumps. Brand and Add project stay pinned, the body scrolls.
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { ComponentType, DragEvent, KeyboardEvent } from "react";
 import type {
   Builder,
   PermissionRequest,
@@ -25,6 +27,8 @@ import {
   IconUsage,
 } from "./icons.tsx";
 import { AddProjectDialog } from "./AddProjectDialog.tsx";
+import { inOrder, loadOrder, mergeOrder, moveAmongPeers, moveNextTo, saveOrder } from "./sidebarOrder.ts";
+import { useGlide, useLeaving } from "./listMotion.ts";
 import "./sidebar.css";
 
 interface NavPane {
@@ -61,26 +65,34 @@ function routedProject(route: Route): string | null {
   return null;
 }
 
-function byActivity(a: Project, b: Project): number {
-  return (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0);
-}
+/** Opened projects that keep a full section after the route moves on. */
+export const VISITED_KEEP = 3;
 
 /**
- * The projects that get a full section: the current route's project first,
- * then the other active projects, newest activity first.
+ * The projects that get a full section, in sidebar order: active ones, the
+ * current route's, and the last few opened. Opening a project never moves it.
  */
-export function sectionProjects(projects: Project[], route: Route): Project[] {
+export function sectionProjects(ordered: Project[], route: Route, visited: readonly string[]): Project[] {
   const currentKey = routedProject(route);
-  const current = projects.find((project) => project.key === currentKey);
-  const rest = projects
-    .filter((project) => project.key !== currentKey && project.active)
-    .sort(byActivity);
-  return current === undefined ? rest : [current, ...rest];
+  const recent = new Set(visited);
+  return ordered.filter((project) => project.active || project.key === currentKey || recent.has(project.key));
 }
 
-export function otherProjects(projects: Project[], sections: Project[]): Project[] {
+export function otherProjects(ordered: Project[], sections: Project[]): Project[] {
   const shown = new Set(sections.map((project) => project.key));
-  return projects.filter((project) => !shown.has(project.key)).sort(byActivity);
+  return ordered.filter((project) => !shown.has(project.key));
+}
+
+type ListName = "sections" | "others";
+
+interface DragState {
+  key: string;
+  list: ListName;
+}
+
+interface DropState {
+  key: string;
+  side: "before" | "after";
 }
 
 export function Sidebar({ projects, builders, questions, permissions, route }: SidebarProps) {
@@ -90,10 +102,107 @@ export function Sidebar({ projects, builders, questions, permissions, route }: S
   const [forgetting, setForgetting] = useState(false);
   const addButtonRef = useRef<HTMLButtonElement>(null);
 
-  const sections = sectionProjects(projects, route);
-  const others = otherProjects(projects, sections);
   const routedKey = routedProject(route);
   const activePane = paneOfRoute(route);
+
+  const [savedOrder, setSavedOrder] = useState<string[]>(loadOrder);
+  const order = useMemo(() => mergeOrder(savedOrder, projects), [savedOrder, projects]);
+  useEffect(() => saveOrder(order), [order]);
+
+  // Most recent first. Kept in state so switching projects does not drop the
+  // one you just left.
+  const [visited, setVisited] = useState<string[]>(routedKey === null ? [] : [routedKey]);
+  useEffect(() => {
+    if (routedKey === null) return;
+    setVisited((current) =>
+      current[0] === routedKey ? current : [routedKey, ...current.filter((key) => key !== routedKey)].slice(0, VISITED_KEEP),
+    );
+  }, [routedKey]);
+
+  const ordered = inOrder(order, projects);
+  const sections = sectionProjects(ordered, route, visited);
+  const others = otherProjects(ordered, sections);
+  const byKey = new Map(projects.map((project) => [project.key, project]));
+  const sectionKeys = sections.map((project) => project.key);
+  const { rendered: renderedSections, leaving } = useLeaving(sectionKeys);
+
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useGlide(bodyRef);
+
+  const [drag, setDrag] = useState<DragState | null>(null);
+  const [drop, setDrop] = useState<DropState | null>(null);
+  const [announcement, setAnnouncement] = useState("");
+  const [refocus, setRefocus] = useState<string | null>(null);
+
+  // A keyboard move re-inserts the focused link; put focus back on it.
+  useEffect(() => {
+    if (refocus === null) return;
+    const links = bodyRef.current?.querySelectorAll<HTMLElement>("[data-move-key]") ?? [];
+    Array.from(links).find((link) => link.dataset.moveKey === refocus)?.focus();
+    setRefocus(null);
+  }, [refocus]);
+
+  function reorder(next: string[]): void {
+    setSavedOrder(next);
+  }
+
+  function dragProps(project: Project, list: ListName) {
+    return {
+      onDragStart(event: DragEvent<HTMLElement>) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", project.name);
+        const item = event.currentTarget.closest<HTMLElement>("[data-glide]");
+        if (item !== null && list === "sections") event.dataTransfer.setDragImage(item, 16, 12);
+        setDrag({ key: project.key, list });
+      },
+      onDragEnd() {
+        setDrag(null);
+        setDrop(null);
+      },
+    };
+  }
+
+  function dropProps(project: Project, list: ListName) {
+    return {
+      onDragOver(event: DragEvent<HTMLElement>) {
+        if (drag === null || drag.list !== list || drag.key === project.key) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        const box = event.currentTarget.getBoundingClientRect();
+        const side = event.clientY < box.top + box.height / 2 ? "before" : "after";
+        if (drop?.key !== project.key || drop.side !== side) setDrop({ key: project.key, side });
+      },
+      onDrop(event: DragEvent<HTMLElement>) {
+        if (drag === null || drag.list !== list) return;
+        event.preventDefault();
+        if (drop !== null) {
+          reorder(moveNextTo(order, drag.key, drop.key, drop.side));
+          setAnnouncement(`${byKey.get(drag.key)?.name ?? "Project"} moved`);
+        }
+        setDrag(null);
+        setDrop(null);
+      },
+    };
+  }
+
+  function moveKeys(project: Project, peers: Project[]) {
+    return (event: KeyboardEvent<HTMLElement>) => {
+      if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+      event.preventDefault();
+      const keys = peers.map((peer) => peer.key);
+      const direction = event.key === "ArrowUp" ? -1 : 1;
+      const next = moveAmongPeers(order, keys, project.key, direction);
+      reorder(next);
+      const position = next.filter((key) => keys.includes(key)).indexOf(project.key) + 1;
+      setAnnouncement(`${project.name}, ${position} of ${keys.length}`);
+      setRefocus(project.key);
+    };
+  }
+
+  function dropClass(project: Project): string {
+    if (drop?.key !== project.key) return "";
+    return drop.side === "before" ? " is-drop-before" : " is-drop-after";
+  }
 
   function closeAdd(): void {
     setAddOpen(false);
@@ -134,8 +243,11 @@ export function Sidebar({ projects, builders, questions, permissions, route }: S
         </div>
       </div>
 
-      <div className="sidebar-body">
-        {sections.map((project) => {
+      <div className="sidebar-body" ref={bodyRef}>
+        {renderedSections.map((key) => {
+          const project = byKey.get(key);
+          if (project === undefined) return null;
+          const isLeaving = leaving.has(key);
           const needsYou =
             questions.filter(
               (question) => question.project === project.key && question.answer === undefined,
@@ -144,18 +256,36 @@ export function Sidebar({ projects, builders, questions, permissions, route }: S
             (builder) => builder.project === project.key && builder.state === "running",
           ).length;
           const headingId = `project-section-${project.key}`;
+          const classes =
+            "project-section" +
+            (isLeaving ? " is-leaving" : "") +
+            (drag?.key === project.key ? " is-dragging" : "") +
+            dropClass(project);
           return (
             <section
-              className="project-section"
+              className={classes}
               key={project.key}
-              aria-labelledby={headingId}
+              data-glide={`s:${project.key}`}
+              aria-labelledby={isLeaving ? undefined : headingId}
+              aria-hidden={isLeaving || undefined}
+              inert={isLeaving || undefined}
+              {...(isLeaving ? {} : dropProps(project, "sections"))}
             >
-              <div className="project-head">
+              <div
+                className="project-head"
+                draggable={!isLeaving}
+                title="Drag to reorder"
+                {...(isLeaving ? {} : dragProps(project, "sections"))}
+              >
                 <a
                   className="project-name"
-                  id={headingId}
+                  id={isLeaving ? undefined : headingId}
                   href={buildHash({ kind: "pane", project: project.key, pane: "dashboard" })}
                   title={project.root}
+                  aria-describedby="sidebar-move-hint"
+                  draggable={false}
+                  data-move-key={isLeaving ? undefined : project.key}
+                  onKeyDown={moveKeys(project, sections)}
                 >
                   {project.name}
                 </a>
@@ -205,7 +335,16 @@ export function Sidebar({ projects, builders, questions, permissions, route }: S
                 const canForget = project.registered && !hasBuilders;
                 const confirming = forgetKey === project.key;
                 return (
-                  <li className="other-row" key={project.key}>
+                  <li
+                    className={
+                      "other-row" + (drag?.key === project.key ? " is-dragging" : "") + dropClass(project)
+                    }
+                    key={project.key}
+                    data-glide={`o:${project.key}`}
+                    draggable={!confirming}
+                    {...(confirming ? {} : dragProps(project, "others"))}
+                    {...dropProps(project, "others")}
+                  >
                     {confirming ? (
                       <div className="forget-confirm" role="group" aria-label={`Forget ${project.name}`}>
                         <span className="other-name">{project.name}</span>
@@ -236,6 +375,10 @@ export function Sidebar({ projects, builders, questions, permissions, route }: S
                           className="other-link"
                           href={buildHash({ kind: "pane", project: project.key, pane: "dashboard" })}
                           title={project.root}
+                          aria-describedby="sidebar-move-hint"
+                          draggable={false}
+                          data-move-key={project.key}
+                          onKeyDown={moveKeys(project, others)}
                         >
                           <span className="other-name">{project.name}</span>
                           <span className="other-branch">{project.branch ?? "detached"}</span>
@@ -269,6 +412,13 @@ export function Sidebar({ projects, builders, questions, permissions, route }: S
 
         {projects.length === 0 && <p className="sidebar-empty">No projects yet.</p>}
       </div>
+
+      <p className="sidebar-live" id="sidebar-move-hint">
+        Drag, or press Option and the up or down arrow, to move this project.
+      </p>
+      <p className="sidebar-live" aria-live="polite">
+        {announcement}
+      </p>
 
       <AddProjectDialog open={addOpen} onClose={closeAdd} />
     </aside>

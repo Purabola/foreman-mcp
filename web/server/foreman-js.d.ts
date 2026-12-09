@@ -3,9 +3,9 @@
 // the web server declares exactly the exports it uses here.
 //
 // These are wildcard ambient modules because an ambient `declare module` may
-// not name a relative path. The server imports `../../src/core.js` and
-// `../../src/ops.js`, both matched below. Keep this file in step with the real
-// export names in src/core.js and src/ops.js.
+// not name a relative path. The server imports `../../src/core.js`,
+// `../../src/ops.js` and `../../src/rules.js`, all matched below. Keep this
+// file in step with the real export names in those files.
 
 declare module "*/src/core.js" {
   /** The foreman home, `FOREMAN_HOME` or ~/.foreman. Fixed at import time. */
@@ -34,6 +34,12 @@ declare module "*/src/core.js" {
 
   /** Commit everything in the task's worktree. No-op when the task has no branch. */
   export function commitWorktree(id: string): void;
+
+  /** The builder router now: mode, the route a run started now gets, next switch. */
+  export function routerState(at?: number): import("../shared/types.ts").RouterState;
+
+  /** Save the router mode (auto, go or deepseek) and return the new state. Throws on a bad mode. */
+  export function setRouterMode(mode: string): import("../shared/types.ts").RouterState;
 }
 
 declare module "*/src/ops.js" {
@@ -61,4 +67,24 @@ declare module "*/src/ops.js" {
 
   /** Stop a task's process. */
   export function stop(opts: { task: string; by: string }): Promise<string>;
+}
+
+declare module "*/src/rules.js" {
+  /** Largest rules file accepted, in bytes. */
+  export const MAX_RULES_BYTES: number;
+
+  /** Absolute path of `<root>/.foreman/rules.md`. */
+  export function rulesPath(projectRoot: string): string;
+
+  /** The project's rules; text "" and updatedAt null when there is no file. */
+  export function readRules(projectRoot: string): import("../shared/types.ts").RulesState;
+
+  /** Save the rules (empty text deletes the file). Throws when over 16 KB. */
+  export function writeRules(projectRoot: string, text: string): import("../shared/types.ts").RulesState;
+
+  /** The block a builder sees before its spec, or "" when there are no rules. */
+  export function rulesBlock(projectRoot: string): string;
+
+  /** A one-paragraph excerpt for the planner's board. */
+  export function rulesSummary(projectRoot: string, max?: number): string;
 }

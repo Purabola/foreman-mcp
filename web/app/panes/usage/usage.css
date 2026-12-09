@@ -332,6 +332,14 @@
   width: 56px;
 }
 
+.usage-col-api {
+  width: 74px;
+}
+
+.usage-table td.usage-api-cost {
+  color: var(--muted);
+}
+
 .usage-col-cache {
   width: 66px;
 }
@@ -389,4 +397,100 @@
 .usage-scope .btn[aria-pressed="true"] {
   border-color: var(--accent);
   color: var(--accent);
+}
+
+/* ── builder billing ── */
+
+.router {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.router-modes {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-self: flex-start;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-btn);
+  overflow: hidden;
+}
+
+.router-legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.router-mode {
+  position: relative;
+  cursor: pointer;
+}
+
+.router-mode + .router-mode {
+  border-left: 1px solid var(--border-strong);
+}
+
+.router-mode input {
+  position: absolute;
+  opacity: 0;
+  inset: 0;
+  margin: 0;
+  cursor: pointer;
+}
+
+.router-mode span {
+  display: block;
+  padding: var(--sp-1) var(--sp-3);
+  font-size: var(--fs-sm);
+  color: var(--muted);
+  background: var(--panel-2);
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.router-mode:hover span {
+  color: var(--text);
+}
+
+/* The chosen mode is marked by weight and text colour as well as the fill. */
+.router-mode input:checked + span {
+  font-weight: 600;
+  color: var(--accent-fg);
+  background: var(--accent);
+}
+
+.router-mode input:focus-visible + span {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.router-modes:disabled .router-mode {
+  cursor: default;
+}
+
+.router-modes:disabled .router-mode span {
+  opacity: 0.6;
+}
+
+.router-status {
+  margin: 0;
+  font-size: var(--fs-md);
+  color: var(--text);
+}
+
+.router-error {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--err);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .router-mode span {
+    transition: none;
+  }
 }

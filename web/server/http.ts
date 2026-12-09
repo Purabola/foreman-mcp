@@ -11,6 +11,8 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as ops from "../../src/ops.js";
+import * as core from "../../src/core.js";
+import * as rules from "../../src/rules.js";
 import type {
   Action,
   AddProjectRequest,
@@ -19,7 +21,8 @@ import type {
   OpusPermissionMode,
   ServerEvent,
 } from "../shared/types.ts";
-import { OPUS_EFFORTS, OPUS_MODELS, OPUS_PERMISSION_MODES } from "../shared/types.ts";
+import { OPUS_EFFORTS, OPUS_MODELS, OPUS_PERMISSION_MODES, ROUTER_MODES } from "../shared/types.ts";
+import type { RouterMode } from "../shared/types.ts";
 import { createOpusManager } from "./opus.ts";
 import type { OpusProvider, OpusSettings } from "./opus-stub.ts";
 import { createProjects } from "./projects.ts";
@@ -58,7 +61,7 @@ const MIME: Record<string, string> = {
 
 const BUILD_HINT = "The foreman dashboard is not built yet.\n\nBuild the app with `cd web && npm run build`, then reload this page.\n";
 
-const ACTIVE_BUILDERS = new Set(["running", "starting", "queued"]);
+const ACTIVE_BUILDERS = new Set(["running", "starting", "queued", "reviewing"]);
 
 // Artifacts are the images a builder says it produced (done.json). Only these
 // may be read through /api/artifact: they are the one way into the file system.
@@ -541,6 +544,21 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
       return;
     }
 
+    if (area === "router" && parts.length === 2) {
+      if (method === "GET") {
+        sendJson(res, 200, core.routerState());
+        return;
+      }
+      if (method !== "POST") throw new HttpError(405, `method ${method} not allowed`);
+      assertPost(req);
+      const body = await readJson(req);
+      if (typeof body.mode !== "string" || !ROUTER_MODES.includes(body.mode as RouterMode)) {
+        throw new HttpError(400, `mode must be one of ${ROUTER_MODES.join(", ")}`);
+      }
+      sendJson(res, 200, core.setRouterMode(body.mode));
+      return;
+    }
+
     if (area === "uploads" && parts.length === 2) {
       if (method !== "POST") throw new HttpError(405, `method ${method} not allowed`);
       assertPost(req);
@@ -570,6 +588,28 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
       const project = store.snapshot().projects.find((item) => item.root === entry.root);
       if (!project) throw new HttpError(500, "the project was registered but did not appear in the snapshot");
       sendJson(res, 200, project);
+      return;
+    }
+
+    // Project rules: <root>/.foreman/rules.md, prepended to every builder's
+    // first message in that project. The key resolves through the snapshot,
+    // like the Opus manager's project roots.
+    if (area === "projects" && id && action === "rules" && parts.length === 4) {
+      const root = store.snapshot().projects.find((project) => project.key === id)?.root;
+      if (!root) throw new HttpError(404, `unknown project ${id}`);
+      if (method === "GET") {
+        sendJson(res, 200, rules.readRules(root));
+        return;
+      }
+      if (method !== "POST") throw new HttpError(405, `method ${method} not allowed`);
+      assertPost(req);
+      const body = await readJson(req);
+      if (typeof body.text !== "string") throw new HttpError(400, "text must be a string");
+      try {
+        sendJson(res, 200, rules.writeRules(root, body.text));
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
       return;
     }
 

@@ -1,0 +1,11 @@
+- [ ] You connect the modules only through the agreed interfaces (the exported functions, events and data shapes in the spec). You do not reach into the internals of a module.
+- [ ] You did not copy logic from a module into the wiring code. When the wiring needs a rule, it calls the module that owns the rule.
+- [ ] If an interface is missing something that you need, you ask the architect. You do not change a module that another task owns.
+- [ ] An end-to-end test runs the main flow from start to finish (for example: start, play one point, score, see the result, restart) and checks the result at each step.
+- [ ] For an interactive app, a soak test sends random input for at least 30 seconds (or the time in the spec) and passes only with zero console errors, zero uncaught exceptions and no stuck state.
+- [ ] Start, pause, resume, restart and quit work, and a restart resets all state.
+- [ ] Every event listener, timer and animation frame that you start is stopped when its screen or object goes away.
+- [ ] The app loads with no console errors and no failed network requests.
+- [ ] The project's full test command passes.
+- [ ] You changed only the files that your task owns.
+- [ ] Your done summary lists the flows that you tested end to end and the soak test result (duration, input count, error count).

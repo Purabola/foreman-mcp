@@ -1,0 +1,11 @@
+- [ ] Every number in the spec (scores, limits, speeds, sizes, timings, rules) has at least one test that checks it.
+- [ ] Every rule in the spec has a test for the normal case.
+- [ ] Edge cases have tests: zero, negative values, the maximum, empty input, and values exactly on each boundary (for example a score equal to the win limit, and one point below and above it).
+- [ ] Invalid input gives a clear error or a documented safe result. It does not crash and it does not return NaN or undefined without a reason.
+- [ ] Code that uses randomness takes a seed, and the tests use fixed seeds, so every test run gives the same result.
+- [ ] Logic code has no dependency on the DOM, the screen or real time. Time comes in as a parameter, so tests can control it.
+- [ ] Public functions have the names and signatures that the spec or the agreed interface gives.
+- [ ] The project's full test command passes, not only your new tests.
+- [ ] You wrote at most one extra verification script. Use the test suite for checks, not many one-off scripts. Delete scratch scripts before you call done.
+- [ ] You changed only the files that your task owns.
+- [ ] Your done summary lists the test names that cover the spec numbers, and any spec number that you could not test.

@@ -10,6 +10,7 @@ export type BuilderSortKey =
   | "output"
   | "cacheRead"
   | "cost"
+  | "apiCost"
   | "avg"
   | "recent"
   | "modelTime";
@@ -22,6 +23,8 @@ export interface BuilderRow {
   output: number;
   cacheRead: number;
   costUsd: number;
+  /** The tokens at DeepSeek API prices. null when the server did not send it. */
+  apiCostUsd: number | null;
   avgTokPerSec: number | null;
   recentTokPerSec: number | null;
   modelTimeMs: number;
@@ -32,6 +35,8 @@ export interface BuilderTotals {
   output: number;
   cacheRead: number;
   costUsd: number;
+  /** Sum of the rows that have one; null when none has. */
+  apiCostUsd: number | null;
   modelTimeMs: number;
   avgTokPerSec: number | null;
   recentTokPerSec: number | null;
@@ -42,6 +47,7 @@ const NUMERIC_KEYS: readonly BuilderSortKey[] = [
   "output",
   "cacheRead",
   "cost",
+  "apiCost",
   "avg",
   "recent",
   "modelTime",
@@ -66,6 +72,7 @@ export function builderRows(builders: Builder[], now: number): BuilderRow[] {
     output: builder.tokens.output,
     cacheRead: builder.tokens.cacheRead,
     costUsd: builder.costUsd,
+    apiCostUsd: builder.apiCostUsd ?? null,
     avgTokPerSec: builder.speed.avgTokPerSec,
     recentTokPerSec: builder.speed.recentTokPerSec,
     modelTimeMs: modelTimeMs(builder, now),
@@ -88,6 +95,8 @@ function sortValue(row: BuilderRow, key: BuilderSortKey): string | number | null
       return row.cacheRead;
     case "cost":
       return row.costUsd;
+    case "apiCost":
+      return row.apiCostUsd;
     case "avg":
       return row.avgTokPerSec;
     case "recent":
@@ -133,6 +142,7 @@ export function builderTotals(rows: BuilderRow[]): BuilderTotals {
   let output = 0;
   let cacheRead = 0;
   let costUsd = 0;
+  let apiCostUsd: number | null = null;
   let modelTimeMs = 0;
   let ratedOutput = 0;
   let ratedGenMs = 0;
@@ -144,6 +154,7 @@ export function builderTotals(rows: BuilderRow[]): BuilderTotals {
     output += row.output;
     cacheRead += row.cacheRead;
     costUsd += row.costUsd;
+    if (row.apiCostUsd !== null) apiCostUsd = (apiCostUsd ?? 0) + row.apiCostUsd;
     modelTimeMs += row.modelTimeMs;
     if (row.avgTokPerSec !== null && row.avgTokPerSec > 0 && row.output > 0) {
       ratedOutput += row.output;
@@ -160,8 +171,19 @@ export function builderTotals(rows: BuilderRow[]): BuilderTotals {
     output,
     cacheRead,
     costUsd,
+    apiCostUsd,
     modelTimeMs,
     avgTokPerSec: ratedGenMs > 0 ? ratedOutput / (ratedGenMs / 1_000) : null,
     recentTokPerSec: recentCount > 0 ? recentSum : null,
   };
+}
+
+/**
+ * The "≈ $X at API prices" note next to a real cost, or null when it adds
+ * nothing: no estimate, or the real cost already covers it (a DeepSeek API run
+ * bills about what the estimate says).
+ */
+export function apiPriceNote(realUsd: number, apiUsd: number | null | undefined): number | null {
+  if (apiUsd === null || apiUsd === undefined || !Number.isFinite(apiUsd)) return null;
+  return apiUsd > realUsd + 0.00005 ? apiUsd : null;
 }

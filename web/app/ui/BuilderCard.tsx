@@ -12,6 +12,7 @@ const STATE_TONE: Record<TaskState, TagTone> = {
   queued: "neutral",
   starting: "info",
   running: "accent",
+  reviewing: "info",
   done: "ok",
   merged: "ok",
   discarded: "neutral",
@@ -52,6 +53,7 @@ function dotStatus(builder: Builder): "running" | "ok" | "error" | "waiting" {
   switch (builder.state) {
     case "running":
     case "starting":
+    case "reviewing":
       return "running";
     case "queued":
     case "stopped":
@@ -132,6 +134,11 @@ const TIGHT_CARD_PX = 180;
 export function BuilderCard({ builder, height, onOpen }: BuilderCardProps) {
   const tokens = builder.tokens.input + builder.tokens.output;
   const speed = builder.speed.avgTokPerSec ?? builder.speed.recentTokPerSec;
+  // The Go plan bills $0; show what the tokens would cost on the API.
+  const apiNote =
+    builder.apiCostUsd !== undefined && builder.apiCostUsd > builder.costUsd + 0.00005
+      ? builder.apiCostUsd
+      : null;
   const recent = builder.recent;
   const href = buildHash({ kind: "builder", project: builder.project, taskId: builder.id });
   const context = builder.context;
@@ -190,6 +197,11 @@ export function BuilderCard({ builder, height, onOpen }: BuilderCardProps) {
 
       <div className="builder-meta">
         <Tag tone={STATE_TONE[builder.state]}>{builder.state}</Tag>
+        {builder.route !== undefined && (
+          <span title={builder.route === "go" ? "Billed to the OpenCode Go plan" : "Billed to your DeepSeek API key"}>
+            <Tag tone="neutral">{builder.route === "go" ? "Go" : "DeepSeek API"}</Tag>
+          </span>
+        )}
         {builder.stalled && (
           <Tag tone="err">
             <IconAlert size={12} />
@@ -221,6 +233,11 @@ export function BuilderCard({ builder, height, onOpen }: BuilderCardProps) {
         <span>{formatCount(tokens)} tok</span>
         <span aria-hidden="true">·</span>
         <span>${builder.costUsd.toFixed(3)}</span>
+        {apiNote !== null && (
+          <span title="what these tokens would cost on the DeepSeek API (off-peak; peak hours cost 2x)">
+            ≈ ${apiNote.toFixed(3)} at API prices
+          </span>
+        )}
         <span aria-hidden="true">·</span>
         <span
           title={

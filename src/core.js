@@ -1,6 +1,9 @@
 // Shared state for foreman. Everything lives in files under ~/.foreman so the
 // planner MCP (in Claude Code) and builder MCPs (in OpenCode) can be separate
 // processes with no daemon.
+import { rulesBlock } from "./rules.js";
+import { checklistBlock } from "./checklists.js";
+import * as RV from "./review.js";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -12,7 +15,10 @@ export const TASKS = path.join(HOME, "tasks");
 export const INBOX = path.join(HOME, "inbox");   // events waiting for the planner
 export const LOG = path.join(HOME, "log.jsonl"); // every message, for `foreman tail`
 export const CLAIMS = path.join(HOME, "claims");
-for (const d of [TASKS, INBOX, CLAIMS]) fs.mkdirSync(d, { recursive: true });
+// Visual-review critic runs (src/review.js). They live outside tasks/ so no
+// task list, queue, parallel count or dashboard treats them as builders.
+export const CRITICS = path.join(HOME, "critics");
+for (const d of [TASKS, INBOX, CLAIMS, CRITICS]) fs.mkdirSync(d, { recursive: true });
 
 const CLI_DIR = path.join(os.homedir(), "Library/Application Support/ai.opencode.desktop/cli");
 const newestCli = () => {
@@ -48,7 +54,145 @@ export function ensureService() {
   call(["service", "start"]);
   return /^https?:\/\//.test(call(["service", "status"]));
 }
-export const MODEL = process.env.FOREMAN_MODEL || "opencode-go/deepseek-v4.1-flash"; // DeepSeek V4.1 Flash 1017 on OpenCode Go
+// ── which provider bills a builder ──
+//
+// Both routes run the same model, DeepSeek V4.1 Flash 1017. "go" bills the
+// OpenCode Go subscription; "deepseek" bills the user's own DeepSeek API key
+// (OpenCode's built-in deepseek provider, not OrcaRouter or OpenRouter).
+// In "auto" a builder run uses the DeepSeek API off-peak, when DeepSeek charges
+// half, and OpenCode Go in DeepSeek's peak hours. The route is chosen when a
+// run starts (or restarts after a reply), so a run that crosses a boundary
+// keeps the route it started with. FOREMAN_MODEL, when set, overrides all of it.
+export const ROUTES = {
+  go: "opencode-go/deepseek-v4.1-flash",
+  deepseek: "deepseek/deepseek-flash",
+};
+export const ROUTER_MODES = ["auto", "go", "deepseek"];
+// Reasoning effort for every builder run, as OpenCode's model#variant. Both
+// providers offer low/high/max (DeepSeek also none); without a variant each
+// provider used its own default, so the two routes could think differently.
+// FOREMAN_BUILDER_VARIANT="" turns the pin off.
+export const BUILDER_VARIANT = process.env.FOREMAN_BUILDER_VARIANT ?? "high";
+const withVariant = (model) => (BUILDER_VARIANT && !model.includes("#") ? `${model}#${BUILDER_VARIANT}` : model);
+export const baseModel = (model) => model.split("#")[0];
+// Per-task effort the planner may pick (delegate's `effort`). A task without
+// one gets BUILDER_VARIANT.
+export const BUILDER_EFFORTS = ["low", "high", "max"];
+// DeepSeek's peak hours, from api-docs.deepseek.com/quick_start/pricing
+// (read 2026-12-08): 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday. All
+// other hours are off-peak, weekends included. Chinese public holidays are
+// off-peak too; foreman does not know them and treats them as normal days.
+export const DEEPSEEK_PEAK_UTC = [
+  { start: 60, end: 240 },
+  { start: 360, end: 600 },
+];
+const routerFile = () => path.join(HOME, "router.json");
+
+export function routerSettings() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(routerFile(), "utf8"));
+    if (ROUTER_MODES.includes(saved?.mode)) return { mode: saved.mode };
+  } catch { /* no file yet: the default */ }
+  return { mode: "auto" };
+}
+
+export function setRouterMode(mode) {
+  if (!ROUTER_MODES.includes(mode)) throw new Error(`router mode must be one of ${ROUTER_MODES.join(", ")}`);
+  fs.mkdirSync(HOME, { recursive: true });
+  const file = routerFile();
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify({ mode }, null, 2) + "\n");
+  fs.renameSync(`${file}.tmp`, file);
+  log("FOREMAN", "-", "router", `builder route set to ${mode}`);
+  return routerState();
+}
+
+// True inside DeepSeek's peak hours.
+export function isDeepseekPeak(at = Date.now()) {
+  const d = new Date(at);
+  const day = d.getUTCDay();
+  if (day === 0 || day === 6) return false;
+  const minute = d.getUTCHours() * 60 + d.getUTCMinutes();
+  return DEEPSEEK_PEAK_UTC.some((w) => minute >= w.start && minute < w.end);
+}
+
+// The next moment the peak state flips, scanning forward minute by minute's
+// boundaries (window edges and midnights), at most 8 days ahead.
+export function nextPeakChange(at = Date.now()) {
+  const now = isDeepseekPeak(at);
+  const edges = [0, ...DEEPSEEK_PEAK_UTC.flatMap((w) => [w.start, w.end])];
+  const dayStart = Date.UTC(new Date(at).getUTCFullYear(), new Date(at).getUTCMonth(), new Date(at).getUTCDate());
+  for (let day = 0; day < 9; day += 1) {
+    for (const minute of edges) {
+      const t = dayStart + day * 86_400_000 + minute * 60_000;
+      if (t > at && isDeepseekPeak(t) !== now) return t;
+    }
+  }
+  return null;
+}
+
+export function routeFor(mode, at = Date.now()) {
+  if (mode === "go" || mode === "deepseek") return mode;
+  return isDeepseekPeak(at) ? "go" : "deepseek";
+}
+
+export function routeOfModel(model) {
+  if (baseModel(model) === ROUTES.go) return "go";
+  if (baseModel(model) === ROUTES.deepseek) return "deepseek";
+  return null;
+}
+
+// The model a builder run started now should use. A task's own `effort`
+// replaces any variant; without one the default pin (or none) applies.
+export function builderModel(at = Date.now(), effort = null) {
+  const model = process.env.FOREMAN_MODEL || ROUTES[routeFor(routerSettings().mode, at)];
+  return effort ? `${baseModel(model)}#${effort}` : withVariant(model);
+}
+
+// ── what a builder would cost on the DeepSeek API ──
+//
+// OpenCode Go is a subscription, so its runs report $0. To compare routes the
+// planner sees the API-equivalent price too. USD per million tokens for
+// DeepSeek V4.1 Flash, from api-docs.deepseek.com/quick_start/pricing (read
+// 2026-12-08), off-peak rates; peak hours cost 2x. Reasoning tokens are billed
+// as output. `input` is the cache-miss input.
+export const BUILDER_PRICES = { input: 0.15, output: 0.60, cacheRead: 0.003, cacheWrite: 0 };
+
+export function apiCost(tokens = {}) {
+  const p = BUILDER_PRICES;
+  const out = (tokens.output || 0) + (tokens.reasoning || 0);
+  return ((tokens.input || 0) * p.input + out * p.output + (tokens.cacheRead || 0) * p.cacheRead
+    + (tokens.cacheWrite || 0) * p.cacheWrite) / 1e6;
+}
+
+const anyTokens = (t = {}) => Object.values(t).some((n) => n > 0);
+
+// "$0.0123", or for a $0 run that used tokens (a subscription route)
+// "$0.0000 (Go plan; ≈$0.0213 at API prices)". `ev` is events() output or
+// any { cost, tokens }; `route` names the label.
+export function costText(ev, route = "go") {
+  const reported = `$${(ev.cost || 0).toFixed(4)}`;
+  if (ev.cost > 0 || !anyTokens(ev.tokens)) return reported;
+  const label = route === "deepseek" ? "reported $0" : "Go plan";
+  return `${reported} (${label}; ≈$${apiCost(ev.tokens).toFixed(4)} at API prices)`;
+}
+
+// What the dashboard shows: the mode, the route a run started now would get,
+// and when auto mode switches next.
+export function routerState(at = Date.now()) {
+  const { mode } = routerSettings();
+  const pinned = process.env.FOREMAN_MODEL || null;
+  return {
+    mode,
+    route: pinned ? routeOfModel(pinned) : routeFor(mode, at),
+    model: builderModel(at),
+    pinnedByEnv: Boolean(pinned),
+    peakNow: isDeepseekPeak(at),
+    nextSwitchAt: mode === "auto" && !pinned ? nextPeakChange(at) : null,
+  };
+}
+
+// Kept for readers that want one name: the model a run would start with now.
+export const MODEL = builderModel();
 // No limit unless FOREMAN_MAX_PARALLEL is set to a positive number.
 export const MAX_PARALLEL = Number(process.env.FOREMAN_MAX_PARALLEL) > 0 ? Number(process.env.FOREMAN_MAX_PARALLEL) : Infinity;
 // The context window a builder gets. DeepSeek V4.1 Flash on OpenCode Go has a
@@ -70,7 +214,9 @@ export function inbox(task, kind, data) {
   writeJSON(path.join(INBOX, `${id}.json`), { id, task, kind, t: now(), ...data });
 }
 
-export const taskDir = (id) => path.join(TASKS, id);
+// Critic ids start with "crit_" (review.CRITIC_PREFIX; a literal here because
+// core.js and review.js import each other).
+export const taskDir = (id) => path.join(String(id).startsWith("crit_") ? CRITICS : TASKS, id);
 export const meta = (id) => readJSON(path.join(taskDir(id), "meta.json"));
 export const setMeta = (id, patch) => { const m = { ...meta(id), ...patch }; writeJSON(path.join(taskDir(id), "meta.json"), m); return m; };
 export const allTasks = () => fs.readdirSync(TASKS).map(meta).filter(Boolean);
@@ -78,16 +224,48 @@ export const allTasks = () => fs.readdirSync(TASKS).map(meta).filter(Boolean);
 export function git(cwd, ...args) {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 << 20 }).trim();
 }
-// The main checkout of the repo that holds `dir`, also when `dir` is inside a
-// foreman worktree. Throws a plain message when there is no usable repo.
+// The project root for `dir`: the top level of the checkout that holds it.
+// A linked worktree (`git worktree add`, e.g. <repo>/.claude/worktrees/x) is
+// its own project: builders branch from its HEAD and merges land on its branch.
+// Taking the parent of --git-common-dir mapped such a worktree to the main
+// checkout, so a planner's work landed on the wrong branch. Only a foreman
+// builder worktree (<project>/.foreman/wt/<id>) maps back to its project.
+// Throws a plain message when there is no usable repo.
 export function repoRoot(dir) {
-  let common;
-  try { common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir"); }
+  let root;
+  try { root = git(dir, "rev-parse", "--show-toplevel"); }
   catch { throw new Error(`Not a git repository: ${dir}. Run \`git init\` and make a first commit, then try again.`); }
-  const root = path.basename(common) === ".git" ? path.dirname(common) : git(dir, "rev-parse", "--show-toplevel");
+  const marker = `${path.sep}.foreman${path.sep}wt${path.sep}`;
+  const at = root.indexOf(marker);
+  if (at > 0) root = root.slice(0, at);
   try { git(root, "rev-parse", "--verify", "-q", "HEAD"); }
   catch { throw new Error(`The repository at ${root} has no commits yet. Make a first commit (for example .gitignore), then try again.`); }
   return root;
+}
+
+// The branch checked out at `cwd`, or null on a detached HEAD.
+export function currentBranch(cwd) {
+  try { return git(cwd, "symbolic-ref", "-q", "--short", "HEAD") || null; } catch { return null; }
+}
+
+// Why a task's work cannot be merged into the checkout at its project path, or
+// null when it can. The merge goes to the branch checked out there; foreman
+// refuses when that target is not clear instead of guessing.
+export function mergeTargetProblem(m) {
+  const head = currentBranch(m.project);
+  if (!head) return `the checkout at ${m.project} is on a detached HEAD, so there is no branch to merge into. Check out the branch the work belongs on, then merge again.`;
+  if (m.target && head !== m.target) return `the task started from branch ${m.target}, but the checkout at ${m.project} is now on ${head}. Check out ${m.target} there, or reply to the builder to rebase, then merge again.`;
+  if (m.base) {
+    try { git(m.project, "merge-base", "--is-ancestor", m.base, "HEAD"); }
+    catch { return `${head} at ${m.project} no longer contains the task's base commit ${m.base.slice(0, 8)} (the branch was reset or rewritten). Reply to the builder to rebase on ${head}, or merge by hand.`; }
+  }
+  return null;
+}
+
+// True while the process `pid` exists (signal 0 only checks).
+export function pidAlive(pid) {
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
 }
 export const projectKey = (p) => crypto.createHash("sha1").update(p).digest("hex").slice(0, 12);
 export const clip = (s, n = 4000) => (s.length > n ? s.slice(0, n / 2) + `\n…[${s.length - n} chars cut]…\n` + s.slice(-n / 2) : s);
@@ -106,14 +284,22 @@ export const clip = (s, n = 4000) => (s.length > n ? s.slice(0, n / 2) + `\n…[
 export const BUILDER_CONFIG = "opencode.json";
 
 // The config that lowers the model's window. Only the limit is set, so every
-// other setting still comes from the user's own config.
+// other setting still comes from the user's own config. It covers both routes
+// (and FOREMAN_MODEL when set), so the file stays the same when a task's next
+// run takes the other route.
 export function builderConfigText(limit = BUILDER_CONTEXT) {
-  const slash = MODEL.indexOf("/");
-  const provider = slash > 0 ? MODEL.slice(0, slash) : "opencode";
-  const model = slash > 0 ? MODEL.slice(slash + 1) : MODEL;
-  return (
-    JSON.stringify({ providers: { [provider]: { models: { [model]: { limit: { context: limit } } } } } }, null, 2) + "\n"
-  );
+  const providers = {};
+  const models = [ROUTES.go, ROUTES.deepseek];
+  const pinned = process.env.FOREMAN_MODEL ? baseModel(process.env.FOREMAN_MODEL) : null;
+  if (pinned && !models.includes(pinned)) models.push(pinned);
+  for (const full of models) {
+    const slash = full.indexOf("/");
+    const provider = slash > 0 ? full.slice(0, slash) : "opencode";
+    const model = slash > 0 ? full.slice(slash + 1) : full;
+    providers[provider] ??= { models: {} };
+    providers[provider].models[model] = { limit: { context: limit } };
+  }
+  return JSON.stringify({ providers }, null, 2) + "\n";
 }
 
 // True when `name` is in this checkout's exclude file (the per-worktree one).
@@ -131,12 +317,34 @@ function excludePath(cwd) {
   return path.isAbsolute(file) ? file : path.join(cwd, file);
 }
 
-export function ignoreBuilderConfig(cwd) {
-  if (excludedFromCommit(cwd)) return true;
+// Add one line to the exclude file git uses for `cwd`, unless it is there.
+// `info/exclude` lives in the common git dir, so it covers the main checkout
+// and every linked worktree of the repo alike.
+export function addExclude(cwd, line) {
+  if (excludedFromCommit(cwd, line)) return true;
   const file = excludePath(cwd);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-  fs.appendFileSync(file, `${text && !text.endsWith("\n") ? "\n" : ""}${BUILDER_CONFIG}\n`);
+  fs.appendFileSync(file, `${text && !text.endsWith("\n") ? "\n" : ""}${line}\n`);
+  return true;
+}
+
+export const ignoreBuilderConfig = (cwd) => addExclude(cwd, BUILDER_CONFIG);
+
+// A builder worktree has no node_modules of its own: without it a builder
+// cannot run tests and goes searching the disk. Link the project's copy in.
+// `/node_modules` (no trailing slash) is excluded because `node_modules/` in a
+// .gitignore matches only directories, not a symlink, and the link must never
+// reach a commit.
+export function linkNodeModules(project, cwd) {
+  const src = path.join(project, "node_modules");
+  const dst = path.join(cwd, "node_modules");
+  if (!fs.existsSync(src)) return false;
+  let own = null; // our link from an earlier start counts as linked
+  try { own = fs.readlinkSync(dst) === src; } catch (e) { if (e.code !== "ENOENT") return false; }
+  if (own === false) return false;
+  if (own === null) fs.symlinkSync(src, dst, "dir");
+  addExclude(cwd, "/node_modules");
   return true;
 }
 
@@ -174,8 +382,17 @@ export function applyBuilderContextCap(m) {
 export function runBuilder(id, message) {
   const m = meta(id);
   const dir = taskDir(id);
+  const model = builderModel(Date.now(), m.effort);
+  const route = routeOfModel(model);
+  // A worktree from before the router holds the one-provider file; it is
+  // foreman's own, so it is rewritten rather than left uncapped.
+  const cfg = m.cwd ? path.join(m.cwd, BUILDER_CONFIG) : null;
+  if (cfg && m.mode === "build" && fs.existsSync(cfg) && excludedFromCommit(m.cwd) && isOldBuilderConfig(fs.readFileSync(cfg, "utf8"))) {
+    fs.rmSync(cfg, { force: true });
+  }
   applyBuilderContextCap(m);
-  const args = ["run", "--format", "json", "--thinking", "--auto", "-m", MODEL, "--agent", m.agent,
+  if (m.model !== model) log("FOREMAN", id, "route", `builder runs on ${route ?? model}${route ? ` (${model})` : ""}`);
+  const args = ["run", "--format", "json", "--thinking", "--auto", "-m", model, "--agent", m.agent,
     "--session", m.session, "--title", `foreman ${id}: ${m.title}`, message];
   try { ensureService(); } catch { /* a builder can still try; it reports the failure itself */ }
   const out = fs.openSync(path.join(dir, "events.jsonl"), "a");
@@ -185,7 +402,17 @@ export function runBuilder(id, message) {
     env: { ...process.env, FOREMAN_EXIT: path.join(dir, "exit") },
   });
   child.unref();
-  setMeta(id, { state: "running", pid: child.pid, exitReported: false, runStarted: now(), stallReported: null });
+  const runs = [...(m.routes ?? []), { at: now(), model, route }];
+  setMeta(id, { state: "running", pid: child.pid, exitReported: false, runStarted: now(), stallReported: null, model, route, routes: runs });
+}
+
+// The single-provider file foreman wrote before the router existed.
+function isOldBuilderConfig(text) {
+  try {
+    const providers = JSON.parse(text)?.providers;
+    const names = Object.keys(providers ?? {});
+    return names.length === 1 && names[0] === "opencode-go" && text !== builderConfigText();
+  } catch { return false; }
 }
 
 // ── talking to the OpenCode service directly ──
@@ -202,6 +429,13 @@ export function steer(session, text) {
 }
 // Kill processes whose working folder is inside `dir` (background jobs a
 // builder left running, like `caffeinate &` or a dev server).
+// A scout runs in the user's own project checkout, so "every process whose cwd
+// is in that folder" includes the user's dev servers and shells: only build
+// worktrees (owned by the builder alone) are swept for leftovers.
+export function killTaskOrphans(m) {
+  return m && m.mode === "build" ? killOrphans(m.cwd) : [];
+}
+
 export function killOrphans(dir) {
   if (!dir) return [];
   let out = "";
@@ -221,18 +455,87 @@ export function killOrphans(dir) {
 const exitFile = (id) => path.join(taskDir(id), "exit");
 // Stop a builder for real: interrupt the session in the service, kill our
 // client process group and leftover background jobs, then record the exit.
-export async function stopTask(id, why = "stopped") {
+export async function stopTask(id, why = "stopped", graceMs = 3000) {
   const m = meta(id); if (!m) return "unknown task";
   if (m.state !== "running") return `${id} is ${m.state}, not running`;
   const interrupted = interruptSession(m.session);
   if (m.pid) { try { process.kill(-m.pid, "SIGTERM"); } catch {} }
-  for (let i = 0; i < 10 && !fs.existsSync(exitFile(id)); i++) await sleep(300);
-  if (m.pid) { try { process.kill(-m.pid, "SIGKILL"); } catch {} }
-  const orphans = killOrphans(m.cwd);
-  if (!fs.existsSync(exitFile(id))) fs.writeFileSync(exitFile(id), why);
-  setMeta(id, { stopReason: why });
-  log("OPUS", id, "stopped", `${why}${orphans.length ? ` (killed ${orphans.length} leftover process${orphans.length > 1 ? "es" : ""})` : ""}`);
+  for (let i = 0; i < graceMs / 300 && !fs.existsSync(exitFile(id)); i++) await sleep(300);
+  const orphans = finishStop(m, why);
+  const after = meta(id);
+  if (after.state === "running" && !after.exitReported) { settleExit(after); scheduleQueue(); }
   return `Stopped ${id}${interrupted ? " (session interrupted)" : ""}${orphans.length ? `, killed ${orphans.length} leftover background process(es)` : ""}. Its work so far is kept; reply() continues it.`;
+}
+
+// The second half of a stop, after the grace period: kill what is left and
+// record the exit. Synchronous so a sweep can use it (the scout time limit).
+function finishStop(m, why) {
+  if (m.pid) { try { process.kill(-m.pid, "SIGKILL"); } catch {} }
+  const orphans = killTaskOrphans(m);
+  if (!fs.existsSync(exitFile(m.id))) fs.writeFileSync(exitFile(m.id), why);
+  setMeta(m.id, { stopReason: why });
+  log("OPUS", m.id, "stopped", `${why}${orphans.length ? ` (killed ${orphans.length} leftover process${orphans.length > 1 ? "es" : ""})` : ""}`);
+  return orphans;
+}
+
+// ── time budgets (max_minutes) ──
+//
+// A scout that runs past its limit is stopped and its last words become its
+// result: a scout only reads, so partial findings are worth more than waiting.
+// A build task is never killed for time (it may be mid-edit); the planner gets
+// one STALLED-style event instead. Checked by sweepExits, so wait_any and
+// status enforce it without a separate process.
+export const SCOUT_MAX_MINUTES = 10;
+
+function overBudget(m) {
+  const limit = Number(m.max_minutes);
+  if (!(limit > 0)) return false;
+  const since = Date.parse(m.mode === "build" ? m.started || m.runStarted : m.runStarted || m.started);
+  if (!since || Date.now() - since < limit * 60_000) return false;
+  // A visual-review critic past its limit is stopped and counts as a failed
+  // critic run (review.settleCritic retries once, then tells the planner).
+  if (m.mode === "critic") {
+    interruptSession(m.session);
+    if (m.pid) { try { process.kill(-m.pid, "SIGTERM"); } catch {} }
+    finishStop(m, `time limit (${limit} min)`);
+    settleExit(meta(m.id));
+    return true;
+  }
+  // A scout waiting on the architect is not slow; its clock waits too.
+  if (m.mode === "scout" && hasOpenQuestion(m.id)) return false;
+  if (m.mode === "scout") { timeLimitScout(m, limit); return true; }
+  if (!m.budgetReported) {
+    setMeta(m.id, { budgetReported: now() });
+    const ev = events(m.id);
+    const mins = Math.round((Date.now() - since) / 60000);
+    inbox(m.id, "stalled", { text: `Over its ${limit}-minute budget (running ${mins} min). It keeps running. Last steps:\n${ev.lines.slice(-4).join("\n") || "(none)"}\n→ keep waiting, note("${m.id}", ...) to narrow it, or stop("${m.id}").` });
+    log("FOREMAN", m.id, "budget", `over its ${limit}-minute budget`);
+  }
+  return false;
+}
+
+function hasOpenQuestion(id) {
+  const qd = path.join(taskDir(id), "questions");
+  let files = [];
+  try { files = fs.readdirSync(qd).filter((f) => f.endsWith(".json")); } catch { return false; }
+  return files.some((f) => !fs.existsSync(path.join(taskDir(id), "answers", f)));
+}
+
+function timeLimitScout(m, limit) {
+  const why = `time limit (${limit} min)`;
+  interruptSession(m.session);
+  if (m.pid) { try { process.kill(-m.pid, "SIGTERM"); } catch {} }
+  finishStop(m, why);
+  const last = events(m.id).lastText.trim();
+  const summary = `TIME LIMIT (${limit} min): partial findings — ${last || "(the scout wrote no text before the limit)"}`;
+  const risks = `Stopped by foreman after ${limit} minutes; the findings may be incomplete. reply() continues it with a fresh limit.`;
+  writeJSON(path.join(taskDir(m.id), "done.json"), { summary, risks, artifacts: [], t: now(), timeLimit: true });
+  // Finish it here, so the next sweep does not treat the exit as a crash or
+  // restart it for queued notes.
+  setMeta(m.id, { state: "done", exitReported: true, exitCode: why, progress: `stopped at ${limit}-min limit` });
+  inbox(m.id, "done", { summary, risks, artifacts: [], defaults: m.defaults || [] });
+  log(m.id, "OPUS", "done", summary.slice(0, 2000));
+  releaseClaims(m.id);
 }
 
 // ── notes and queued replies ──
@@ -292,17 +595,75 @@ export const writePlan = (project, plan) => writeJSON(planFile(project), { ...pl
 
 // ── task creation, queue and start ──
 const BUILD_STATES_ACTIVE = ["running", "starting"];
-export const runningBuilds = () => allTasks().filter((t) => BUILD_STATES_ACTIVE.includes(t.state) && t.mode === "build").length;
+// FOREMAN_PARALLEL_SCOPE=project counts only the task's own project against
+// MAX_PARALLEL (the benchmark uses it so other projects cannot take its slots).
+export const runningBuilds = (project = null) => allTasks().filter((t) =>
+  BUILD_STATES_ACTIVE.includes(t.state) && t.mode === "build" && (!project || t.project === project)).length;
 
-export function createTask({ title, spec, files = [], test_cmd, mode = "build", project, depends_on = [], plan_step }) {
+// `effort` (low|high|max) picks the builder's reasoning variant; null means
+// BUILDER_VARIANT. `max_minutes` is the time budget: scouts get 10 by default
+// and are stopped at it, build tasks have none unless given (never killed).
+// Task kinds. ui build tasks get the visual review loop (src/review.js) by
+// default and any build task can ask for it with visual_review: true; render
+// tasks attach screenshots only. ui and render get a default skill; every kind
+// gets its checklist (unknown ones, such as interface, get "other"). interface
+// is a quick task that writes the shared types and signatures others build
+// against; its effort defaults to low.
+export const TASK_KINDS = ["interface", "ui", "render", "logic", "wiring", "other"];
+export const KIND_EFFORT = { interface: "low" };
+export const KIND_SKILLS = { ui: "ui-guidance", render: "canvas-rendering" };
+export const DEFAULT_REVIEW_STATES = ["main screen"];
+
+// The kind fields of a new task, with defaults filled in.
+export function kindFields({ kind = "other", skills = [], review_states = [], visual_review, mode = "build" } = {}) {
+  const k = kind || "other";
+  if (!TASK_KINDS.includes(k)) throw new Error(`kind must be one of ${TASK_KINDS.join(", ")}`);
+  const list = [...new Set((skills || []).map((s) => String(s).trim()).filter(Boolean))];
+  if (KIND_SKILLS[k] && !list.includes(KIND_SKILLS[k])) list.push(KIND_SKILLS[k]);
+  const visual = mode === "build" && (visual_review === true || (visual_review !== false && RV.VISUAL_KINDS.includes(k)));
+  const shots = visual || (mode === "build" && RV.SHOT_KINDS.includes(k));
+  const states = (review_states || []).map((s) => String(s).trim()).filter(Boolean);
+  return { kind: k, skills: list, visual_review: visual,
+    review_states: shots ? (states.length ? [...new Set(states)] : [...DEFAULT_REVIEW_STATES]) : states };
+}
+
+export function createTask({ title, spec, files = [], test_cmd, mode = "build", project, depends_on = [], plan_step, effort = null, max_minutes = null,
+  kind = "other", skills = [], review_states = [], visual_review }) {
+  if (effort && !BUILDER_EFFORTS.includes(effort)) throw new Error(`effort must be one of ${BUILDER_EFFORTS.join(", ")}`);
+  const kinds = kindFields({ kind, skills, review_states, visual_review, mode });
   const id = `t${Date.now().toString(36)}${crypto.randomBytes(1).toString("hex")}`;
   const dir = taskDir(id); fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "spec.md"), spec);
+  const budget = Number(max_minutes) > 0 ? Number(max_minutes) : mode === "scout" ? SCOUT_MAX_MINUTES : null;
   writeJSON(path.join(dir, "meta.json"), { id, title, mode, files, test_cmd, project, depends_on, plan_step: plan_step || null,
+    effort: effort || KIND_EFFORT[kinds.kind] || null, max_minutes: budget, ...kinds, review: null,
     session: "ses_foreman" + crypto.randomBytes(6).toString("hex"), agent: mode === "scout" ? "scout" : "builder",
     created: now(), state: "queued", cwd: project, branch: null, base: null });
-  log("OPUS", id, "spec", `${title}\n${spec}`, { mode, files, depends_on });
+  log("OPUS", id, "spec", `${title}\n${spec}`, { mode, files, depends_on, kind: kinds.kind });
   return id;
+}
+
+// ── wiring guard ──
+// A task that assembles the app (kind wiring or ui, or any visual_review task)
+// must not wait for component builds (logic, render, ui) to be merged: it
+// should be built in parallel against the shared interfaces. The first real
+// run lost its whole time cap because the wiring task waited for a renderer.
+export const ASSEMBLER_KINDS = ["wiring", "ui"];
+export const COMPONENT_KINDS = ["logic", "render", "ui"];
+const isAssembler = (t) => (t.mode || "build") === "build" && (ASSEMBLER_KINDS.includes(t.kind || "other") || t.visual_review === true);
+const isComponent = (d) => (d.mode || "build") === "build" && COMPONENT_KINDS.includes(d.kind || "other");
+
+// The refusal for task `t` (fields as given to delegate: title, kind, mode,
+// visual_review, needs_merged) whose dependencies are `deps` (objects with
+// title, kind, mode: existing task metas or other tasks of the same batch), or
+// "" when it may be created.
+export function wiringGuard(t, deps = []) {
+  if (t.needs_merged === true || !isAssembler(t)) return "";
+  const waits = deps.filter((d) => d && isComponent(d));
+  if (!waits.length) return "";
+  const titles = waits.map((d) => `"${d.title}"`);
+  const list = titles.length > 1 ? `${titles.slice(0, -1).join(", ")} and ${titles.at(-1)}` : titles[0];
+  return `"${t.title}" waits for ${list} to be merged, so it cannot start until they finish. Build it in parallel against the shared interfaces instead: depend only on the interface task (kind "interface"), and let it import the modules by their agreed signatures. If it truly needs their merged code, set needs_merged: true.`;
 }
 
 // Why a queued task cannot start yet, or null if it can.
@@ -312,7 +673,8 @@ export function blockedBy(m) {
     if (!dm) return `unknown dependency ${d}`;
     if (dm.mode === "build" ? dm.state !== "merged" : !["done", "merged"].includes(dm.state)) return `waiting for ${d} (${dm.title}) to be ${dm.mode === "build" ? "merged" : "done"}`;
   }
-  if (m.mode === "build" && runningBuilds() >= MAX_PARALLEL) return `all ${MAX_PARALLEL} builder slots busy`;
+  const scope = process.env.FOREMAN_PARALLEL_SCOPE === "project" ? m.project : null;
+  if (m.mode === "build" && runningBuilds(scope) >= MAX_PARALLEL) return `all ${MAX_PARALLEL} builder slots busy`;
   if (m.mode === "build" && m.files?.length) {
     const c = claimCheck(m.project, m.id, m.files);
     if (c.length) return `files busy: ${c.join(", ")}`;
@@ -320,30 +682,118 @@ export function blockedBy(m) {
   return null;
 }
 
+// Start a queued task's builder. Safe to run twice: two planner processes can
+// both run scheduleQueue on the same queued task, and a retry can follow a
+// start that got halfway. A live builder is never started a second time, and
+// a branch or worktree an earlier attempt made for this task is reused (a
+// second `worktree add -b` failed with "branch already exists" and marked a
+// task stopped while its builder ran). Returns "started", "running" (a builder
+// for it is already alive) or "busy" (another process is starting it now).
 export function startTask(id) {
-  const m = meta(id); const proj = m.project;
-  let cwd = proj, branch = null; const base = git(proj, "rev-parse", "HEAD");
-  if (m.mode === "build") {
-    const common = git(proj, "rev-parse", "--git-common-dir");
-    const ex = path.join(path.isAbsolute(common) ? common : path.join(proj, common), "info", "exclude");
-    fs.mkdirSync(path.dirname(ex), { recursive: true });
-    if (!(fs.existsSync(ex) && fs.readFileSync(ex, "utf8").includes(".foreman/"))) fs.appendFileSync(ex, "\n.foreman/\n");
-    branch = `foreman/${id}`; cwd = path.join(proj, ".foreman", "wt", id);
-    git(proj, "worktree", "add", "-q", "-b", branch, cwd, base);
-    if (m.files?.length) claim(id, m.files);
+  if (builderAlive(meta(id))) return markRunning(id);
+  const lock = path.join(taskDir(id), "start.lock");
+  if (!takeLock(lock)) return "busy";
+  try {
+    const m = meta(id);
+    if (builderAlive(m)) return markRunning(id);
+    launch(m);
+    return "started";
+  } finally { fs.rmSync(lock, { force: true }); }
+}
+
+// A builder process for this task exists and has not written its exit file.
+const builderAlive = (m) => Boolean(m && pidAlive(m.pid) && !fs.existsSync(exitFile(m.id)));
+function markRunning(id) {
+  if (meta(id).state !== "running") setMeta(id, { state: "running", waiting: null });
+  return "running";
+}
+
+// An exclusive lock file; one left behind by a crashed process expires after
+// a minute.
+export function takeLock(file) {
+  try { fs.closeSync(fs.openSync(file, "wx")); return true; } catch { /* held */ }
+  let age = 0;
+  try { age = Date.now() - fs.statSync(file).mtimeMs; } catch { return takeLock(file); }
+  if (age < 60_000) return false;
+  fs.rmSync(file, { force: true });
+  try { fs.closeSync(fs.openSync(file, "wx")); return true; } catch { return false; }
+}
+
+const branchExists = (cwd, branch) => { try { git(cwd, "rev-parse", "--verify", "-q", `refs/heads/${branch}`); return true; } catch { return false; } };
+
+// Make the task's worktree at `cwd` on `branch`, branched from the project
+// checkout's HEAD, or reuse what an earlier attempt left. Returns the base.
+function prepareWorktree(proj, branch, cwd, base) {
+  if (branchExists(proj, branch)) {
+    const reuse = fs.existsSync(path.join(cwd, ".git")) && currentBranch(cwd) === branch;
+    if (!reuse) { git(proj, "worktree", "prune"); git(proj, "worktree", "add", "-q", cwd, branch); }
+    return base || git(proj, "merge-base", "HEAD", branch);
   }
-  setMeta(id, { cwd, branch, base, started: now() });
+  const head = git(proj, "rev-parse", "HEAD");
+  git(proj, "worktree", "add", "-q", "-b", branch, cwd, head);
+  return head;
+}
+
+function launch(m) {
+  const id = m.id; const proj = m.project;
+  let cwd = proj, branch = null, base, target = null, linkedNodeModules = false;
+  if (m.mode === "build") {
+    // info/exclude is shared by every checkout of the repo, so this also keeps
+    // .foreman/ out of git when the project is a linked worktree.
+    addExclude(proj, ".foreman/");
+    branch = `foreman/${id}`; cwd = path.join(proj, ".foreman", "wt", id);
+    base = prepareWorktree(proj, branch, cwd, m.base);
+    linkedNodeModules = linkNodeModules(proj, cwd) || Boolean(m.linkedNodeModules);
+    target = m.target || currentBranch(proj);
+    if (m.files?.length) claim(id, m.files);
+  } else base = git(proj, "rev-parse", "HEAD");
+  setMeta(id, { cwd, branch, base, target, linkedNodeModules, started: now() });
   advancePlan(m.project, m.plan_step, "start");
   const msg = [
     `FOREMAN TASK ${id}: ${m.title}`,
     `Your task_id is "${id}". Pass it to every foreman tool call.`,
     m.mode === "build" ? `Files you own: ${m.files.join(", ") || "(none listed; ask before big changes)"}` : "This is a READ-ONLY scout task. Do not edit anything.",
     m.test_cmd ? `Acceptance test command: ${m.test_cmd}` : "",
+    rulesBlock(m.project),
+    ...kindBlocks(m),
     "", "SPEC:", fs.readFileSync(path.join(taskDir(id), "spec.md"), "utf8"), "",
     "When finished, call the foreman `done` tool. Ask the architect (ask_architect) about anything the rules say you must not decide alone.",
   ].join("\n");
+  if (RV.needsShots(m)) { try { fs.mkdirSync(path.join(cwd, RV.SHOTS_DIR), { recursive: true }); } catch {} }
   log("OPUS", id, "start", `${m.title} started${m.depends_on?.length ? ` (after ${m.depends_on.join(", ")})` : ""}`);
   runBuilder(id, msg);
+}
+
+// The parts of a first message that depend on the task's kind, after the
+// project rules: the skills to load, the kind's checklist (build tasks), and
+// for visual-review tasks the screenshots the reviewer needs.
+export function kindBlocks(m) {
+  const out = [];
+  if (m.skills?.length) out.push(`Load these skills first with your skill tool: ${m.skills.join(", ")}`);
+  if (m.mode !== "build") return out;
+  const list = checklistBlock(m.project, m.kind || "other");
+  if (list) out.push("", list.trimEnd());
+  if (RV.needsShots(m)) {
+    const states = m.review_states || [];
+    out.push("", "## Screenshots required",
+      RV.isVisual(m)
+        ? `This is a visual task (kind ${m.kind}). A reviewer looks at your screenshots before the architect sees your work; without them your done is sent back.`
+        : `This is a visual task (kind ${m.kind}). The architect looks at your screenshots when it reviews your work; no automatic reviewer runs.`,
+      "Take one PNG screenshot of each of these states, saved in your worktree under the given name:",
+      ...states.map((s) => `- ${s} → ${RV.SHOTS_DIR}/${RV.slugify(s)}.png`),
+      `${RV.SHOTS_DIR}/ is git-excluded, so these files are never committed (this replaces the /tmp rule for screenshots). File names must match the state slugs above.`,
+      "Playwright is available in web projects. A short script is enough, for example /tmp/foreman-shots.mjs:",
+      "  import { chromium } from \"playwright\";",
+      "  const browser = await chromium.launch(); const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });",
+      "  await page.goto(\"http://localhost:<your port>/\"); // or \"file://\" + the absolute path of index.html",
+      `  // drive the app into each state (page.click, page.keyboard.press, page.evaluate), then:`,
+      `  await page.screenshot({ path: "${RV.SHOTS_DIR}/${RV.slugify(states[0] || "main screen")}.png" });`,
+      "  await browser.close();",
+      "Run it with `timeout 120 node /tmp/foreman-shots.mjs` from your worktree, and stop any server you started.",
+      "Open each screenshot with your read tool and check it against the spec yourself.",
+      "Pass the screenshots as `artifacts` to done, one per state.");
+  }
+  return out;
 }
 
 // Start every queued task that can start. Returns ids started.
@@ -352,9 +802,13 @@ export function scheduleQueue() {
   for (const m of allTasks().filter((t) => t.state === "queued").sort((a, b) => a.created.localeCompare(b.created))) {
     const why = blockedBy(m);
     if (why) { if (m.waiting !== why) setMeta(m.id, { waiting: why }); continue; }
-    try { startTask(m.id); started.push(m.id); }
-    catch (e) { setMeta(m.id, { state: "failed", waiting: String(e.message).slice(0, 300) });
-      inbox(m.id, "stopped", { text: `Could not start: ${String(e.message).slice(0, 300)}` }); }
+    try { if (startTask(m.id) === "started") started.push(m.id); }
+    catch (e) {
+      // Never call a task failed while its builder runs.
+      if (builderAlive(meta(m.id))) { markRunning(m.id); log("FOREMAN", m.id, "start", `start error ignored, its builder is running: ${String(e.message).slice(0, 200)}`); continue; }
+      setMeta(m.id, { state: "failed", waiting: String(e.message).slice(0, 300) });
+      inbox(m.id, "stopped", { text: `Could not start: ${String(e.message).slice(0, 300)}` });
+    }
   }
   return started;
 }
@@ -397,27 +851,49 @@ function checkStall(m) {
 }
 
 export function sweepExits() {
-  for (const m of allTasks()) {
+  for (const m of [...allTasks(), ...RV.allCritics()]) {
     if (m.state !== "running" || m.exitReported) continue;
     const ef = path.join(taskDir(m.id), "exit");
-    if (!fs.existsSync(ef)) { checkStall(m); continue; }
-    const code = fs.readFileSync(ef, "utf8").trim();
+    if (!fs.existsSync(ef)) {
+      // A critic has its time limit instead of stall events.
+      if (!overBudget(m) && m.mode !== "critic") checkStall(m);
+      continue;
+    }
+    settleExit(m);
+  }
+  RV.recoverReviews();
+  scheduleQueue();
+}
+
+// One running task whose builder has exited: deliver queued notes, retry a
+// network failure, or record done/stopped. Any stopReason means someone
+// stopped it on purpose (stop, discard, a time limit, the end of a bench run),
+// so it is never restarted. stopTask calls this too, so a stop is settled at
+// once and does not wait for the next sweep: a planner's MCP server may be
+// gone by then (seen when a bench run ended).
+export function settleExit(m) {
+    if (m.mode === "critic") return RV.settleCritic(m);
+    const ef = path.join(taskDir(m.id), "exit");
+    const code = fs.existsSync(ef) ? fs.readFileSync(ef, "utf8").trim() : "";
     commitWorktree(m.id);
     // Follow-ups or notes that arrived while it ran: continue the same session.
-    const pending = takeNotes(m.id);
-    if (pending && m.stopReason !== "stopped") {
+    const pending = m.stopReason ? null : takeNotes(m.id);
+    if (pending) {
       fs.rmSync(path.join(taskDir(m.id), "done.json"), { force: true });
       log("OPUS", m.id, "reply", "delivering queued follow-up");
       runBuilder(m.id, `FOREMAN TASK ${m.id}\n${pending}\n\nCall \`done\` again when finished.`);
-      continue;
+      return;
     }
     const done = readJSON(path.join(taskDir(m.id), "done.json"));
-    if (!done && m.stopReason !== "stopped") {
+    // A visual task's done goes through the review loop first; it surfaces
+    // the planner's DONE event itself.
+    if (done && !m.stopReason && RV.reviewPending(m)) { RV.onBuilderDone(m.id); return; }
+    if (!done && !m.stopReason) {
       const why = retryReason(m);
       if (why) {
         setMeta(m.id, { autoRetries: (Number(m.autoRetries) || 0) + 1 });
         log("FOREMAN", m.id, "retry", why);
-        try { runBuilder(m.id, RETRY_MESSAGE); continue; }
+        try { runBuilder(m.id, RETRY_MESSAGE); return; }
         catch (e) { log("FOREMAN", m.id, "retry", `could not restart: ${String(e.message).slice(0, 300)}`); }
       }
     }
@@ -428,28 +904,44 @@ export function sweepExits() {
       if (!m.stopReason) inbox(m.id, "stopped", { text: `Builder process ended (exit ${code}) without calling done. Last text: ${ev.lastText.slice(0, 600)}` });
       log(m.id, "OPUS", "stopped", `exit ${code} without done`);
     }
-    killOrphans(m.cwd);
+    killTaskOrphans(m);
     releaseClaims(m.id);
-  }
-  scheduleQueue();
 }
 
+// Commit whatever the builder left uncommitted. Returns the short sha of the
+// commit foreman made, or null when there was nothing to commit. Commits made
+// here carry the author foreman@local, so result() can say which ones they are.
+export const FOREMAN_EMAIL = "foreman@local";
 export function commitWorktree(id) {
   const m = meta(id);
-  if (!m.branch) return;
+  if (!m?.branch) return null;
   try {
     git(m.cwd, "add", "-A");
-    git(m.cwd, "-c", "user.name=foreman", "-c", "user.email=foreman@local", "commit", "-q", "-m", `foreman ${id}: ${m.title}`);
-  } catch { /* nothing to commit */ }
+    // The node_modules link is excluded, but a project rule like !node_modules
+    // could still stage it; it must never reach a commit.
+    if (m.linkedNodeModules && isSymlink(path.join(m.cwd, "node_modules"))) git(m.cwd, "rm", "-q", "--cached", "--ignore-unmatch", "node_modules");
+    git(m.cwd, "-c", "user.name=foreman", "-c", `user.email=${FOREMAN_EMAIL}`, "commit", "-q", "-m", `foreman ${id}: ${m.title}`);
+    return git(m.cwd, "rev-parse", "--short", "HEAD");
+  } catch { return null; /* nothing to commit */ }
+}
+const isSymlink = (f) => { try { return fs.lstatSync(f).isSymbolicLink(); } catch { return false; } };
+
+// Short shas of the commits foreman made on the task's branch (in base..branch).
+export function foremanCommits(m) {
+  if (!m?.branch || !m.base) return [];
+  try { return git(m.project, "log", "--format=%h", `--author=${FOREMAN_EMAIL}`, `${m.base}..${m.branch}`).split("\n").filter(Boolean).reverse(); }
+  catch { return []; }
 }
 
-// File claims: one JSON map per project, path -> task id.
+// File claims: one JSON map per project, path -> task id. A task in visual
+// review keeps its files: the builder goes back to them after a REVISE.
+const CLAIM_HOLD_STATES = [...BUILD_STATES_ACTIVE, "reviewing"];
 const claimFile = (project) => path.join(CLAIMS, projectKey(project) + ".json");
 export function claimCheck(project, id, paths) {
   const map = readJSON(claimFile(project), {}); const conflicts = [];
   for (const p of paths) {
     const owner = map[p];
-    if (owner && owner !== id && BUILD_STATES_ACTIVE.includes(meta(owner)?.state)) conflicts.push(`${p} (${owner})`);
+    if (owner && owner !== id && CLAIM_HOLD_STATES.includes(meta(owner)?.state)) conflicts.push(`${p} (${owner})`);
   }
   return conflicts;
 }
@@ -458,7 +950,7 @@ export function claim(id, paths) {
   const map = readJSON(f, {}); const conflicts = [];
   for (const p of paths) {
     const owner = map[p];
-    if (owner && owner !== id && meta(owner)?.state === "running") conflicts.push(`${p} (owned by ${owner}: ${meta(owner).title})`);
+    if (owner && owner !== id && ["running", "reviewing"].includes(meta(owner)?.state)) conflicts.push(`${p} (owned by ${owner}: ${meta(owner).title})`);
   }
   if (conflicts.length) return conflicts;
   for (const p of paths) map[p] = id;

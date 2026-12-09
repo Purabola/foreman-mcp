@@ -13,6 +13,9 @@ import type {
   Project,
   OpusSessionInfo,
   ProjectKey,
+  RouterMode,
+  RouterState,
+  RulesState,
   Snapshot,
   TaskDetail,
   TaskDiff,
@@ -89,6 +92,14 @@ export function getActions(query: ActionQuery = {}): Promise<Action[]> {
   if (query.limit !== undefined) params.set("limit", String(query.limit));
   const suffix = params.toString();
   return request<Action[]>(`${BASE}/actions${suffix.length > 0 ? `?${suffix}` : ""}`);
+}
+
+export function getRouter(): Promise<RouterState> {
+  return request<RouterState>(`${BASE}/router`);
+}
+
+export function setRouterMode(mode: RouterMode): Promise<RouterState> {
+  return post<RouterState>(`${BASE}/router`, { mode });
 }
 
 export function getTask(id: string): Promise<TaskDetail> {
@@ -181,4 +192,12 @@ export function resolvePermission(
     `${BASE}/permissions/${encodeURIComponent(id)}`,
     message === undefined ? { allow } : { allow, message },
   );
+}
+
+export function getRules(project: ProjectKey): Promise<RulesState> {
+  return request<RulesState>(`${BASE}/projects/${encodeURIComponent(project)}/rules`);
+}
+
+export function setRules(project: ProjectKey, text: string): Promise<RulesState> {
+  return post<RulesState>(`${BASE}/projects/${encodeURIComponent(project)}/rules`, { text });
 }

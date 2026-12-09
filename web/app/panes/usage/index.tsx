@@ -31,8 +31,9 @@ import {
   formatTokens,
   formatUsd,
 } from "./format.ts";
-import { builderRows, builderTotals, defaultSortDir, sortBuilderRows } from "./table.ts";
+import { apiPriceNote, builderRows, builderTotals, defaultSortDir, sortBuilderRows } from "./table.ts";
 import type { BuilderRow, BuilderSortKey, SortDir } from "./table.ts";
+import { BuilderRouter } from "./BuilderRouter.tsx";
 import "./usage.css";
 
 const ZERO_TOKENS: Tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
@@ -51,6 +52,7 @@ const COLUMNS: readonly Column[] = [
   { key: "output", label: "output", numeric: true },
   { key: "cacheRead", label: "cache read", numeric: true },
   { key: "cost", label: "cost", numeric: true },
+  { key: "apiCost", label: "api cost ≈", numeric: true },
   { key: "avg", label: "avg gen tok/s", numeric: true },
   { key: "recent", label: "recent gen tok/s", numeric: true },
   { key: "modelTime", label: "elapsed", numeric: true },
@@ -301,6 +303,8 @@ export function UsagePane() {
 
   return (
     <div className="usage-pane" role="region" aria-label="Usage">
+      <BuilderRouter />
+
       <Panel title="OpenCode Go">
         {go === null ? (
           <p className="usage-muted">
@@ -436,6 +440,7 @@ export function UsagePane() {
               value={<span title={fullUsd(usage.builders.today.costUsd)}>
                 {formatUsd(usage.builders.today.costUsd)}
               </span>}
+              unit={apiTile(usage.builders.today.costUsd, usage.builders.today.apiCostUsd)}
               sub={tokenPair(usage.builders.today.tokens)}
             />
             <Stat
@@ -443,6 +448,7 @@ export function UsagePane() {
               value={<span title={fullUsd(usage.builders.month.costUsd)}>
                 {formatUsd(usage.builders.month.costUsd)}
               </span>}
+              unit={apiTile(usage.builders.month.costUsd, usage.builders.month.apiCostUsd)}
               sub={tokenPair(usage.builders.month.tokens)}
             />
             <Stat
@@ -493,6 +499,7 @@ export function UsagePane() {
               <col className="usage-col-num" />
               <col className="usage-col-cache" />
               <col className="usage-col-num" />
+              <col className="usage-col-api" />
               <col className="usage-col-rate" />
               <col className="usage-col-rate" />
               <col className="usage-col-time" />
@@ -557,6 +564,7 @@ export function UsagePane() {
                   <td className="is-num" title={fullUsd(totals.costUsd)}>
                     {formatUsd(totals.costUsd)}
                   </td>
+                  <ApiCostCell usd={totals.apiCostUsd} />
                   <td
                     className="is-num"
                     title={`${formatRate(totals.avgTokPerSec)} tok/s generation speed (excludes prompt reading, tool time and waits)`}
@@ -647,6 +655,28 @@ export function UsagePane() {
   );
 }
 
+/** "≈ $0.213": the tokens at DeepSeek API prices. The header names the unit. */
+function ApiCostCell({ usd }: { usd: number | null }) {
+  return (
+    <td
+      className="is-num usage-api-cost"
+      title={
+        usd === null
+          ? "no API-price estimate"
+          : `${fullUsd(usd)} at DeepSeek API prices (off-peak; peak hours cost 2x)`
+      }
+    >
+      {usd === null ? "-" : `≈ ${formatUsd(usd)}`}
+    </td>
+  );
+}
+
+/** The "≈ $X at API prices" tail of a cost tile, empty when the real cost covers it. */
+function apiTile(realUsd: number, apiUsd: number | undefined): string | undefined {
+  const note = apiPriceNote(realUsd, apiUsd);
+  return note === null ? undefined : `≈ ${formatUsd(note)} at API prices`;
+}
+
 function BuilderTableRow({ row }: { row: BuilderRow }) {
   const { builder } = row;
   return (
@@ -670,6 +700,7 @@ function BuilderTableRow({ row }: { row: BuilderRow }) {
       <td className="is-num" title={fullUsd(row.costUsd)}>
         {formatUsd(row.costUsd)}
       </td>
+      <ApiCostCell usd={row.apiCostUsd} />
       <td
         className="is-num"
         title={`${formatRate(

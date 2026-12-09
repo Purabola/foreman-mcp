@@ -338,6 +338,10 @@ test("usage counts each step on the day it finished, not the day the task was cr
     assert.equal(usage.today.tokens.output, 7, "only the step that finished today counts");
     assert.equal(usage.today.tokens.input, 5);
     assert.equal(Math.round(usage.today.costUsd * 100), 25);
+    // Today's step: 5 in, 7 out at 0.15 / 0.60 per MTok; the real cost field says 0.25.
+    near(usage.today.apiCostUsd, (5 * 0.15 + 7 * 0.6) / 1e6);
+    near(usage.byProject[C.projectKey(root)].apiCostUsd, (15 * 0.15 + 107 * 0.6) / 1e6);
+    assert.ok((usage.month.apiCostUsd ?? 0) >= (usage.today.apiCostUsd ?? 0));
     assert.equal(usage.byProject[C.projectKey(root)].tokens.output, 107, "byProject stays all-time");
     assert.ok(usage.month.tokens.output >= usage.today.tokens.output);
   } finally {
@@ -831,5 +835,70 @@ test("a running builder carries the service live status; a stopped one does not"
   } finally {
     liveStore.close();
     fs.rmSync(liveHome, { recursive: true, force: true });
+  }
+});
+
+function near(actual: number | undefined, expected: number): void {
+  assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-12, `expected ${expected}, got ${actual}`);
+}
+
+test("a Go-route builder reports cost 0 and an API-equivalent cost from its tokens", () => {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-api-"));
+  const dir = path.join(other, "tasks", "tgo");
+  fs.mkdirSync(dir, { recursive: true });
+  writeJson(path.join(dir, "meta.json"), {
+    id: "tgo",
+    title: "Task tgo",
+    mode: "build",
+    files: [],
+    project: root,
+    depends_on: [],
+    created: new Date().toISOString(),
+    state: "done",
+    cwd: root,
+    branch: null,
+    base: null,
+    route: "go",
+  });
+  const at = Date.now() - 1000;
+  fs.writeFileSync(
+    path.join(dir, "events.jsonl"),
+    [
+      { type: "step_start", timestamp: at - 1000, part: { id: "s1" } },
+      {
+        type: "step_finish",
+        timestamp: at,
+        // Reasoning is billed as output; cache reads at the cheap rate; cache writes are free.
+        part: { cost: 0, tokens: { input: 4000, output: 900, reasoning: 100, cache: { read: 80_000, write: 2000 } } },
+      },
+    ].map((line) => JSON.stringify(line)).join("\n") + "\n",
+  );
+  const tempStore = createStore({ home: other, watch: false });
+  try {
+    const snapshot = tempStore.snapshot();
+    const builder = snapshot.builders.find((entry) => entry.id === "tgo");
+    assert.ok(builder);
+    assert.equal(builder.costUsd, 0);
+    const expected = (4000 * 0.15 + (900 + 100) * 0.6 + 80_000 * 0.003) / 1e6;
+    near(builder.apiCostUsd, expected);
+    near(snapshot.usage.builders.today.apiCostUsd, expected);
+    assert.equal(snapshot.usage.builders.today.costUsd, 0);
+    assert.ok(expected > 0);
+  } finally {
+    tempStore.close();
+    fs.rmSync(other, { recursive: true, force: true });
+  }
+});
+
+test("an empty store has a zero API-equivalent cost, not a missing one", () => {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-api-empty-"));
+  const tempStore = createStore({ home: other, watch: false });
+  try {
+    const usage = tempStore.snapshot().usage.builders;
+    assert.equal(usage.today.apiCostUsd, 0);
+    assert.equal(usage.month.apiCostUsd, 0);
+  } finally {
+    tempStore.close();
+    fs.rmSync(other, { recursive: true, force: true });
   }
 });

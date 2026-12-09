@@ -50,7 +50,7 @@ describe("UsagePane builders table", () => {
     const cells = Array.from(totals?.querySelectorAll("th, td") ?? []).map(
       (cell) => cell.textContent,
     );
-    expect(cells).toEqual(["Totals", "491.2k", "75.8k", "2.54M", "$0.091", "48.5", "116.1", "4h 9m"]);
+    expect(cells).toEqual(["Totals", "491.2k", "75.8k", "2.54M", "$0.091", "-", "48.5", "116.1", "4h 9m"]);
   });
 
   it("adds every project when All projects is pressed", () => {
@@ -68,6 +68,48 @@ describe("UsagePane builders table", () => {
     expect(screen.getByText("7-day window")).toBeTruthy();
     expect(screen.getByText("42%")).toBeTruthy();
     expect(screen.getByText("31%")).toBeTruthy();
+  });
+});
+
+describe("UsagePane API-equivalent cost", () => {
+  function withApiCosts(): Snapshot {
+    const usage = sampleSnapshot.usage;
+    return {
+      ...sampleSnapshot,
+      builders: sampleSnapshot.builders.map((builder) => ({ ...builder, costUsd: 0, apiCostUsd: 0.2134 })),
+      usage: {
+        ...usage,
+        builders: {
+          ...usage.builders,
+          today: { ...usage.builders.today, costUsd: 0, apiCostUsd: 0.5 },
+          month: { ...usage.builders.month, costUsd: 0, apiCostUsd: 3.21 },
+        },
+      },
+    };
+  }
+
+  it("shows the estimate next to the real cost in the builder rows and totals", () => {
+    dispatch({ type: "snapshot", data: withApiCosts() });
+    const { container } = render(<UsagePane />);
+    expect(screen.getByRole("button", { name: "Sort by api cost ≈" })).toBeTruthy();
+    const cells = Array.from(container.querySelectorAll("table.usage-builders tbody tr:first-child td"));
+    expect(cells[6]?.textContent).toBe("$0");
+    expect(cells[7]?.textContent).toBe("≈ $0.213");
+    const totals = container.querySelectorAll("table.usage-builders tfoot td");
+    expect(totals[3]?.textContent).toBe("$0");
+    expect(totals[4]?.textContent).toBe("≈ $0.854");
+  });
+
+  it("adds '≈ $X at API prices' to the today and month cost tiles", () => {
+    dispatch({ type: "snapshot", data: withApiCosts() });
+    render(<UsagePane />);
+    expect(screen.getByText("≈ $0.500 at API prices")).toBeTruthy();
+    expect(screen.getByText("≈ $3.21 at API prices")).toBeTruthy();
+  });
+
+  it("adds nothing when the server sent no estimate", () => {
+    render(<UsagePane />);
+    expect(screen.queryByText(/at API prices/)).toBeNull();
   });
 });
 
@@ -92,7 +134,9 @@ describe("UsagePane OpenCode Go panel", () => {
     const headings = Array.from(container.querySelectorAll(".panel-title")).map(
       (title) => title.textContent,
     );
-    expect(headings[0]).toBe("OpenCode Go");
+    // The billing switch sits above the windows it spends from.
+    expect(headings[0]).toBe("Builder billing");
+    expect(headings[1]).toBe("OpenCode Go");
     expect(screen.getByText("5-hour rolling")).toBeTruthy();
     expect(screen.getByText("Weekly")).toBeTruthy();
     expect(screen.getByText("Monthly")).toBeTruthy();
@@ -180,7 +224,8 @@ describe("UsagePane OpenCode Go panel", () => {
     const headings = Array.from(container.querySelectorAll(".panel-title")).map(
       (title) => title.textContent,
     );
-    expect(headings.slice(0, 4)).toEqual([
+    expect(headings.slice(0, 5)).toEqual([
+      "Builder billing",
       "OpenCode Go",
       "Claude subscription",
       "Services",

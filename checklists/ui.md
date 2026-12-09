@@ -1,0 +1,12 @@
+- [ ] The controls are visible on screen while the user uses the feature (for a game: during play), not only in a menu or a start screen.
+- [ ] Every state change shows a message in words: what happened and why (for example "Point to Blue: the shuttle landed out"). The message stays on screen for at least 2 seconds, or until the user dismisses it.
+- [ ] The first run shows a short hint that tells the user how to start and what the main control is.
+- [ ] Every view has an empty state, a loading state and an error state. Each one says in words what is happening and what the user can do next.
+- [ ] Pause or help shows the full list of controls.
+- [ ] Normal text has a contrast ratio of at least 4.5:1 against what is behind it. Large text (24 px, or 19 px bold) and UI parts (buttons, icons, focus rings) have at least 3:1. Check text that sits on top of moving or busy content too, such as callouts over a game scene.
+- [ ] Colour is never the only signal. A state shown by colour also has a word, an icon, a shape or a position.
+- [ ] Every interactive element can be reached with the keyboard, and the element with focus has a visible focus ring.
+- [ ] Text does not overlap, overflow or get cut off at the target window size and at a narrow width (about 375 px), unless the spec names one fixed size.
+- [ ] The browser console shows zero errors after you go through every state.
+- [ ] You saved a screenshot of every review state that the spec names, as artifacts (files in the task's artifact folder, or the path the spec gives).
+- [ ] Your done summary lists each screenshot path and the state it shows.

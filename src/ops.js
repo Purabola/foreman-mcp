@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execSync } from "node:child_process";
 import * as C from "./core.js";
+import * as RV from "./review.js";
 
 export const need = (id) => { const m = C.meta(id); if (!m) throw new Error(`unknown task ${id}`); return m; };
 
@@ -16,11 +17,21 @@ function userDid(task, by, text) {
   if (by === "USER") C.inbox(task, "user_action", { text });
 }
 
+// The progress label ask_architect sets; it must not outlive the question.
+export const WAITING_LABEL = "waiting for architect: ";
+
+// Replace a stale "waiting for architect" label once a question is settled.
+export function clearWaiting(task, label = "answered: continuing") {
+  const m = C.meta(task);
+  if (m && String(m.progress || "").startsWith(WAITING_LABEL)) C.setMeta(task, { progress: label, progressAt: C.now() });
+}
+
 export async function answer({ task, questionId, text, by }) {
   need(task);
   const dir = path.join(C.taskDir(task), "answers");
   fs.mkdirSync(dir, { recursive: true });
   C.writeJSON(path.join(dir, `${questionId}.json`), { text, t: C.now(), by });
+  clearWaiting(task);
   C.log(by, task, "answer", text, { qid: questionId });
   userDid(task, by, `USER answered ${questionId}: ${text}`);
   return "Answer sent.";
@@ -34,6 +45,9 @@ export async function reply({ task, text, by }) {
     const hasDone = fs.existsSync(path.join(C.taskDir(task), "done.json"));
     for (let i = 0; hasDone && m.state === "running" && i < 20; i++) { await C.sleep(1000); C.sweepExits(); m = need(task); }
   }
+  // A reply during a visual review means the architect takes over: the
+  // critic stops and the builder gets this message instead.
+  if (m.state === "reviewing") { await RV.cancelReview(task, `${by} replied`); m = need(task); }
   C.log(by, task, "reply", text);
   userDid(task, by, `USER replied: ${text}`);
   if (m.state === "running") {
@@ -77,7 +91,12 @@ async function mergeOne(task_id, squash, by) {
   // done() arrives a few seconds before the OpenCode process exits.
   const hasDone = fs.existsSync(path.join(C.taskDir(task_id), "done.json"));
   for (let i = 0; m.state === "running" && hasDone && i < 60; i++) { await C.sleep(1000); C.sweepExits(); m = need(task_id); }
+  if (m.state === "reviewing") throw new Error(`${task_id} is in visual review (round ${m.review?.round || 1}/${RV.MAX_ROUNDS}); wait for its DONE, or reply() to take over`);
   if (["running", "queued", "starting"].includes(m.state)) throw new Error(`${task_id} is ${m.state}`);
+  // The merge goes into the branch checked out at the task's project path
+  // (a linked worktree is its own project), never a guess.
+  const problem = C.mergeTargetProblem(m);
+  if (problem) throw new Error(`${task_id}: not merged: ${problem}`);
   C.commitWorktree(task_id);
   try {
     if (squash) {
@@ -120,8 +139,9 @@ export async function merge({ taskIds, squash = false, testCmd, by }) {
 
 export async function discard({ task, by }) {
   const m = need(task);
+  if (m.state === "reviewing") await RV.cancelReview(task, "discarded", "stopped");
   if (m.state === "running") await C.stopTask(task, "discarded");
-  else C.killOrphans(m.cwd);
+  else C.killTaskOrphans(m);
   if (m.mode === "build" && m.branch) cleanup(m);
   C.releaseClaims(task); C.setMeta(task, { state: "discarded" }); C.log(by, task, "discarded", m.title);
   userDid(task, by, `USER discarded ${task}`);
@@ -132,6 +152,11 @@ export async function discard({ task, by }) {
 
 export async function stop({ task, by }) {
   const m = need(task);
+  if (m.state === "reviewing") {
+    await RV.cancelReview(task, `${by} stopped it`, "stopped");
+    userDid(task, by, `USER stopped ${task}`);
+    return `Stopped the visual review of ${task}. Its work is kept; reply() continues it.`;
+  }
   const wasRunning = m.state === "running";
   const msg = await C.stopTask(task, "stopped");
   C.sweepExits();

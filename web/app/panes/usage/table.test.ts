@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Builder, Tokens } from "../../../shared/types.ts";
-import { builderRows, builderTotals, defaultSortDir, sortBuilderRows } from "./table.ts";
+import { apiPriceNote, builderRows, builderTotals, defaultSortDir, sortBuilderRows } from "./table.ts";
 
 const tokens = (
   input: number,
@@ -12,6 +12,7 @@ interface MakeBuilder {
   id: string;
   title?: string;
   costUsd?: number;
+  apiCostUsd?: number;
   tokens?: Tokens;
   avgTokPerSec?: number | null;
   recentTokPerSec?: number | null;
@@ -34,6 +35,7 @@ function makeBuilder(input: MakeBuilder): Builder {
     lastActivityAt: input.lastActivityAt ?? 0,
     tokens: input.tokens ?? tokens(0, 0, 0),
     costUsd: input.costUsd ?? 0,
+    ...(input.apiCostUsd === undefined ? {} : { apiCostUsd: input.apiCostUsd }),
     speed: {
       avgTokPerSec: input.avgTokPerSec ?? null,
       recentTokPerSec: input.recentTokPerSec ?? null,
@@ -150,5 +152,38 @@ describe("builderTotals", () => {
     expect(idle.avgTokPerSec).toBeNull();
     expect(idle.recentTokPerSec).toBeNull();
     expect(idle.modelTimeMs).toBe(0);
+  });
+});
+
+describe("API-price column", () => {
+  const priced = [
+    makeBuilder({ id: "g1", costUsd: 0, apiCostUsd: 0.2 }),
+    makeBuilder({ id: "g2", costUsd: 0, apiCostUsd: 0.05 }),
+    makeBuilder({ id: "old" }),
+  ];
+  const rows = builderRows(priced, 0);
+
+  it("carries the estimate, null when the server sent none", () => {
+    expect(rows.map((row) => row.apiCostUsd)).toEqual([0.2, 0.05, null]);
+  });
+
+  it("sorts by it with the missing one last in both directions", () => {
+    expect(sortBuilderRows(rows, "apiCost", "desc").map((row) => row.builder.id)).toEqual(["g1", "g2", "old"]);
+    expect(sortBuilderRows(rows, "apiCost", "asc").map((row) => row.builder.id)).toEqual(["g2", "g1", "old"]);
+    expect(defaultSortDir("apiCost")).toBe("desc");
+  });
+
+  it("totals the rows that have one, null when none does", () => {
+    expect(builderTotals(rows).apiCostUsd).toBeCloseTo(0.25, 12);
+    expect(builderTotals(builderRows([makeBuilder({ id: "old" })], 0)).apiCostUsd).toBeNull();
+  });
+
+  it("notes the estimate only when the real cost does not already cover it", () => {
+    expect(apiPriceNote(0, 0.2)).toBe(0.2);
+    expect(apiPriceNote(0.2, 0.2)).toBeNull();
+    expect(apiPriceNote(0.5, 0.2)).toBeNull();
+    expect(apiPriceNote(0, 0)).toBeNull();
+    expect(apiPriceNote(0, undefined)).toBeNull();
+    expect(apiPriceNote(0, null)).toBeNull();
   });
 });

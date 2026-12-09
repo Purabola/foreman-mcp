@@ -1,0 +1,11 @@
+- [ ] Every computed size, radius, line width, scale and alpha is clamped to a valid range before you draw with it (radius >= 0, alpha in 0..1, width > 0). Example: a shadow ellipse whose radius depends on height must not get a negative radius at an extreme height.
+- [ ] The draw function never throws. Guard each risky draw call; on an error, skip that object for this frame and log the error once (not once per frame).
+- [ ] The canvas uses devicePixelRatio: the backing store is CSS size x devicePixelRatio, the context is scaled to match, and the image is sharp on a high-DPI screen.
+- [ ] When the scene has depth (a court, a floor, a road, a table), it shows depth: perspective or a foreshortened shape, objects that get smaller with distance, and shadows on the ground. A flat strip is not acceptable for a scene with depth.
+- [ ] Key objects (players, the ball or shuttle, the cursor, targets) have a contrast ratio of at least 3:1 against the background and against each other. Add an outline or a shadow if the fill colours are close.
+- [ ] Draw order is correct: the background first, then objects from far to near, then the UI and text on top.
+- [ ] A test draws the scene with objects at the extreme positions and values: every edge and corner, maximum and minimum height, zero size, maximum speed. The test passes when nothing throws and no NaN reaches a draw call.
+- [ ] One frame takes no more than the budget in the spec (default: 16 ms at 60 fps) on the review machine. Measure it and give the number in your done summary.
+- [ ] A resize of the window gives a correct layout with no stretching and no blur.
+- [ ] The browser console shows zero errors while the scene runs.
+- [ ] You saved a screenshot of every state that the spec names, as artifacts, and your done summary lists each path.

@@ -38,6 +38,7 @@ const STATE_TONE: Record<TaskState, TagTone> = {
   queued: "neutral",
   starting: "info",
   running: "accent",
+  reviewing: "info",
   done: "ok",
   merged: "ok",
   discarded: "neutral",
@@ -55,6 +56,7 @@ function dotStatus(builder: Builder): "running" | "ok" | "error" | "waiting" {
   switch (builder.state) {
     case "running":
     case "starting":
+    case "reviewing":
       return "running";
     case "queued":
     case "stopped":

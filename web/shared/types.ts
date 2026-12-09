@@ -97,8 +97,8 @@ export interface Plan {
 // ── builders (one foreman task each) ──
 
 export type TaskState =
-  | "queued" | "starting" | "running" | "done" | "merged"
-  | "discarded" | "stopped" | "failed";
+  | "queued" | "starting" | "running" | "reviewing" | "done" | "merged"
+  | "discarded" | "stopped" | "failed";   // reviewing: a visual task in its Flash critic loop
 
 export interface Question {
   id: string;
@@ -120,6 +120,24 @@ export interface Speed {
   recentTokPerSec: number | null;  // the same ratio over calls that finished in the last 60 s
 }
 
+// ── builder billing ──
+// go: the OpenCode Go subscription. deepseek: the user's DeepSeek API key.
+// Same model on both (DeepSeek V4.1 Flash 1017).
+export type BuilderRoute = "go" | "deepseek";
+// auto: DeepSeek API off-peak, OpenCode Go in DeepSeek's peak hours.
+export type RouterMode = "auto" | "go" | "deepseek";
+export const ROUTER_MODES: RouterMode[] = ["auto", "go", "deepseek"];
+
+// GET /api/router -> RouterState; POST /api/router { mode } -> RouterState
+export interface RouterState {
+  mode: RouterMode;
+  route: BuilderRoute | null;    // what a builder run started now gets
+  model: string;                 // the OpenCode model id for that run
+  pinnedByEnv: boolean;          // FOREMAN_MODEL is set and overrides the mode
+  peakNow: boolean;              // inside DeepSeek's peak hours
+  nextSwitchAt: number | null;   // auto mode: when the route flips next (epoch ms)
+}
+
 export interface Builder {
   id: string;
   project: ProjectKey;
@@ -127,6 +145,7 @@ export interface Builder {
   mode: "build" | "scout";
   state: TaskState;
   waitingReason?: string;          // why a queued task has not started
+  route?: BuilderRoute;            // who bills the builder's current or last run
   stalled: boolean;
   planStep?: string;
   dependsOn: string[];
@@ -139,6 +158,7 @@ export interface Builder {
   lastActivityAt?: number;
   tokens: Tokens;
   costUsd: number;
+  apiCostUsd?: number;             // what the tokens would cost at DeepSeek API prices (the Go plan bills $0)
   speed: Speed;
   recent: Action[];                // last 3 actions, newest last, for the card
   openQuestion?: Question;
@@ -296,6 +316,7 @@ export interface PermissionRequest {
 export interface UsageBucket {
   tokens: Tokens;
   costUsd: number;       // builders: real cost. opus: API-equivalent estimate
+  apiCostUsd?: number;   // builders: the tokens at DeepSeek API prices, whatever the route bills
 }
 
 export interface GoWindow {
@@ -414,4 +435,14 @@ export type AddProjectRequest =
 export interface OkResult {
   ok: true;
   message: string;
+}
+
+// ── project rules (standing instructions every builder in a project gets) ──
+// Stored in <projectRoot>/.foreman/rules.md (git-excluded, never committed).
+// GET  /api/projects/:key/rules                    -> RulesState
+// POST /api/projects/:key/rules { text }           -> RulesState (empty text deletes the file; max 16 KB)
+export interface RulesState {
+  text: string;
+  path: string;              // absolute path of the rules file
+  updatedAt: number | null;  // null when no rules are set
 }

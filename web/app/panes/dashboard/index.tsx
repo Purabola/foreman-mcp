@@ -9,6 +9,7 @@ import { OpusStrip } from "../../ui/OpusStrip.tsx";
 import { PermissionCard } from "../../ui/PermissionCard.tsx";
 import { PlanBar } from "../../ui/PlanBar.tsx";
 import { QuestionCard } from "../../ui/QuestionCard.tsx";
+import { RulesPanel } from "./RulesPanel.tsx";
 
 /** The project with the most recent activity, for when the URL names none. */
 function newestProject(projects: Project[]): Project | undefined {
@@ -195,6 +196,8 @@ export function DashboardPane() {
           {merged} merged, {discarded} discarded
         </a>
       </Panel>
+
+      <RulesPanel key={key} project={key} />
     </div>
   );
 }

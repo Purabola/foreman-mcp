@@ -1,11 +1,33 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { Project } from "../../shared/types.ts";
 import type { Route } from "../router.ts";
 import { Sidebar } from "./Sidebar.tsx";
+import { ORDER_STORAGE_KEY } from "./sidebarOrder.ts";
+
+// Node's own localStorage global (undefined without --localstorage-file)
+// hides jsdom's, so the sidebar's saved order gets a plain in-memory store.
+function memoryStorage(): Storage {
+  const items = new Map<string, string>();
+  return {
+    get length() {
+      return items.size;
+    },
+    clear: () => items.clear(),
+    getItem: (key) => items.get(key) ?? null,
+    key: (index) => [...items.keys()][index] ?? null,
+    removeItem: (key) => void items.delete(key),
+    setItem: (key, value) => void items.set(key, String(value)),
+  };
+}
+
+beforeEach(() => {
+  vi.stubGlobal("localStorage", memoryStorage());
+});
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
 });
 
 const AT = Date.UTC(2026, 11, 8, 17, 20, 0);
@@ -78,20 +100,74 @@ describe("Sidebar", () => {
     ).toBeTruthy();
   });
 
-  it("always gives the current route's project a full section, even when inactive", () => {
-    const busy = makeProject("a1b2c3d4e5f6", "foreman-mcp", { active: true });
+  it("gives the current route's project a full section in its own place, not at the top", () => {
+    const busy = makeProject("a1b2c3d4e5f6", "foreman-mcp", { active: true, lastActivityAt: AT + 1 });
     const idle = makeProject("0f9e8d7c6b5a", "blog-engine", { active: false });
     renderSidebar([busy, idle], { kind: "pane", project: idle.key, pane: "opus" });
 
     const navs = screen.getAllByRole("navigation");
     expect(navs).toHaveLength(2);
-    expect(navs[0].getAttribute("aria-label")).toBe("blog-engine panes");
+    expect(navs.map((nav) => nav.getAttribute("aria-label"))).toEqual([
+      "foreman-mcp panes",
+      "blog-engine panes",
+    ]);
     expect(screen.queryByText("Other projects")).toBeNull();
 
-    const current = within(navs[0]).getByRole("link", { name: "Opus" });
+    const current = within(navs[1]).getByRole("link", { name: "Opus" });
     expect(current.getAttribute("aria-current")).toBe("page");
-    const other = within(navs[1]).getByRole("link", { name: "Opus" });
+    const other = within(navs[0]).getByRole("link", { name: "Opus" });
     expect(other.getAttribute("aria-current")).toBeNull();
+  });
+
+  it("keeps the order and the section of a project you leave when you switch", () => {
+    const a = makeProject("aaaaaaaaaaaa", "alpha", { lastActivityAt: AT + 2 });
+    const b = makeProject("bbbbbbbbbbbb", "bravo", { lastActivityAt: AT + 1 });
+    const c = makeProject("cccccccccccc", "charlie", { lastActivityAt: AT });
+    const projects = [a, b, c];
+    const view = renderSidebar(projects, { kind: "pane", project: c.key, pane: "dashboard" });
+    view.rerender(
+      <Sidebar
+        projects={projects}
+        builders={[]}
+        questions={[]}
+        permissions={[]}
+        route={{ kind: "pane", project: a.key, pane: "dashboard" }}
+      />,
+    );
+
+    // charlie was opened first and stays a section below alpha; bravo was
+    // never opened and sits in Other projects.
+    const navs = screen.getAllByRole("navigation");
+    expect(navs.map((nav) => nav.getAttribute("aria-label"))).toEqual(["alpha panes", "charlie panes"]);
+    expect(screen.getByRole("link", { name: /bravo/ })).toBeTruthy();
+  });
+
+  it("follows the saved order, with unseen projects at the end", () => {
+    const a = makeProject("aaaaaaaaaaaa", "alpha", { active: true, lastActivityAt: AT + 2 });
+    const b = makeProject("bbbbbbbbbbbb", "bravo", { active: true, lastActivityAt: AT + 1 });
+    const c = makeProject("cccccccccccc", "charlie", { active: true, lastActivityAt: AT + 3 });
+    localStorage.setItem(ORDER_STORAGE_KEY, JSON.stringify([b.key, a.key]));
+    renderSidebar([a, b, c], { kind: "pane", project: a.key, pane: "dashboard" });
+
+    const navs = screen.getAllByRole("navigation");
+    expect(navs.map((nav) => nav.getAttribute("aria-label"))).toEqual([
+      "bravo panes",
+      "alpha panes",
+      "charlie panes",
+    ]);
+  });
+
+  it("moves a project with Option+Up and saves the order", () => {
+    const a = makeProject("aaaaaaaaaaaa", "alpha", { active: true, lastActivityAt: AT + 2 });
+    const b = makeProject("bbbbbbbbbbbb", "bravo", { active: true, lastActivityAt: AT + 1 });
+    renderSidebar([a, b], { kind: "pane", project: a.key, pane: "dashboard" });
+
+    fireEvent.keyDown(screen.getByRole("link", { name: "bravo" }), { key: "ArrowUp", altKey: true });
+
+    const navs = screen.getAllByRole("navigation");
+    expect(navs.map((nav) => nav.getAttribute("aria-label"))).toEqual(["bravo panes", "alpha panes"]);
+    expect(JSON.parse(localStorage.getItem(ORDER_STORAGE_KEY) ?? "[]")).toEqual([b.key, a.key]);
+    expect(document.activeElement?.textContent).toBe("bravo");
   });
 
   it("counts open questions and permissions in the section badge", () => {

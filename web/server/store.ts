@@ -46,7 +46,7 @@ const BRANCH_FAIL_TTL_MS = 60_000;
 const DIFF_MAX = 2 * 1024 * 1024;
 const DEV_NULL = "/dev/null";
 const TERMINAL_STATES = new Set<TaskState>(["done", "merged", "discarded", "stopped", "failed"]);
-const TASK_STATES = new Set<string>(["queued", "starting", "running", "done", "merged", "discarded", "stopped", "failed"]);
+const TASK_STATES = new Set<string>(["queued", "starting", "running", "reviewing", "done", "merged", "discarded", "stopped", "failed"]);
 const STEP_STATUSES = new Set<string>(["todo", "doing", "done", "blocked", "dropped"]);
 
 // ── the file shapes written by src/core.js and src/server.js ──
@@ -58,6 +58,7 @@ interface TaskMeta {
   files?: unknown;
   project?: string;
   session?: string;
+  route?: string;           // who billed the last builder run: "go" or "deepseek"
   depends_on?: unknown;
   plan_step?: string | null;
   created?: string;
@@ -285,7 +286,30 @@ function emptyParse(): OpencodeParse {
   return { actions: [], tokens: zeroTokens(), costUsd: 0, genMs: 0, genOutput: 0, outputSamples: [], steps: [], lastAt: null };
 }
 
+// What a builder's tokens would cost on the DeepSeek API, because the OpenCode
+// Go route is a subscription and reports $0. USD per million tokens for
+// DeepSeek V4.1 Flash, off-peak rates from api-docs.deepseek.com/quick_start/pricing
+// (peak hours are 2x these). Reasoning tokens are billed as output; `input` is
+// the cache-miss input. Same table as src/core.js BUILDER_PRICES.
+export const API_PRICES_PER_MTOK = { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0 } as const;
+
+export function apiCostOf(tokens: Tokens): number {
+  const p = API_PRICES_PER_MTOK;
+  return (
+    (tokens.input * p.input +
+      (tokens.output + tokens.reasoning) * p.output +
+      tokens.cacheRead * p.cacheRead +
+      tokens.cacheWrite * p.cacheWrite) /
+    1_000_000
+  );
+}
+
+function zeroBuilderBucket(): UsageBucket {
+  return { ...zeroUsageBucket(), apiCostUsd: 0 };
+}
+
 function addBucket(target: UsageBucket, tokens: Tokens, costUsd: number): void {
+  target.apiCostUsd = (target.apiCostUsd ?? 0) + apiCostOf(tokens);
   target.tokens.input += tokens.input;
   target.tokens.output += tokens.output;
   target.tokens.reasoning += tokens.reasoning;
@@ -499,6 +523,7 @@ export function createStore(options: StoreOptions = {}): Store {
         createdAt: parseTime(meta.created) ?? 0,
         tokens: { ...parsed.tokens },
         costUsd: parsed.costUsd,
+        apiCostUsd: apiCostOf(parsed.tokens),
         speed: {
           avgTokPerSec: speed.avgTokPerSec,
           recentTokPerSec: current === "running" ? speed.recentTokPerSec : null,
@@ -510,6 +535,7 @@ export function createStore(options: StoreOptions = {}): Store {
 
       const waiting = waitingReason(meta);
       if (waiting) builder.waitingReason = waiting;
+      if (meta.route === "go" || meta.route === "deepseek") builder.route = meta.route;
       if (str(meta.plan_step)) builder.planStep = str(meta.plan_step);
       const session = str(meta.session);
       const worktree = str(meta.cwd) || undefined;
@@ -628,17 +654,17 @@ export function createStore(options: StoreOptions = {}): Store {
     // time adds neither.
     const day = new Date(now).toISOString().slice(0, 10);
     const month = day.slice(0, 7);
-    const today = zeroUsageBucket();
-    const thisMonth = zeroUsageBucket();
+    const today = zeroBuilderBucket();
+    const thisMonth = zeroBuilderBucket();
     const byProject: Record<ProjectKey, UsageBucket> = {};
-    for (const project of projects) byProject[project.key] = zeroUsageBucket();
+    for (const project of projects) byProject[project.key] = zeroBuilderBucket();
     let todayGenerated = 0;
     let todayGenMs = 0;
     for (const [id] of metas) {
       const parsed = parses.get(id) ?? emptyParse();
       const key = projectOf.get(id) ?? "";
       if (key) {
-        byProject[key] ??= zeroUsageBucket();
+        byProject[key] ??= zeroBuilderBucket();
         addBucket(byProject[key], parsed.tokens, parsed.costUsd);
       }
       for (const step of parsed.steps) {
@@ -739,8 +765,8 @@ export function createStore(options: StoreOptions = {}): Store {
         usage: {
           opencodeGo: null,
           builders: {
-            today: zeroUsageBucket(),
-            month: zeroUsageBucket(),
+            today: zeroBuilderBucket(),
+            month: zeroBuilderBucket(),
             byProject: {},
             aggregateTokPerSec: 0,
             avgTokPerSec: null,

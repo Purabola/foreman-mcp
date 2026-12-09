@@ -1,0 +1,8 @@
+- [ ] The change does what the task spec asks, item by item. Read the spec again before you call done.
+- [ ] There are tests for the change, or your done summary says why a test is not possible.
+- [ ] The project's full test command passes.
+- [ ] You made no unrelated edits: no reformatting, no renames and no refactors outside the task.
+- [ ] You changed only the files that your task owns.
+- [ ] You deleted scratch files, debug logs and temporary scripts.
+- [ ] Commands and scripts that the change touches still run with no errors.
+- [ ] Your done summary lists what you did, how you checked it, and what you did not do (with the reason).

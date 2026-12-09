@@ -25,7 +25,7 @@ import type {
   TaskState,
 } from "../shared/types.ts";
 
-const ACTIVE_STATES = new Set<TaskState>(["queued", "starting", "running"]);
+const ACTIVE_STATES = new Set<TaskState>(["queued", "starting", "running", "reviewing"]);
 const STATUS_EVERY_MS = 30_000;
 const USAGE_EVERY_MS = 60_000;
 const CONTEXT_EVERY_MS = 15_000;

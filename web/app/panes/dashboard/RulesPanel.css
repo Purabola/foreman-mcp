@@ -1,0 +1,108 @@
+/* Project rules panel on the dashboard. Tokens only (web/app/tokens.css). */
+
+.rules-meta {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.rules-saved {
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--ok);
+}
+
+.rules-empty {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+
+.rules-empty code {
+  padding: 0 var(--sp-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text);
+  background: var(--neutral-bg);
+  border-radius: var(--r-tag);
+}
+
+/* Long rule sets scroll inside the panel instead of pushing Builders down. */
+.rules-text {
+  max-width: 80ch;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.rules-text > :last-child {
+  margin-bottom: 0;
+}
+
+.rules-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.rules-label {
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text);
+}
+
+.rules-input {
+  width: 100%;
+  min-height: 160px;
+  max-height: 480px;
+  padding: var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-btn);
+  resize: vertical;
+  transition: border-color var(--motion);
+}
+
+.rules-input:hover {
+  border-color: var(--muted);
+}
+
+.rules-input[aria-invalid="true"] {
+  border-color: var(--err);
+}
+
+.rules-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.rules-hint {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.rules-hint-over {
+  color: var(--err);
+}
+
+.rules-actions {
+  display: flex;
+  gap: var(--sp-2);
+}
+
+.rules-error {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--err);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rules-input {
+    transition: none;
+  }
+}
