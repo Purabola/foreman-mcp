@@ -38,7 +38,7 @@ Device I/O timeouts always use real time, not this clock, because the device is 
 Advance the clock from `now` to `now + ms` in steps:
 
 1. For every poll instant `t` with `now < t <= now + ms`, in increasing order: set the clock to `t` and run one poll (§6). While the daemon is in `device-error`, the regular poll instants are replaced by the backoff attempt instants of §7; run those instead, in the same way.
-2. Set the clock to `now + ms` and run one schedule check (§10.3) with no device read.
+2. Set the clock to `now + ms` and run one schedule check (§10.3) with no device read. While the daemon is in `device-error` this check is skipped.
 3. Reply `{now}`.
 
 Example: start clock `1000000`. `clock.advance {ms: 5000}` runs polls at `1002000` and `1004000`, then sets the clock to `1005000`, runs one schedule check, and replies `{"now": 1005000}`. The poll at `1006000` has not run.
@@ -198,7 +198,7 @@ Entering `device-error` at clock time `E` sets the first attempt at `E + 2000`. 
 | 6 | E + 122000 |
 | 7 | E + 182000 |
 
-While in `device-error` these attempt instants **replace** the regular poll instants: the daemon neither polls nor runs the policy nor runs the schedule check at poll instants. (A `clock.advance` still finishes with its one schedule check; §3.1. A `clock.jump` runs no schedule check at all: its one poll is an attempt and its reconciliation is skipped; §3.2.)
+While in `device-error` these attempt instants **replace** the regular poll instants: the daemon neither polls nor runs the policy nor runs the schedule check at poll instants. No schedule work happens in `device-error` at all: a `clock.advance` skips its closing schedule check (§3.1), and a `clock.jump` runs no schedule check and skips its reconciliation (§3.2, §10.3).
 
 Each attempt, in order:
 
@@ -417,7 +417,7 @@ startAt = leaveAt - leadMin * 60000
 
 ### 10.3 Schedule check
 
-Runs at the end of every poll and once at the end of every `clock.advance`. It does nothing while there is no good reading yet.
+Runs at the end of every poll and once at the end of every `clock.advance`. It does nothing while there is no good reading yet, and nothing at all while the daemon is in `device-error`: no schedule work happens in that phase. A leave whose start passed during `device-error` is picked up by the first schedule check after recovery — it starts the top-up at once when that check still runs before the leave instant, and is not started if the leave instant has passed too.
 
 Let `L` be the next leave (§10.2), `S` its `startAt`.
 
