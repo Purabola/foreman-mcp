@@ -4,6 +4,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,11 +20,6 @@ const createdAt = new Date().toISOString();
 
 const C = await import("../../src/core.js");
 const { createStore } = await import("./store.ts");
-
-function writeJson(file: string, value: unknown): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(value, null, 2));
-}
 
 function addTask(id: string, meta: Record<string, unknown> = {}): string {
   const dir = path.join(home, "tasks", id);
@@ -46,8 +42,36 @@ function addTask(id: string, meta: Record<string, unknown> = {}): string {
     ...meta,
   });
   fs.writeFileSync(path.join(dir, "spec.md"), `Spec for ${id}\n\nDo the thing.\n`);
-  fs.copyFileSync(eventsFixture, path.join(dir, "events.jsonl"));
+  fs.writeFileSync(path.join(dir, "events.jsonl"), recentEvents());
   return dir;
+}
+
+// The recorded events fixture has fixed timestamps, so the "today" bucket would
+// empty out a day after it was recorded. Shift every timestamp so the newest
+// step lands ten minutes ago: the day and month buckets then always hold it.
+let shifted: string | null = null;
+function recentEvents(): string {
+  if (shifted !== null) return shifted;
+  const lines = fs
+    .readFileSync(fileURLToPath(eventsFixture), "utf8")
+    .split("\n")
+    .filter((line) => line.trim());
+  const stamps = lines.map((line) => Number(JSON.parse(line).timestamp)).filter((value) => Number.isFinite(value));
+  const newest = Math.max(...stamps);
+  const shift = Date.now() - 10 * 60_000 - newest;
+  shifted = lines
+    .map((line) => {
+      const event = JSON.parse(line) as Record<string, unknown>;
+      if (typeof event.timestamp === "number") event.timestamp += shift;
+      return JSON.stringify(event);
+    })
+    .join("\n") + "\n";
+  return shifted;
+}
+
+function writeJson(file: string, value: unknown): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(value, null, 2));
 }
 
 function addQuestion(dir: string, id: string, question: Record<string, unknown>, answer?: Record<string, unknown>): void {
@@ -772,7 +796,7 @@ test("a running builder carries the service live status; a stopped one does not"
       base: null,
     });
     fs.writeFileSync(path.join(dir, "spec.md"), `Spec for ${id}\n`);
-    fs.copyFileSync(eventsFixture, path.join(dir, "events.jsonl"));
+    fs.writeFileSync(path.join(dir, "events.jsonl"), recentEvents());
   };
   addLiveTask("tlive", "ses_live", "running");
   addLiveTask("tstop", "ses_stop", "done");

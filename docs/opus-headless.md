@@ -225,10 +225,66 @@ API accepts inline.
   boundary frame without it.
 - `{"type":"rate_limit_event", ...}`
 - `{"type":"result","subtype":"success","result","total_cost_usd","usage":{input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens}}` at the end of each turn
+- `{"type":"stream_event","event":{"type":"message_delta","usage":{...}}}` the
+  message's usage, final by the time `message_stop` arrives
 - Other `system` subtypes (`hook_started`, `hook_response`, `ui_status`,
   `ui_invalidate`, `task_summary`, `post_turn_summary`, `api_retry`...) can be
   ignored. `api_retry` is useful when a session seems stuck: it repeats up to
   10 times with growing delays.
+
+## One API message, several assistant lines (2.1.330)
+
+The assistant line is written **per content block**: one line per block, all
+with the same `message.id`, and `stop_reason` is `null` on every one of them
+(the last line of a turn is a `result` line, not an assistant line with a stop
+reason). A real session had 195 assistant lines, 85 message ids and not one
+`stop_reason`. Two consequences for the parser:
+
+- **Usage is repeated, and its `output_tokens` is the `message_start`
+  placeholder.** Every line of a message repeats the same usage (2-74 output
+  tokens, also on a 67 KB `delegate_batch` that streamed for four minutes), while
+  the turn's `result` line carries the turn's real usage (117k output for that
+  turn). So the manager writes the exact per-message usage from `message_delta`
+  as its own line, at `message_stop`:
+
+  ```json
+  {"type":"message_usage","id":"msg_011Chq...","usage":{"input_tokens":2,"output_tokens":2400,"cache_read_input_tokens":30000,"cache_creation_input_tokens":1000},"t":1796771677149}
+  ```
+
+  `parse/claude.ts` counts a message from that record when it has one (a line
+  with a `stop_reason` is the same thing for CLI versions that send whole
+  messages). A split message with neither is counted from the turn's `result`
+  line, once, so a token is never counted twice. Generation time is always per
+  message: its `tFirst` to the receive time of its last line, capped at 120 s.
+  An older file without the records still gets a speed from the `result` lines
+  and the summed message times (150.8 tok/s on the real file, output tokens
+  matching `result.usage`).
+- **A tool result can arrive between the lines of one message.** Parallel tool
+  calls answer the same message block by block, so the file reads assistant,
+  user (`tool_result`), assistant, same `message.id`. Only a different message
+  id, the `message_usage` record, a `result` line or a new process end a
+  message; a `user` line does not. (Ending one there counted a message's
+  generation time twice.)
+- Blocks are identified by their position in the whole message, not by their
+  type: a message can hold two `thinking` blocks, and keying them by type made
+  the second overwrite the first (7 such messages in the real file).
+
+## Live state while a message streams
+
+`OpusState.live` follows the stream events, so the pane can show what is
+happening during a call that takes minutes:
+
+- `content_block_start` with a `thinking` block: `{phase: "thinking", since}`.
+- `content_block_start` with a `tool_use` block: `{phase: "writing", tool, bytes: 0, since}`,
+  and each `input_json_delta` adds the length of its `partial_json` to `bytes`.
+  The live state is sent at most once a second, not once per fragment. Foreman
+  tools read as `foreman.delegate_batch`, not `mcp__foreman__delegate_batch`.
+- `content_block_stop` of that block: `{phase: "tool", tool, since}` (the input
+  is complete, the tool runs next); the assistant line then adds the title
+  (`title` is the command, path or pattern) as before.
+
+A `delegate_batch` call once streamed 67 KB over four minutes with no status at
+all; that is the case this covers.
 
 ## Context diagnostics
 
