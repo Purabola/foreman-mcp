@@ -152,9 +152,12 @@ export interface Builder {
 // What a running builder is doing right now, from the OpenCode service's
 // message parts. The live status line counts seconds locally from `since`.
 export interface BuilderLive {
-  phase: "thinking" | "tool";  // model generating, or a tool call running
-  tool?: string;               // tool name while a tool runs (e.g. "shell")
+  // thinking: model reasoning; writing: model streaming a tool call's input
+  // (can take minutes for a large call); tool: the tool call is running.
+  phase: "thinking" | "writing" | "tool";
+  tool?: string;               // tool name while writing or running (e.g. "shell")
   title?: string;              // short command, path or pattern, one line
+  bytes?: number;              // writing only: input streamed so far
   since: number;               // when this phase began (epoch ms)
 }
 
