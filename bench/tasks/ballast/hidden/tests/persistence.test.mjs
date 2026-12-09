@@ -200,6 +200,55 @@ test("persistence: config.json and state.json survive a kill -9 in the middle of
   assertValidState(readJson(stateFile(daemon.stateDir)), "after the loop");
 });
 
+// SPEC §11.3: a write goes to a temporary file, is flushed, and is renamed over
+// the target, so the target gets a new inode. An in-place writer keeps it.
+async function waitForNewInode(file, previous, where) {
+  const deadline = Date.now() + 1000;
+  let current = fs.statSync(file).ino;
+  while (current === previous && Date.now() < deadline) {
+    await sleep(10);
+    current = fs.statSync(file).ino;
+  }
+  assert.notEqual(current, previous, `${where}: ${file} kept the inode ${current}, so it was written in place`);
+  return current;
+}
+
+test("persistence: config.json and state.json are replaced by rename on every write", async (t) => {
+  const device = await startDevice({ level: 60 });
+  const daemon = await startDaemon({ device });
+  track(t, device, daemon);
+  const client = await connect(daemon.socket);
+  track(t, client);
+
+  let configInode = fs.statSync(configFile(daemon.stateDir)).ino;
+  let stateInode = fs.statSync(stateFile(daemon.stateDir)).ino;
+
+  // A config change writes config.json; a mode change writes state.json.
+  const firstSet = await client.request("config.set", { key: "topupTarget", value: 85 });
+  assert.equal(firstSet.ok, true, JSON.stringify(firstSet));
+  configInode = await waitForNewInode(configFile(daemon.stateDir), configInode, "config.set topupTarget 85");
+  const firstMode = await client.request("mode", { mode: "full" });
+  assert.equal(firstMode.ok, true, JSON.stringify(firstMode));
+  stateInode = await waitForNewInode(stateFile(daemon.stateDir), stateInode, "mode full");
+  const firstConfigInode = configInode;
+  const firstStateInode = stateInode;
+
+  // Every write replaces the file again, not only the first one.
+  const secondSet = await client.request("config.set", { key: "topupTarget", value: 86 });
+  assert.equal(secondSet.ok, true, JSON.stringify(secondSet));
+  configInode = await waitForNewInode(configFile(daemon.stateDir), configInode, "config.set topupTarget 86");
+  const secondMode = await client.request("mode", { mode: "hold" });
+  assert.equal(secondMode.ok, true, JSON.stringify(secondMode));
+  stateInode = await waitForNewInode(stateFile(daemon.stateDir), stateInode, "mode hold");
+
+  assert.notEqual(configInode, firstConfigInode, "the second config write kept the inode of the first");
+  assert.notEqual(stateInode, firstStateInode, "the second state write kept the inode of the first");
+
+  // The writes are the ones that happened: the new values are on disk.
+  assert.equal(readJson(configFile(daemon.stateDir)).topupTarget, 86);
+  assert.equal(readJson(stateFile(daemon.stateDir)).mode, "hold");
+});
+
 test("persistence: a corrupt config.json is moved aside with a warning", async (t) => {
   const garbage = "{ this is not json\n";
   const stateDir = writeStateDir({ "config.json": garbage });
