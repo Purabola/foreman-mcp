@@ -56,21 +56,58 @@ every login:
 
 ```
 npm run web -- --install-login-item     # write the plist and bootstrap it
+npm run web -- --restart-login-item     # kickstart -k: stop the job and start it again
 npm run web -- --login-item-status      # plist present? job loaded? server answering?
 npm run web -- --uninstall-login-item   # bootout and delete the plist
 ```
 
 Install writes `~/Library/LaunchAgents/com.foreman.web.plist`: it runs
-`<node> <src/web.js> --no-open` from the repo root, starts at login, and
-restarts after a crash (not after a clean "already running" exit). The plist
-gets `HOME`, `PORT` and a `PATH` that includes node's directory, Homebrew and
-`~/.local/bin` (where `claude` lives). All output goes to `~/.foreman/web.log`.
+`<node> <src/web.js> --no-open` from the repo root, starts at login, and gets
+`KeepAlive true`, so launchd restarts the job after any exit: a crash, a clean
+exit 0, or a SIGTERM the launcher handled. `ThrottleInterval 10` holds launchd
+back for ten seconds between restarts, so a crash loop cannot spin. `bootout`
+from `--uninstall-login-item` unloads the job, which is the only thing that
+stops it for good. `--restart-login-item` is `launchctl kickstart -k` on the
+same job: it stops the running server and starts it again, which is how new
+code or a rewritten plist takes over without a logout.
+
+The plist gets `HOME`, `PORT` and a `PATH` that includes node's directory,
+Homebrew and `~/.local/bin` (where `claude` lives). All output goes to
+`~/.foreman/web.log`.
 
 `<node>` is the stable node, not the versioned one this command happens to run
 under: `/opt/homebrew/bin/node` or `/usr/local/bin/node` when that exists and
 runs, else `command -v node` from the login shell, else `process.execPath`. A
 `brew upgrade node` therefore does not break the login item (the Cellar path it
 would otherwise name is deleted by the upgrade).
+
+### Why it went down: the log says
+
+Both processes write a timestamped line when they stop, so a server that went
+away and came back is not a mystery:
+
+```
+2026-12-09T00:57:40.909Z foreman web server: listening on http://127.0.0.1:64341
+2026-12-09T00:57:41.154Z foreman web server: shutting down on SIGTERM: sender unknown (Node does not report it; parent pid 1: /sbin/launchd)
+```
+
+- The signal name is always there. The sender is not: Node's listener gets the
+  name only, and macOS has no unprivileged call that answers who sent it, so the
+  line says `sender unknown` and adds the parent process, the one relation that
+  can be named. The launcher prints its own line,
+  `foreman web: stopping on SIGTERM (parent pid 1: /sbin/launchd)`, so read the
+  two together: launchd stopped the launcher, the launcher stopped the server.
+  Parent pid 1 is launchd; a shell or `node src/web.js` as the parent means a
+  person or the launcher did it.
+- An uncaught exception or an unhandled rejection writes its message and stack
+  and exits 1: the `Error` and its frames, or the plain value for a rejection
+  that is not an `Error`.
+- A failure to start (a busy port, a bad `PORT`) is logged the same way.
+
+The server logs through the file itself, not through its stdout, so the lines
+appear even when the process started from a terminal; on a terminal it also
+prints them. The launcher writes `foreman web: starting the server on <url>` and
+`foreman web: stopping on <signal>` the same way.
 
 The server listens before it reads project data, and every git call has a
 timeout that kills it: macOS privacy protection can make a child process hang
@@ -83,8 +120,9 @@ foreman web: macOS blocked access to <path>. Allow it in System Settings >
 Privacy & Security > Files and Folders (or Full Disk Access) for <node path>.
 ```
 
-`--login-item-status` prints that line when the server does not answer. The
-snapshot has no field for it, so it stays in the log.
+`--login-item-status` prints that line when the server does not answer, and
+suggests `--restart-login-item` when there is none. The snapshot has no field for
+it, so it stays in the log.
 
 Because the login item starts the server with `--no-open`, `npm run web` finds
 it already running and only opens the browser. The server starts the OpenCode
