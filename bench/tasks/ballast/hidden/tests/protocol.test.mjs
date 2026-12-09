@@ -121,6 +121,42 @@ test("protocol: ten requests pipelined in one write get their replies in request
   }
 });
 
+test("protocol: a slow clock.advance pipelined with cheap commands is answered first", async (t) => {
+  const { client } = await startAll(t, { device: { level: 50, charging: true } });
+
+  // One write: the slowest command first (clock.advance 20000 runs ten polls,
+  // each with a real device read), then four cheap ones. Commands are handled one
+  // at a time (SPEC §12.1), so the replies follow the request order; a daemon
+  // that dispatches them concurrently answers the cheap commands first.
+  const requests = [
+    { id: "slow-advance", cmd: "clock.advance", args: { ms: 20000 } },
+    { id: "then-log", cmd: "log", args: { n: 5 } },
+    { id: "then-status", cmd: "status" },
+    { id: "then-hello", cmd: "hello", args: { version: 1 } },
+    { id: "then-config", cmd: "config.get" },
+  ];
+  client.raw(`${requests.map((request) => JSON.stringify(request)).join("\n")}\n`);
+
+  const replies = [];
+  for (let index = 0; index < requests.length; index++) replies.push(await client.nextReply());
+
+  assert.deepEqual(
+    replies.map((reply) => reply.id),
+    requests.map((request) => request.id),
+    "replies come back in request order even when the first command is the slow one",
+  );
+  assert.equal(replies[0].id, "slow-advance", "the clock.advance reply comes first");
+  for (const reply of replies) assert.equal(reply.ok, true);
+
+  // Each reply belongs to its own command.
+  assert.equal(replies[0].result.now, T0 + 20000);
+  assert.ok(Array.isArray(replies[1].result.events), "log replies with its event list");
+  assert.equal(typeof replies[2].result.phase, "string", "status replies with a status");
+  assert.deepEqual(replies[3].result, { version: 1, daemon: "ballast" });
+  assert.equal(replies[4].result.timezone, "UTC");
+  assert.equal(replies[4].result.topupTarget, 90);
+});
+
 test("protocol: a line that is not JSON is E_PARSE with a null id and the connection stays open", async (t) => {
   const { client } = await startAll(t);
 
