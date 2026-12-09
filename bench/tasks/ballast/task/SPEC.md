@@ -38,7 +38,7 @@ Device I/O timeouts always use real time, not this clock, because the device is 
 Advance the clock from `now` to `now + ms` in steps:
 
 1. For every poll instant `t` with `now < t <= now + ms`, in increasing order: set the clock to `t` and run one poll (§6). While the daemon is in `device-error`, the regular poll instants are replaced by the backoff attempt instants of §7; run those instead, in the same way.
-2. Set the clock to `now + ms` and run one schedule check (§10.3) with no device read.
+2. Set the clock to `now + ms` and run one schedule check (§10.3) with no device read. While the daemon is in `device-error` this check is skipped.
 3. Reply `{now}`.
 
 Example: start clock `1000000`. `clock.advance {ms: 5000}` runs polls at `1002000` and `1004000`, then sets the clock to `1005000`, runs one schedule check, and replies `{"now": 1005000}`. The poll at `1006000` has not run.
@@ -47,9 +47,11 @@ Example: start clock `1000000`. `clock.advance {ms: 5000}` runs polls at `100200
 
 Move the clock forward in one step, as if the machine slept: `now = now + ms`, with no polls in between. Then:
 
-1. Run the jump reconciliation of §10.4.
-2. Run one poll (§6) at the new `now`.
+1. Run the jump reconciliation of §10.4. While the daemon is in `device-error` it is skipped entirely: a jump does no schedule work in that phase (no reconciliation, and the poll of step 2 is a backoff attempt, which has no schedule check).
+2. Run one poll (§6) at the new `now`. While the daemon is in `device-error`, this poll is a **backoff attempt** instead (§7.1), and it becomes the new start of the backoff schedule.
 3. Reply `{now}`.
+
+Example: the daemon is in `device-error` and a jump lands at `to = 102000`. The attempt at `102000` runs the §7.1 steps (reconnect if needed, pending fail-safe commands, read). If it fails, the next attempts are at `104000`, `108000`, `116000`, … — the same offsets as if `device-error` had been entered at `102000`. `failures` keeps rising and no new `device-error` event is logged. If it succeeds, the recovery of §7.1 applies.
 
 ### 3.3 Validity
 
@@ -196,7 +198,7 @@ Entering `device-error` at clock time `E` sets the first attempt at `E + 2000`. 
 | 6 | E + 122000 |
 | 7 | E + 182000 |
 
-While in `device-error` these attempt instants **replace** the regular poll instants: the daemon neither polls nor runs the policy nor runs the schedule check at poll instants. (A `clock.advance` still finishes with its one schedule check; §3.1.)
+While in `device-error` these attempt instants **replace** the regular poll instants: the daemon neither polls nor runs the policy nor runs the schedule check at poll instants. No schedule work happens in `device-error` at all: a `clock.advance` skips its closing schedule check (§3.1), and a `clock.jump` runs no schedule check and skips its reconciliation (§3.2, §10.3).
 
 Each attempt, in order:
 
@@ -212,6 +214,8 @@ A good reply ends the error:
 4. Regular polling resumes: the next poll is the next regular poll instant of the grid that is after this attempt. The backoff is forgotten.
 
 An attempt does not run the schedule check.
+
+**A jump that lands during an error.** `clock.jump` while in `device-error` runs one attempt at the landing time `to` (§3.2). That attempt restarts the backoff schedule, exactly as if `device-error` had been entered at `to`: if it fails, the following attempts are at `to + 2000`, `to + 6000`, `to + 14000`, … and so on down the table, `failures` keeps rising, and no new `device-error` event is logged. If it succeeds, the recovery above applies and the next regular poll is the next grid instant after `to`.
 
 ## 8. Modes, phases and the policy
 
@@ -272,11 +276,11 @@ Two things other than the client change the mode: the schedule (top-up start) an
 
 | trigger | prevMode | mode | events |
 |---|---|---|---|
-| client `mode hold` / `full` / `pause` | see below | the requested mode | `mode {mode, prev}` if the mode changed |
-| schedule starts a top-up | the mode in force just before | `topup` | `topup-start`, then `mode` |
-| top-up ends with reason `leave` or `unplug` | unchanged | `prevMode` | `topup-end`, then `mode` |
-| top-up cancelled by a client `mode` command | see below | the requested mode | `topup-end`, then `mode` |
-| full reaches 100 and is then unplugged | unchanged | `prevMode` | `mode` |
+| client `mode hold` / `full` / `pause` | see below | the requested mode | `mode {mode, prev}` if the mode changed, then the follow-up pass's `phase` |
+| schedule starts a top-up | the mode in force just before | `topup` | `topup-start`, then `mode`, then the follow-up pass's `phase` |
+| top-up ends with reason `leave` or `unplug` | unchanged | `prevMode` | `topup-end`, then `mode`, then the follow-up pass's `phase` |
+| top-up cancelled by a client `mode` command | see below | the requested mode | `topup-end`, then `mode`, then the follow-up pass's `phase` |
+| full reaches 100 and is then unplugged | unchanged | `prevMode` | `mode`, then the `phase` of the same pass |
 
 Rules for a client `mode` command:
 
@@ -287,7 +291,7 @@ Rules for a client `mode` command:
 
 The initial `prevMode` is `hold`.
 
-**A mode change takes effect at once.** When the mode changes outside a policy pass — a client `mode` command, or a top-up start or end in the schedule check — the daemon runs a policy pass right after it, before it replies or moves on, so `status` already shows the new phase and the commands for the new mode have been sent. Inside a policy pass, the pass simply continues with the new mode. This does not apply while the daemon is in `device-error` or has no good reading yet.
+**A mode change takes effect at once.** When the mode changes outside a policy pass — a client `mode` command, or a top-up start or end in the schedule check — the daemon runs a policy pass right after it, before it replies or moves on, so `status` already shows the new phase and the commands for the new mode have been sent. Inside a policy pass, the pass simply continues with the new mode. This does not apply while the daemon is in `device-error` or has no good reading yet. The follow-up pass appends its events after the ones that caused it: a top-up start logs `topup-start`, `mode`, then `phase`.
 
 `hold` keeps its `target` when the command carries no target. A target outside 20–100 or not an integer is `E_BAD_ARGS` with `field: "target"`; a `target` given with `full` or `pause` is also `E_BAD_ARGS` with `field: "target"`.
 
@@ -413,7 +417,7 @@ startAt = leaveAt - leadMin * 60000
 
 ### 10.3 Schedule check
 
-Runs at the end of every poll and once at the end of every `clock.advance`. It does nothing while there is no good reading yet.
+Runs at the end of every poll and once at the end of every `clock.advance`. It does nothing while there is no good reading yet, and nothing at all while the daemon is in `device-error`: no schedule work happens in that phase. A leave whose start passed during `device-error` is picked up by the first schedule check after recovery — it starts the top-up at once when that check still runs before the leave instant, and is not started if the leave instant has passed too.
 
 Let `L` be the next leave (§10.2), `S` its `startAt`.
 
@@ -430,7 +434,7 @@ A leave instant is handled at most once per daemon run: the daemon keeps an in-m
 
 After `clock.jump`, with `from` the clock before the jump and `to` after it:
 
-1. If there is no good reading, or a top-up is running, do nothing.
+1. If there is no good reading, or a top-up is running, or the daemon is in `device-error`, do nothing.
 2. Take every configured leave instant of the local dates from 8 days before `from` to 8 days after `to`. For each, compute `S` with the current level and rate (§10.2). Keep those with `from < S <= to`; let `L` be the one with the largest `S`. If there is none, do nothing.
 3. Mark `L.leaveAt` handled.
 4. If `to < L.leaveAt`: start the top-up now (§10.5) if `plugged`; otherwise log `skipped` and set `lastSchedule = {leaveAt, result: "skipped"}`.
@@ -440,7 +444,7 @@ Leave instants inside the window other than `L` cause no event.
 
 ### 10.5 The top-up
 
-**Start.** Mark the leave handled, `prevMode = the mode in force`, mode = `topup`, log `topup-start {leaveAt, startAt}` then `mode` if the mode changed, and run a policy pass at once (§8.5).
+**Start.** Mark the leave handled, `prevMode = the mode in force`, mode = `topup`, log `topup-start {leaveAt, startAt}` then `mode` if the mode changed, and run a policy pass at once (§8.5). The pass's `phase` event, if it has one, is appended after the `mode` event.
 
 **End.** Three reasons:
 
@@ -450,7 +454,7 @@ Leave instants inside the window other than `L` cause no event.
 | `unplug` | unplugged after the level reached `topupTarget` | `done` | `prevMode` |
 | `cancelled` | a client `mode` command | `cancelled` | the requested mode (§8.5) |
 
-Log `topup-end {leaveAt, reason}`, set `lastSchedule = {leaveAt, result}`, write `state.json`, then log `mode` and run a policy pass at once (§8.5) when the mode changed.
+Log `topup-end {leaveAt, reason}`, set `lastSchedule = {leaveAt, result}`, write `state.json`, then log `mode` and run a policy pass at once (§8.5) when the mode changed; the pass's `phase` event, if any, comes after the `mode` event.
 
 **Level tracking.** During a top-up, note whether `level >= topupTarget` was ever seen; that is what the `unplug` rule uses. Clear it when the top-up ends. Unplugging before the top-up reaches `topupTarget` does not end it: the phase becomes `on-battery` and the top-up carries on.
 
@@ -552,7 +556,18 @@ Examples:
 
 `config` events carry `key` `leave.<day>` (for `schedule.set`) or a config key, and the new value. Only real changes are logged.
 
-**Order inside one poll or command.** When one poll or command produces several events, they are appended in this order: `device-error` / `device-ok`, then `topup-start` / `topup-end`, then `mode`, then `skipped` / `missed`, then `phase`, then `config`, then `warning`. Within one poll a device event comes from the read, the policy pass follows, and the schedule check comes last, so in practice that order also matches the order of the work.
+**Order inside one poll or command.** Events are appended in the order the work happens; they are never grouped by type. Within a poll: first the events of the read (`device-error` / `device-ok`), then the events of the policy pass (a `mode` from an unplug rule, then its `phase`), then the events of the schedule check. A top-up start or end logs `topup-start` / `topup-end`, then `mode`, then the `phase` (if any) from the follow-up policy pass (§8.5). A client command logs its own events in the order the work happens; for `mode` during a top-up that is `topup-end`, `mode`, then the `phase` of the follow-up pass.
+
+Worked example: a poll at clock `1797228000000` whose policy pass changes the phase and whose schedule check then starts a top-up (its `startAt` is `1797227400000` and its leave is `1797229800000`). Mode `hold`, target 60, `topupTarget` 90, level 70, the band memory `none`, the phase `holding` before the poll.
+
+```json
+{"t": 1797228000000, "type": "phase", "phase": "sailing", "prev": "holding"}
+{"t": 1797228000000, "type": "topup-start", "leaveAt": 1797229800000, "startAt": 1797227400000}
+{"t": 1797228000000, "type": "mode", "mode": "topup", "prev": "hold"}
+{"t": 1797228000000, "type": "phase", "phase": "charging", "prev": "sailing"}
+```
+
+The first `phase` comes from the policy pass (70 > 62, so hold sails). The schedule check then starts the top-up and logs `topup-start` and `mode`. The follow-up pass of the new `topup` mode logs the second `phase`: with the sail branches gone and 70 <= 90 - 5, it charges.
 
 **Rotation.** Before appending a line, if the append would make `events.jsonl` larger than 1048576 bytes, rotate first: delete `events.3.jsonl` if it exists, rename `events.2.jsonl` to `events.3.jsonl`, `events.1.jsonl` to `events.2.jsonl`, `events.jsonl` to `events.1.jsonl`. Then append to a fresh `events.jsonl`. So at most `.1` to `.3` are kept, newest first.
 
