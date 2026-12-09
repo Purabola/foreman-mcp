@@ -1,0 +1,15 @@
+{
+  "name": "ballast-reference",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Reference build of the Ballast daemon and CLI (see task/SPEC.md).",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "npm run build && node --test test/"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "@types/node": "^26.6.11"
+  }
+}
