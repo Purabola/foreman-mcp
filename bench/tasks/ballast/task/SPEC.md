@@ -289,6 +289,8 @@ Rules for a client `mode` command:
 - If the requested mode is `full` and the base is not `full`, `prevMode = base`.
 - The mode becomes the requested one. A `mode` command for the mode already in force changes nothing and logs no event.
 
+`mode hold <target>` with the mode already `hold` is the one exception, and only when the target differs: it changes only the target — `state.json` is written, no event is logged (there is no target event), and a policy pass runs at once on the same terms as any other mode change (see below), so the new band applies before the reply. With the same target the command changes nothing.
+
 The initial `prevMode` is `hold`.
 
 **A mode change takes effect at once.** When the mode changes outside a policy pass — a client `mode` command, or a top-up start or end in the schedule check — the daemon runs a policy pass right after it, before it replies or moves on, so `status` already shows the new phase and the commands for the new mode have been sent. Inside a policy pass, the pass simply continues with the new mode. This does not apply while the daemon is in `device-error` or has no good reading yet. The follow-up pass appends its events after the ones that caused it: a top-up start logs `topup-start`, `mode`, then `phase`.
