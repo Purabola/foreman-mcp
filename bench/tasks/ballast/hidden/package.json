@@ -1,0 +1,16 @@
+{
+  "name": "foreman-bench-hidden-ballast",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Black-box hidden suite for the Ballast benchmark build. See README.md.",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "test": "node --test test/",
+    "selftest": "node --test test/",
+    "install-suite": "node install.mjs"
+  }
+}
