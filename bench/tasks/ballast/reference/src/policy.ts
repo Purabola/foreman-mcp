@@ -266,6 +266,9 @@ export async function finishTopup(
   if (prev !== restored) {
     core.mode = restored;
     if (prev === "full") core.reached100 = false;
+    // §11.2: every mode change is on disk at once, so state.json shows the
+    // restored mode as soon as `topup-end` is logged.
+    writeState(core);
     core.emit({ type: "mode", mode: core.mode, prev });
   }
   await runPolicy();

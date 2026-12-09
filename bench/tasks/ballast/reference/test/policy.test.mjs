@@ -551,6 +551,7 @@ test("a client mode during a top-up cancels it and logs topup-end, mode, then ph
   });
   assert.deepEqual(rig.events[1], { type: "mode", mode: "full", prev: "topup", t: T0 });
   assert.equal(rig.readState().lastSchedule.result, "cancelled");
+  assert.equal(rig.readState().mode, "full");
 });
 
 test("a client mode command for the base mode still ends the top-up", async (t) => {
@@ -628,6 +629,9 @@ test("finishTopup restores prevMode and records done", async (t) => {
     t: T0,
   });
   assert.equal(rig.readState().lastSchedule.result, "done");
+  // §11.2: the restored mode is on disk as soon as the top-up ends.
+  assert.equal(rig.readState().mode, "hold");
+  assert.equal(rig.readState().prevMode, "hold");
 });
 
 test("unplugging a top-up at or above topupTarget ends it; below it does not", async (t) => {
@@ -651,6 +655,7 @@ test("unplugging a top-up at or above topupTarget ends it; below it does not", a
     t: T0,
   });
   assert.equal(ended.core.phase, "on-battery");
+  assert.equal(ended.readState().mode, "hold", "state.json has the restored mode");
 
   const running = makeRig(t, {
     mode: "topup",
