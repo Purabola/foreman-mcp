@@ -64,7 +64,16 @@ export function lockTargets({ root, ownRunDir, hiddenRoot, repo = process.env.BE
     if (dir === ownRunDir || name.startsWith("dry-")) continue;
     targets.push(dir);
   }
-  return [...new Set(targets)].filter((target) => fs.existsSync(target));
+  return outermost([...new Set(targets)].filter((target) => fs.existsSync(target)));
+}
+
+// Drop every target inside another target. Locking the outer folder (mode 000)
+// already hides what is inside, and a chmod on a path inside a locked folder
+// fails with EACCES: ~/.foreman-bench and ~/.foreman-bench/hidden both came
+// from the descriptors.
+export function outermost(targets) {
+  const resolved = targets.map((target) => path.resolve(target));
+  return targets.filter((_, i) => !resolved.some((other, j) => j !== i && resolved[i].startsWith(other + path.sep)));
 }
 
 function modeOf(target) {
@@ -119,7 +128,18 @@ export function lock({ root, runId, targets }) {
   fs.mkdirSync(root, { recursive: true });
   const file = lockFile(root);
   fs.writeFileSync(file, JSON.stringify({ runId, at: Date.now(), entries }, null, 2) + "\n");
-  for (const entry of entries) fs.chmodSync(entry.path, 0);
+  // A failed chmod gives back what was already locked before it throws, so a
+  // run that cannot lock never leaves the machine half locked.
+  const done = [];
+  try {
+    for (const entry of entries) {
+      fs.chmodSync(entry.path, 0);
+      done.push(entry);
+    }
+  } catch (error) {
+    restoreEntries(file, done.reverse());
+    throw error;
+  }
   fs.chmodSync(file, 0);
 
   let result = null;

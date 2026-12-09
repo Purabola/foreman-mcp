@@ -207,6 +207,36 @@ test("lock sets chmod 000, unlock restores modes and reports tampering", (t) => 
   assert.equal(held.unlock(), result, "unlock is idempotent");
 });
 
+test("a nested target is dropped, and a lock that cannot finish gives everything back", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-lock-nest-"));
+  t.after(() => {
+    for (const p of [path.join(dir, "outer"), path.join(dir, "outer", "inner"), path.join(dir, "first")]) {
+      try { fs.chmodSync(p, 0o755); } catch { /* gone */ }
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const outer = path.join(dir, "outer");
+  const inner = path.join(outer, "inner");
+  const first = path.join(dir, "first");
+  fs.mkdirSync(inner, { recursive: true, mode: 0o755 });
+  fs.mkdirSync(first, { mode: 0o755 });
+
+  // lockTargets keeps only the outer folder: the real case was ~/.foreman-bench
+  // and ~/.foreman-bench/hidden both coming from the task descriptors.
+  const root = path.join(dir, "root");
+  fs.mkdirSync(root);
+  const targets = lockTargets({ root, ownRunDir: null, hiddenRoot: outer, repo: false });
+  assert.ok(targets.includes(outer));
+  assert.ok(!targets.includes(inner), "a path inside another target is not locked on its own");
+
+  // Given a nested list anyway, lock() fails on the inner path and restores
+  // what it had already locked, leaving no lock.json behind.
+  assert.throws(() => lock({ root, runId: "r-nest", targets: [first, outer, inner] }), /EACCES|EPERM/);
+  assert.equal(fs.statSync(first).mode & 0o777, 0o755);
+  assert.equal(fs.statSync(outer).mode & 0o777, 0o755);
+  assert.ok(!fs.existsSync(path.join(root, "lock.json")));
+});
+
 test("a stale lock from a killed run is restored", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-lock-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
