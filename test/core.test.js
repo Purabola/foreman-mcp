@@ -229,3 +229,71 @@ test("a run that called done is never retried", async () => {
   assert.equal(m.state, "done");
   assert.equal(m.autoRetries, undefined);
 });
+// ── the builder context cap ──
+// OpenCode reads a project-level opencode.json for the directory a session runs
+// in, so a builder's worktree carries one that lowers the model's window. It
+// must never reach a commit.
+function gitIn(cwd, ...args) {
+  return C.git(cwd, ...args);
+}
+
+function gitProject(name) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `foreman-cap-${name}-`));
+  gitIn(root, "init", "-q", ".");
+  fs.writeFileSync(path.join(root, "README.md"), "probe\n");
+  gitIn(root, "add", "-A");
+  gitIn(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "one");
+  return root;
+}
+
+test("the cap config names the model from FOREMAN_MODEL and only its window", () => {
+  const text = C.builderConfigText(400_000);
+  const parsed = JSON.parse(text);
+  assert.equal(parsed.providers["opencode-go"].models["deepseek-v4.1-flash"].limit.context, 400_000);
+  assert.deepEqual(Object.keys(parsed.providers["opencode-go"].models["deepseek-v4.1-flash"]), ["limit"]);
+  assert.equal(C.BUILDER_CONTEXT, 400_000, "400k by default");
+});
+
+test("a build task's worktree gets the cap and the file is git-excluded", () => {
+  const root = gitProject("build");
+  const wt = path.join(root, "wt", "w1");
+  gitIn(root, "worktree", "add", "-q", "-b", "foreman/w1", wt);
+  const id = "tcap1";
+  makeTask(id, { project: root, cwd: wt, branch: "foreman/w1", base: "HEAD" });
+
+  assert.equal(C.applyBuilderContextCap(C.meta(id)), "capped");
+  const file = path.join(wt, C.BUILDER_CONFIG);
+  assert.equal(fs.readFileSync(file, "utf8"), C.builderConfigText());
+  assert.equal(C.excludedFromCommit(wt), true, "the file is in the checkout's exclude");
+
+  // commitWorktree stages everything; the generated config stays out.
+  C.commitWorktree(id);
+  const committed = gitIn(wt, "show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean);
+  assert.deepEqual(committed.includes(C.BUILDER_CONFIG), false, `committed: ${committed.join(",")}`);
+
+  // A second run reuses the same file without touching anything else.
+  assert.equal(C.applyBuilderContextCap(C.meta(id)), "capped");
+  assert.equal(fs.readFileSync(file, "utf8"), C.builderConfigText());
+});
+
+test("a scout task in the main checkout is left alone", () => {
+  const root = gitProject("scout");
+  const id = "tcap2";
+  makeTask(id, { project: root, cwd: root, mode: "scout" });
+  assert.equal(C.applyBuilderContextCap(C.meta(id)), "not-build");
+  assert.equal(fs.existsSync(path.join(root, C.BUILDER_CONFIG)), false);
+});
+
+test("a project with its own tracked opencode.json keeps it and gets no cap", () => {
+  const root = gitProject("own");
+  const own = '{"model":"orcarouter/x"}\n';
+  fs.writeFileSync(path.join(root, C.BUILDER_CONFIG), own);
+  gitIn(root, "add", "-A");
+  gitIn(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "own config");
+  const id = "tcap3";
+  makeTask(id, { project: root, cwd: root });
+  assert.equal(C.applyBuilderContextCap(C.meta(id)), "project-own");
+  assert.equal(fs.readFileSync(path.join(root, C.BUILDER_CONFIG), "utf8"), own);
+  const line = readLog().filter((l) => l.to === id && l.kind === "context").pop();
+  assert.match(line.text, /no context cap: the project has its own opencode\.json/);
+});

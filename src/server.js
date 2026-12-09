@@ -82,15 +82,27 @@ export function waitingLine(running, open = []) {
   return `No events yet. Still running: ${parts.join("; ")}. Call wait_any again.`;
 }
 
+// ─────────────────────── placeholder warnings ───────────────────────
+// A spec may legitimately contain a marker like ${YYYYMMDD} (a run-id format),
+// so a placeholder is a warning, not a rejection: refusing the whole call once
+// made Opus rewrite a 67 KB batch (3 minutes, ~17k output tokens). The tasks
+// start as normal and the tool result ends with the warning.
+const PLACEHOLDER = /@[A-Z][A-Z0-9_]{2,}@|\{\{\s*[\w.-]+\s*\}\}|<<[A-Z][A-Z0-9_]{2,}>>|\$\{[A-Z][A-Z0-9_]{2,}\}/;
+
+// `label` reads as "<label> contains <match>": "task k1 spec", "common_spec".
+export function placeholderWarning(label, spec) {
+  const m = spec.match(PLACEHOLDER);
+  if (!m) return "";
+  return `Warning: ${label} contains ${m[0]}, which looks like an unexpanded placeholder. If it was meant literally, ignore this; otherwise send the fix with reply(task_id, ...).`;
+}
+
 // ───────────────────────── planner face (Claude Code) ─────────────────────────
 function planner() {
   const root = (p) => C.repoRoot(p || process.cwd());
-  // Catch specs that still hold a template marker the architect meant to expand.
-  const PLACEHOLDER = /@[A-Z][A-Z0-9_]{2,}@|\{\{\s*[\w.-]+\s*\}\}|<<[A-Z][A-Z0-9_]{2,}>>|\$\{[A-Z][A-Z0-9_]{2,}\}/;
-  function checkSpec(label, spec) {
-    const m = spec.match(PLACEHOLDER);
-    if (m) throw new Error(`${label}: the spec still contains the placeholder "${m[0]}". Expand it (or put shared text in common_spec) and send again. Nothing was started.`);
-  }
+  const warnText = (warnings) => {
+    const lines = warnings.filter(Boolean);
+    return lines.length ? `\n${lines.join("\n")}` : "";
+  };
 
   const taskShape = {
     title: z.string().describe("Short task name"),
@@ -116,10 +128,11 @@ function planner() {
       depends_on: z.array(z.string()).default([]).describe("Task ids that must be merged (build) or done (scout) first"),
       project: z.string().optional().describe("Repo path; defaults to the current project") },
     wrap(async ({ depends_on, project, ...t }) => {
-      const proj = root(project); checkSpec(t.title, t.spec);
-      const warn = C.git(proj, "status", "--porcelain") ? "\nNote: main checkout has uncommitted changes; builders work from the last commit and do not see them." : "";
+      const proj = root(project);
+      const warns = warnText([placeholderWarning(`task "${t.title}" spec`, t.spec)]);
       const id = queueOne(t, proj, depends_on);
-      return ok(startedReport([id]) + warn + "\nCall wait_any to get questions and results.");
+      const dirty = C.git(proj, "status", "--porcelain") ? "\nNote: main checkout has uncommitted changes; builders work from the last commit and do not see them." : "";
+      return ok(startedReport([id]) + dirty + "\nCall wait_any to get questions and results." + warns);
     }));
 
   server.tool("delegate_batch",
@@ -129,8 +142,10 @@ function planner() {
       project: z.string().optional() },
     wrap(async ({ tasks, common_spec, project }) => {
       const proj = root(project); const keyToId = {}; const ids = [];
-      if (common_spec) checkSpec("common_spec", common_spec);
-      for (const t of tasks) checkSpec(`task ${t.key}`, t.spec);
+      const warns = warnText([
+        ...(common_spec ? [placeholderWarning("common_spec", common_spec)] : []),
+        ...tasks.map((t) => placeholderWarning(`task ${t.key} spec`, t.spec)),
+      ]);
       if (common_spec) tasks = tasks.map((t) => ({ ...t, spec: `${common_spec.trim()}\n\n--- THIS TASK ---\n${t.spec}` }));
       const keys = new Set(tasks.map((t) => t.key));
       for (const t of tasks) for (const a of t.after) if (!keys.has(a) && !C.meta(a)) return fail(`Task ${t.key}: unknown dependency "${a}"`);
@@ -143,8 +158,8 @@ function planner() {
         const id = queueOne(t, proj, after.map((a) => keyToId[a] || a));
         keyToId[key] = id; ids.push(id);
       }
-      const warn = C.git(proj, "status", "--porcelain") ? "\nNote: main checkout has uncommitted changes; builders do not see them." : "";
-      return ok(`key → task\n${Object.entries(keyToId).map(([k, v]) => `${k} → ${v}`).join("\n")}\n\n${startedReport(ids)}${warn}\nCall wait_any.`);
+      const dirty = C.git(proj, "status", "--porcelain") ? "\nNote: main checkout has uncommitted changes; builders do not see them." : "";
+      return ok(`key → task\n${Object.entries(keyToId).map(([k, v]) => `${k} → ${v}`).join("\n")}\n\n${startedReport(ids)}${dirty}\nCall wait_any.${warns}`);
     }));
 
   server.tool("plan",

@@ -286,6 +286,59 @@ test("a split assistant message still times its thought, live", async () => {
   }
 });
 
+test("a streamed tool input shows the writing phase with its bytes, then the tool phase", async () => {
+  const f = fixture();
+  try {
+    await f.manager.send(KEY, "use the writing turn please");
+    await until(() => phaseOf(f.manager) === "idle", "the turn to end");
+
+    const lives = f.events.flatMap((event) => (event.type === "opus" ? [event.data.live] : []));
+    const writing = lives.filter((live) => live?.phase === "writing");
+    assert.ok(writing.length > 0, "a live writing phase was sent");
+    assert.equal(writing[0]?.tool, "foreman.delegate_batch", "foreman tools read as foreman.x");
+    assert.equal(writing[0]?.bytes, 0);
+    assert.equal(typeof writing[0]?.since, "number");
+    // The byte count grows while the input streams, at most once a second.
+    const counts = writing.map((live) => live?.bytes ?? 0);
+    assert.ok(counts[counts.length - 1] > 0, `bytes grew: ${counts.join(",")}`);
+    for (let i = 1; i < counts.length; i++) assert.ok(counts[i] >= counts[i - 1], `monotonic: ${counts.join(",")}`);
+    assert.ok(writing.length <= 6, `not one event per delta (${writing.length})`);
+    // The input is complete before the tool runs: the live phase turns to tool.
+    const order = lives
+      .map((live, index) => ({ phase: live?.phase, index }))
+      .filter((entry) => entry.phase === "writing" || entry.phase === "tool");
+    assert.ok(order.some((entry) => entry.phase === "tool"), "a tool phase follows");
+    assert.equal(f.manager.states([KEY])[0].live, null, "nothing is live after the turn");
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("the message_delta usage gives the message its exact tokens and speed", async () => {
+  const f = fixture();
+  try {
+    await f.manager.send(KEY, "use the writing turn please");
+    await until(() => phaseOf(f.manager) === "idle", "the turn to end");
+
+    const state = f.manager.states([KEY])[0];
+    // The tool-call message's assistant line repeats the placeholder (3); the
+    // manager records the streamed message_delta usage (900) instead.
+    assert.ok(state.tokens.output > 900, `output ${state.tokens.output}`);
+    assert.ok(state.speed.avgTokPerSec !== null, "a generation speed was measured");
+    assert.ok((state.speed.avgTokPerSec ?? 0) > 0, `speed ${String(state.speed.avgTokPerSec)}`);
+
+    // The record is in the session file, so a restart reads the same numbers.
+    const file = path.join(f.home, "opus", `${KEY}.${state.sessionId}.jsonl`);
+    const records = readJsonLines(file).filter((line) => line.type === "message_usage");
+    assert.equal(records.length, 1, "one usage record per message with a message_delta");
+    assert.equal(records[0].id, "msg_1_2");
+    const usage = records[0].usage as Record<string, unknown>;
+    assert.equal(usage.output_tokens, 900);
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("a permission request round trip allows the tool with its own input", async () => {
   const f = fixture();
   try {

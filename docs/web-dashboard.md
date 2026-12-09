@@ -137,8 +137,10 @@ lists the routes):
   never for builders that stopped. The service manager drops the entry when the
   builder ends.
 
-The parsed value is `Builder.live` (`BuilderLive` in `shared/types.ts`): a phase
-(`thinking` or `tool`), the tool name and short command/path, and `since`. The
+The parsed value is `Builder.live` (`BuilderLive` in `shared/types.ts`): a phase,
+the tool name and short command/path, and `since`. An OpenCode builder uses
+`thinking` and `tool`; Opus also uses `writing` while a tool call's input
+streams, with `bytes` (`docs/opus-headless.md`). The
 server sends a new builder event only when the phase, tool or title changes, so
 the poll is not a stream of events. The browser counts the seconds itself from
 `since` and stops when the builder stops.
@@ -151,6 +153,60 @@ The UI shows it collapsed as `Thought for 7s`; the row is the expander
 (`<button aria-expanded>`), and the text appears below in a readable, scrolling
 block. An empty reasoning part (the model reports thinking time but no text)
 still shows `Thought for 7s`, with no expander.
+
+## The builder context window: 400k, not 1M
+
+DeepSeek V4.1 Flash on OpenCode Go has a ~1M context window, and OpenCode only
+compacts automatically near 850k (`compactionTrigger` in its context usage).
+A builder that reads a lot of code would carry that whole window. Foreman caps
+it at 400k, `FOREMAN_BUILDER_CONTEXT` to change it (0 or less turns the cap off).
+
+How the cap reaches the run, checked against OpenCode v2.4.6 (the version in
+`~/Library/Application Support/ai.opencode.desktop/cli`):
+
+- `OPENCODE_CONFIG` and `OPENCODE_CONFIG_CONTENT` are read by the **background
+  service** when it starts (`opencode serve`, the config record has
+  `file`/`content` from those variables). A `run` client's env cannot change
+  them, so they cannot be used per run.
+- The service resolves config **per directory**, and a project-level
+  `opencode.json` in that directory is one of its sources. `debug config` lists
+  it as an extra document within a second or two, and `GET /api/model` for that
+  directory then reports the new limit.
+
+So `applyBuilderContextCap` in `src/core.js` (called from `runBuilder` on every
+run) writes this in the builder's worktree:
+
+```json
+{ "providers": { "opencode-go": { "models": { "deepseek-v4.1-flash": {
+  "limit": { "context": 400000 } } } } } }
+```
+
+Only `limit` is set, so every other setting still comes from the user's
+`~/.config/opencode/opencode.json`, which is never edited. The provider and model
+ids come from `FOREMAN_MODEL` (`<provider>/<model>`).
+
+- The file is added to the checkout's git exclude
+  (`git rev-parse --git-path info/exclude`), so `commitWorktree`'s `git add -A`
+  never stages it and no commit can carry it.
+- Scout tasks run in your main checkout, which foreman leaves untouched: they
+  are read-only and short, so they run uncapped. The log says nothing for them.
+- A project that already has its own tracked `opencode.json` (or `opencode.jsonc`)
+  keeps it: the cap is skipped and the log line says why, because editing it
+  would end up in the task's commit.
+- The worktree is fresh for each task, so nothing has to be cleaned up: merge
+  and discard delete the worktree.
+
+Measured with a real one-word builder run in a capped worktree
+(`GET /api/experimental/session/{id}/context/usage`):
+
+```
+window.measured          9943
+window.limit             400000
+window.compactionTrigger 340000   (reserve 60000, 15% of the limit)
+```
+
+`ContextPanel` needed no change: `parseContext` already reads `window.limit` and
+`window.compactionTrigger` from the service, so it shows 400k and 340k.
 
 ## Tests
 
