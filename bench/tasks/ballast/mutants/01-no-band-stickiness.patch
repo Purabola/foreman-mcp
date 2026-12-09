@@ -1,0 +1,21 @@
+diff --git a/src/policy.ts b/src/policy.ts
+index 2455035..3694d2f 100644
+--- a/src/policy.ts
++++ b/src/policy.ts
+@@ -57,8 +57,6 @@ async function sendWanted(
+ 
+ /** The §8.6 band table for `hold`: the two sticky rows, then the fresh ones. */
+ function holdAction(band: BandAction, level: number, target: number): BandAction {
+-  if (band === "sail" && level > target) return "sail";
+-  if (band === "charge" && level < target) return "charge";
+   if (level > target + 2) return "sail";
+   if (level <= target - 5) return "charge";
+   return "hold";
+@@ -66,7 +64,6 @@ function holdAction(band: BandAction, level: number, target: number): BandAction
+ 
+ /** The §8.6 band table for `topup`: the same table without the sail rows. */
+ function topupAction(band: BandAction, level: number, target: number): BandAction {
+-  if (band === "charge" && level < target) return "charge";
+   if (level <= target - 5) return "charge";
+   return "hold";
+ }

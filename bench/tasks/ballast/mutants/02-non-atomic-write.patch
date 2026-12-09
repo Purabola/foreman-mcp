@@ -1,0 +1,43 @@
+diff --git a/src/persist.ts b/src/persist.ts
+index bf20118..de84831 100644
+--- a/src/persist.ts
++++ b/src/persist.ts
+@@ -17,6 +17,7 @@ import {
+   renameSync,
+   statSync,
+   unlinkSync,
++  writeFileSync,
+   writeSync,
+ } from "node:fs";
+ import { basename, dirname, join } from "node:path";
+@@ -420,29 +421,7 @@ let tempCounter = 0;
+  * directory, fsync, then rename over the target.
+  */
+ export function atomicWriteFile(filePath: string, data: string): void {
+-  tempCounter += 1;
+-  const dir = dirname(filePath);
+-  const temp = join(
+-    dir,
+-    `${basename(filePath)}.tmp-${process.pid}-${tempCounter}`,
+-  );
+-  const fd = openSync(temp, "w");
+-  try {
+-    writeSync(fd, data);
+-    fsyncSync(fd);
+-  } finally {
+-    closeSync(fd);
+-  }
+-  try {
+-    renameSync(temp, filePath);
+-  } catch (err) {
+-    try {
+-      unlinkSync(temp);
+-    } catch {
+-      // Leftover temporary files are harmless (§11.3).
+-    }
+-    throw err;
+-  }
++  writeFileSync(filePath, data);
+ }
+ 
+ /** §11.1: writes `config.json` atomically. */
