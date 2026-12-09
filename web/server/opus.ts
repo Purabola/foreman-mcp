@@ -44,6 +44,9 @@ const DEFAULT_PERMISSION_MODE: OpusPermissionMode = "auto";
 const DEFAULT_IDLE_MIN = 60;
 const INIT_TIMEOUT_MS = 20_000;
 const STDERR_TAIL = 4000;
+// A streamed tool input can last minutes; the live byte count is updated at
+// most this often, not once per input_json_delta.
+const LIVE_BYTES_MS = 1_000;
 
 // The skills Opus keeps. Everything else found in ~/.claude/skills is turned
 // off in the generated settings file. FOREMAN_OPUS_SKILLS overrides the list.
@@ -233,9 +236,12 @@ interface Runtime {
   stderr: string;
   messageStart: number | null;           // message_start of the current message
   messageFirst: number | null;           // its first content delta: when generation began
+  messageId: string | null;              // its id, for the message_usage record
+  messageUsage: Rec | null;              // its usage so far, from message_delta
   live: BuilderLive | null;              // what the model or a tool is doing right now
   thinkingStarts: Map<number, number>;   // block index -> content_block_start time
   thinkingTimes: Map<number, { start: number; end: number }>; // finished thinking blocks
+  toolWrite: ToolWrite | null;           // the tool input that is streaming right now
   initWaiters: InitWaiter[];
   pending: Map<string, PermissionRequest>;
   idleTimer: NodeJS.Timeout | null;
@@ -245,6 +251,16 @@ interface ProjectSettings {
   model: string;
   effort: OpusEffort;
   permissionMode: OpusPermissionMode;
+}
+
+// A tool call whose input is still streaming: a large delegate_batch can take
+// minutes to write, so the pane shows the phase and the bytes so far.
+interface ToolWrite {
+  index: number | undefined;  // content block index of the tool_use block
+  name: string;               // the tool's real name
+  bytes: number;              // input chars streamed so far
+  since: number;              // when the input started streaming
+  emittedAt: number;          // when the live state last showed a new byte count
 }
 
 interface FileParse {
@@ -272,6 +288,12 @@ function firstLine(s: string, max = 160): string {
     if (t) return clip(t, max);
   }
   return "";
+}
+
+// "mcp__foreman__wait_any" reads as "foreman.wait_any" in the pane.
+function displayTool(name: string): string {
+  const prefix = "mcp__foreman__";
+  return name.startsWith(prefix) ? `foreman.${name.slice(prefix.length)}` : name;
 }
 
 function emptyParse(): ClaudeParse {
@@ -596,9 +618,12 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       stderr: "",
       messageStart: null,
       messageFirst: null,
+      messageId: null,
+      messageUsage: null,
       live: null,
       thinkingStarts: new Map(),
       thinkingTimes: new Map(),
+      toolWrite: null,
       initWaiters: [],
       pending: new Map(),
       idleTimer: null,
@@ -739,8 +764,9 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     emitState(rt);
   }
 
-  // The live line ("Thinking · 4s", "Waiting for output · Bash ...") changes
-  // only when the phase, tool or title changes; the browser counts the seconds.
+  // The live line ("Thinking · 4s", "Writing Bash · 12 KB", "Waiting for
+  // output · Bash ...") changes only when the phase, tool, title or byte count
+  // changes; the browser counts the seconds.
   function setLive(rt: Runtime, live: BuilderLive | null): void {
     const same =
       rt.live === live ||
@@ -748,7 +774,8 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
         live !== null &&
         rt.live.phase === live.phase &&
         rt.live.tool === live.tool &&
-        rt.live.title === live.title);
+        rt.live.title === live.title &&
+        rt.live.bytes === live.bytes);
     if (same) return;
     rt.live = live;
     emitState(rt);
@@ -845,6 +872,9 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     rt.child = null;
     rt.messageStart = null;
     rt.messageFirst = null;
+    rt.messageId = null;
+    rt.messageUsage = null;
+    rt.toolWrite = null;
     rt.thinkingStarts.clear();
     rt.thinkingTimes.clear();
     clearLive(rt);
@@ -868,6 +898,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
   function killProcess(rt: Runtime, reason: StopReason): void {
     const child = rt.child;
     rt.live = null;
+    rt.toolWrite = null;
     rt.thinkingStarts.clear();
     rt.thinkingTimes.clear();
     if (!child || child.exitCode !== null) {
@@ -1013,19 +1044,47 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       if (info.kind === "start") {
         rt.messageStart = receivedAt;
         rt.messageFirst = null;
+        rt.messageId = info.messageId ?? null;
+        rt.messageUsage = null;
+        rt.toolWrite = null;
         // Thinking timings belong to one assistant message: a new one starts now.
         rt.thinkingStarts.clear();
         rt.thinkingTimes.clear();
         return;
       }
+      if (info.kind === "usage") {
+        // The message's usage so far, final when message_stop arrives. It is
+        // written to the session file at the end of the message so the parser
+        // has the real output count (the assistant lines of a split message
+        // only repeat the message_start placeholder).
+        rt.messageUsage = info.usage ?? null;
+        return;
+      }
       if (info.kind === "stop") {
+        const record: Rec = { type: "message_usage", t: receivedAt };
+        if (rt.messageId) record.id = rt.messageId;
+        if (rt.messageUsage) record.usage = rt.messageUsage;
         rt.messageStart = null;
+        rt.messageId = null;
+        rt.messageUsage = null;
+        rt.toolWrite = null;
+        if (record.id !== undefined && record.usage !== undefined && rt.current) {
+          appendLine(rt, record);
+          syncActions(rt);
+          emitState(rt);
+        }
         return;
       }
       if (info.kind === "block_start") {
         if (info.blockType === "thinking" && info.index !== undefined) {
           rt.thinkingStarts.set(info.index, receivedAt);
           setLive(rt, { phase: "thinking", since: receivedAt });
+        }
+        if (info.blockType === "tool_use") {
+          // A tool call's input streams next: minutes for a big delegate_batch.
+          const name = info.blockName || "tool";
+          rt.toolWrite = { index: info.index, name, bytes: 0, since: receivedAt, emittedAt: receivedAt };
+          setLive(rt, { phase: "writing", tool: displayTool(name), bytes: 0, since: receivedAt });
         }
         return;
       }
@@ -1036,6 +1095,12 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
           rt.thinkingTimes.set(info.index, { start, end: receivedAt });
           clearLive(rt);
         }
+        const write = rt.toolWrite;
+        if (write && (info.index === undefined || info.index === write.index)) {
+          // The input is complete: the tool runs as soon as the CLI starts it.
+          rt.toolWrite = null;
+          setLive(rt, { phase: "tool", tool: displayTool(write.name), since: receivedAt });
+        }
         return;
       }
       // The first content delta of the message (text, thinking or tool input)
@@ -1044,6 +1109,15 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       if (info.text) {
         emit({ type: "opus_text", project: rt.project, text: info.text });
         if (rt.phase !== "needs_permission" && rt.phase !== "thinking") setPhase(rt, "thinking");
+      } else if (info.inputBytes !== undefined && rt.toolWrite) {
+        // Tool input: the pane shows how much has been written, at most once a
+        // second (the event stream carries one delta per fragment).
+        const write = rt.toolWrite;
+        write.bytes += info.inputBytes;
+        if (receivedAt - write.emittedAt >= LIVE_BYTES_MS) {
+          write.emittedAt = receivedAt;
+          setLive(rt, { phase: "writing", tool: displayTool(write.name), bytes: write.bytes, since: write.since });
+        }
       }
       return;
     }
@@ -1169,16 +1243,17 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
         // A finished tool call with no result yet: the pane shows it waiting.
         // Foreman tools read as "foreman.diff", not the raw MCP name.
         if (complete) {
-          const short = name.startsWith("mcp__foreman__")
-            ? `foreman.${name.slice("mcp__foreman__".length)}`
-            : name;
-          const live: BuilderLive = { phase: "tool", tool: short, since: receivedAt };
+          rt.toolWrite = null;
+          const live: BuilderLive = { phase: "tool", tool: displayTool(name), since: receivedAt };
           if (label) live.title = clip(label, 120);
           setLive(rt, live);
         }
       } else {
         setPhase(rt, "thinking");
-        if (complete) clearLive(rt);
+        if (complete) {
+          rt.toolWrite = null;
+          clearLive(rt);
+        }
       }
       emitState(rt);
       return;
@@ -1189,6 +1264,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       if (typeof message.content === "string") return; // our own record, kept below
       appendLine(rt, { ...parsed, t: receivedAt });
       syncActions(rt);
+      rt.toolWrite = null;
       clearLive(rt);
       setPhase(rt, "thinking");
       emitState(rt);
@@ -1200,6 +1276,9 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       syncActions(rt);
       rt.messageStart = null;
       rt.messageFirst = null;
+      rt.messageId = null;
+      rt.messageUsage = null;
+      rt.toolWrite = null;
       rt.thinkingStarts.clear();
       rt.thinkingTimes.clear();
       clearLive(rt);
@@ -1389,6 +1468,9 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     rt.emitted.clear();
     rt.messageStart = null;
     rt.messageFirst = null;
+    rt.messageId = null;
+    rt.messageUsage = null;
+    rt.toolWrite = null;
     rt.thinkingStarts.clear();
     rt.thinkingTimes.clear();
     rt.live = null;

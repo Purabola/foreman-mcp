@@ -51,6 +51,11 @@ export function ensureService() {
 export const MODEL = process.env.FOREMAN_MODEL || "opencode-go/deepseek-v4.1-flash"; // DeepSeek V4.1 Flash 1017 on OpenCode Go
 // No limit unless FOREMAN_MAX_PARALLEL is set to a positive number.
 export const MAX_PARALLEL = Number(process.env.FOREMAN_MAX_PARALLEL) > 0 ? Number(process.env.FOREMAN_MAX_PARALLEL) : Infinity;
+// The context window a builder gets. DeepSeek V4.1 Flash on OpenCode Go has a
+// ~1M window and compacts only near 850k, so a long task would carry a window
+// nobody wants to pay for: the cap makes OpenCode compact long before that.
+// 0 or less turns the cap off.
+export const BUILDER_CONTEXT = Number(process.env.FOREMAN_BUILDER_CONTEXT || 400_000);
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const now = () => new Date().toISOString();
@@ -87,11 +92,89 @@ export function repoRoot(dir) {
 export const projectKey = (p) => crypto.createHash("sha1").update(p).digest("hex").slice(0, 12);
 export const clip = (s, n = 4000) => (s.length > n ? s.slice(0, n / 2) + `\n…[${s.length - n} chars cut]…\n` + s.slice(-n / 2) : s);
 
+// ── the builder's context window ──
+//
+// OpenCode resolves its config per directory: the background service reads an
+// opencode.json in the folder a session runs in (checked with OpenCode v2.4.6).
+// Its own env config (OPENCODE_CONFIG, OPENCODE_CONFIG_CONTENT) is read when the
+// service starts, so it cannot be set for one run. A builder therefore gets a
+// small opencode.json in its worktree, and the file is added to that checkout's
+// git exclude so commitWorktree never commits it.
+//
+// The user's ~/.config/opencode/opencode.json is never touched, and neither is
+// the main checkout: scout tasks run there, read-only, uncapped.
+export const BUILDER_CONFIG = "opencode.json";
+
+// The config that lowers the model's window. Only the limit is set, so every
+// other setting still comes from the user's own config.
+export function builderConfigText(limit = BUILDER_CONTEXT) {
+  const slash = MODEL.indexOf("/");
+  const provider = slash > 0 ? MODEL.slice(0, slash) : "opencode";
+  const model = slash > 0 ? MODEL.slice(slash + 1) : MODEL;
+  return (
+    JSON.stringify({ providers: { [provider]: { models: { [model]: { limit: { context: limit } } } } } }, null, 2) + "\n"
+  );
+}
+
+// True when `name` is in this checkout's exclude file (the per-worktree one).
+export function excludedFromCommit(cwd, name = BUILDER_CONFIG) {
+  try {
+    const file = excludePath(cwd);
+    return fs.readFileSync(file, "utf8").split("\n").some((line) => line.trim() === name);
+  } catch {
+    return false;
+  }
+}
+
+function excludePath(cwd) {
+  const file = git(cwd, "rev-parse", "--git-path", "info/exclude");
+  return path.isAbsolute(file) ? file : path.join(cwd, file);
+}
+
+export function ignoreBuilderConfig(cwd) {
+  if (excludedFromCommit(cwd)) return true;
+  const file = excludePath(cwd);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  fs.appendFileSync(file, `${text && !text.endsWith("\n") ? "\n" : ""}${BUILDER_CONFIG}\n`);
+  return true;
+}
+
+// Give this builder the context cap, or explain in the log why it gets none.
+export function applyBuilderContextCap(m) {
+  if (!(BUILDER_CONTEXT > 0)) return "off";
+  if (m.mode !== "build" || !m.cwd) return "not-build";
+  const file = path.join(m.cwd, BUILDER_CONFIG);
+  const text = builderConfigText();
+  try {
+    const tracked = git(m.cwd, "ls-files", "--", BUILDER_CONFIG, "opencode.jsonc").trim();
+    if (tracked) {
+      log("FOREMAN", m.id, "context", `no context cap: the project has its own ${tracked}`);
+      return "project-own";
+    }
+    if (fs.existsSync(file) && fs.readFileSync(file, "utf8") !== text) {
+      log("FOREMAN", m.id, "context", `no context cap: ${BUILDER_CONFIG} in the worktree is not foreman's`);
+      return "other-file";
+    }
+    ignoreBuilderConfig(m.cwd);
+    if (!fs.existsSync(file)) {
+      fs.writeFileSync(file, text);
+      log("FOREMAN", m.id, "context", `builder context capped at ${BUILDER_CONTEXT} tokens`);
+      return "capped";
+    }
+    return "capped";
+  } catch (e) {
+    log("FOREMAN", m.id, "context", `no context cap: ${String(e.message || e).slice(0, 200)}`);
+    return "failed";
+  }
+}
+
 // Start (or continue) an OpenCode session for a task. Detached, so builders
 // keep running if Claude Code restarts. Exit code goes to a file.
 export function runBuilder(id, message) {
   const m = meta(id);
   const dir = taskDir(id);
+  applyBuilderContextCap(m);
   const args = ["run", "--format", "json", "--thinking", "--auto", "-m", MODEL, "--agent", m.agent,
     "--session", m.session, "--title", `foreman ${id}: ${m.title}`, message];
   try { ensureService(); } catch { /* a builder can still try; it reports the failure itself */ }

@@ -1115,17 +1115,57 @@ textarea {
   color: var(--muted);
 }
 
+/* The pane fills the viewport so the grid can size its cells by count: the
+   toolbar keeps its height and the cards get what is left. */
+.builders-panel {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - var(--statusbar-h) - var(--sp-4) * 2);
+  min-height: 420px;
+}
+
+.builders-panel > .panel-head {
+  flex: none;
+}
+
+.builders-panel > .panel-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-height: 0;
+}
+
+.builders-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .builders-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: var(--sp-2);
+  height: 100%;
+  grid-auto-rows: minmax(0, 1fr);
 }
 
+/* Cells with a measured height: the grid is as tall as its rows need, and the
+   scroll box above it scrolls once there are more than 8 builders. */
+.builders-grid.is-fixed {
+  height: auto;
+}
+
+/* A card is a fixed-size tile: the grid row (or the measured cell height)
+   decides its size and nothing inside can stretch it. */
 .builder-card {
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
   min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
   padding: var(--sp-3);
   background: var(--panel-2);
   border: 1px solid var(--border);
@@ -1134,6 +1174,7 @@ textarea {
 
 .builder-head {
   display: flex;
+  flex: none;
   align-items: center;
   gap: var(--sp-2);
   min-width: 0;
@@ -1162,6 +1203,7 @@ textarea {
 
 .builder-meta {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-2);
@@ -1181,27 +1223,64 @@ textarea {
 
 .builder-actions {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 2px;
+  min-height: 0;
   min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .builder-actions .action-row {
+  flex: none;
   border-top: 1px solid var(--border);
 }
 
+/* Nothing in a card may push it wider than its cell. */
+.builder-actions .action-output-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.builder-actions .action-head {
+  min-width: 0;
+}
+
 .builder-asking {
+  display: -webkit-box;
+  flex: none;
   margin: 0;
   padding: var(--sp-2);
+  overflow: hidden;
   font-size: var(--fs-sm);
   color: var(--warn);
   overflow-wrap: anywhere;
   background: var(--warn-bg);
   border-radius: var(--r-btn);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* A short cell (2x4 or a scrolling grid on a laptop) spends its height on the
+   activity list: the footer figures are on the detail page. */
+.builder-card.is-compact .builder-footer {
+  display: none;
+}
+
+/* A cell too short for one whole action row shows the state and the live line
+   only: a half-cut row reads as a glitch, not as a list. */
+.builder-card.is-tight .builder-actions {
+  display: none;
+}
+
+.builder-live {
+  flex: none;
 }
 
 .builder-footer {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-1);

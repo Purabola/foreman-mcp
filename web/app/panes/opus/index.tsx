@@ -144,6 +144,55 @@ function SessionsMenu({ sessions, error }: SessionsMenuProps) {
   );
 }
 
+/** Several finished thoughts in a row become one row that expands. */
+function formatThoughtSpan(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${two(seconds % 60)}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ${two(minutes % 60)}m`;
+}
+
+interface ThoughtGroupProps {
+  actions: Action[];
+}
+
+/**
+ * A run of consecutive finished thoughts, with nothing visible between them,
+ * as one "6 thoughts · 16s" row. It expands to the individual thought rows.
+ */
+function ThoughtGroup({ actions }: ThoughtGroupProps) {
+  const [open, setOpen] = useState(false);
+  const total = actions.reduce((sum, action) => sum + (action.durationMs ?? 0), 0);
+  const label = `${actions.length} thoughts · ${formatThoughtSpan(total)}`;
+
+  return (
+    <div className="thought-group">
+      <button
+        type="button"
+        className="thought-group-head"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span className={open ? "thought-group-chevron is-open" : "thought-group-chevron"}>
+          <IconChevron size={12} />
+        </span>
+        <Tag tone="neutral">THINK</Tag>
+        <span className="thought-group-label">{label}</span>
+      </button>
+
+      {open && (
+        <div className="thought-group-body">
+          {actions.map((action) => (
+            <ActionRow key={action.id} action={action} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface ToolGroupProps {
   actions: Action[];
   /** Open while this turn is running; collapses when the turn ends. */
@@ -217,15 +266,20 @@ function MessageAttachments({ names }: { names: string[] }) {
   );
 }
 
+/**
+ * An Opus message renders its full text: the action carries the whole block in
+ * `output` and a short one-line label in `title` (parse/claude.ts). A session
+ * file written before that change carries only the text after the first line
+ * in `output`, so a title that the output does not start with still leads.
+ */
 function messageText(action: Action): string {
-  if (
-    action.output === undefined ||
-    action.output.length === 0 ||
-    action.output === action.title
-  ) {
-    return action.title;
-  }
-  return `${action.title}\n\n${action.output}`;
+  const output = action.output;
+  if (output === undefined || output.length === 0) return action.title;
+
+  const label = action.title.trim().replace(/…$/, "").trim();
+  const whole = output.trimStart();
+  if (label.length > 0 && !whole.startsWith(label)) return `${action.title}\n\n${output}`;
+  return output;
 }
 
 function OpusMessage({ action }: { action: Action }) {
@@ -546,6 +600,14 @@ function OpusView({ project, opus, permissions, actions, streamText, snapshotAt 
                 <div key={`thought-${block.action.id}`} className="opus-thought">
                   <ActionRow action={block.action} />
                 </div>
+              );
+            }
+            if (block.kind === "thoughts") {
+              return (
+                <ThoughtGroup
+                  key={`thoughts-${block.actions[0]?.id ?? index}`}
+                  actions={block.actions}
+                />
               );
             }
             return (

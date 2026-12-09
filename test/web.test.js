@@ -1,7 +1,10 @@
-// Tests for src/web.js's launchd login item. buildPlist is pure: nothing here
-// touches launchctl or the real ~/Library/LaunchAgents.
+// Tests for src/web.js's launchd login item and for the server's shutdown log.
+// Both are pure enough to test: buildPlist and createShutdownLog take their
+// inputs (home, log path, writer, clock), so nothing here touches launchctl, the
+// real ~/Library/LaunchAgents or the real ~/.foreman/web.log.
 import test from "node:test";
 import assert from "node:assert/strict";
+import os from "node:os";
 
 const W = await import("../src/web.js");
 
@@ -23,10 +26,15 @@ test("buildPlist names the job and runs node src/web.js --no-open", () => {
   assert.match(plist, /<key>WorkingDirectory<\/key>\s*<string>\/Users\/ann\/code\/foreman<\/string>/);
 });
 
-test("buildPlist starts at login and restarts only after a crash", () => {
+test("buildPlist always restarts the server, throttled so a crash loop cannot spin", () => {
   const plist = W.buildPlist(opts);
   assert.match(plist, /<key>RunAtLoad<\/key>\s*<true\/>/);
-  assert.match(plist, /<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>/);
+  // KeepAlive true, not { SuccessfulExit: false }: a clean exit 0 (a handled
+  // SIGTERM) must also come back. bootout from --uninstall-login-item is what
+  // stops the job for good.
+  assert.match(plist, /<key>KeepAlive<\/key>\s*<true\/>/);
+  assert.doesNotMatch(plist, /SuccessfulExit/);
+  assert.match(plist, /<key>ThrottleInterval<\/key>\s*<integer>10<\/integer>/);
 });
 
 test("buildPlist passes HOME, PORT and a PATH that finds node, brew and claude", () => {
@@ -135,4 +143,68 @@ test("blockedAccessLine is null when the log says nothing about a block", () => 
   assert.equal(W.blockedAccessLine("foreman web: listening\n"), null);
   assert.equal(W.blockedAccessLine(""), null);
   assert.equal(W.blockedAccessLine(undefined), null);
+});
+
+// ── the shutdown log (web/server/index.ts) ──
+//
+// KeepAlive true means the job comes back after any exit, so this line is the
+// only record of why it went down. The writer is injected: nothing here touches
+// ~/.foreman/web.log, and nothing starts a server.
+
+const S = await import("../web/server/index.ts");
+
+function captured(options = {}) {
+  const lines = [];
+  const log = S.createShutdownLog({
+    write: (line) => lines.push(line),
+    now: () => new Date("2026-12-08T14:03:11.412Z"),
+    sender: () => null,
+    ...options,
+  });
+  return { log, lines };
+}
+
+test("the shutdown log stamps the server's start line", () => {
+  const { log, lines } = captured();
+  log.started("http://127.0.0.1:4319/");
+  assert.deepEqual(lines, ["2026-12-08T14:03:11.412Z foreman web server: listening on http://127.0.0.1:4319/"]);
+});
+
+test("the shutdown log says sender unknown when the signal's sender cannot be read", () => {
+  const { log, lines } = captured();
+  log.stopping("SIGTERM");
+  assert.deepEqual(lines, [
+    "2026-12-08T14:03:11.412Z foreman web server: shutting down on SIGTERM: sender unknown",
+  ]);
+});
+
+test("the shutdown log names the sender's pid and command line when it has them", () => {
+  const { log, lines } = captured({ sender: () => "pid 924: bash -lc 'kill -TERM 4319'" });
+  log.stopping("SIGINT");
+  assert.deepEqual(lines, [
+    "2026-12-08T14:03:11.412Z foreman web server: shutting down on SIGINT: pid 924: bash -lc 'kill -TERM 4319'",
+  ]);
+});
+
+test("the shutdown log writes an uncaught exception with its stack", () => {
+  const { log, lines } = captured();
+  const error = new TypeError("boom");
+  log.crash("uncaught exception", error);
+  assert.equal(lines.length, 1);
+  assert.ok(error.stack, "a stack to log");
+  assert.equal(lines[0], `2026-12-08T14:03:11.412Z foreman web server: uncaught exception: ${error.stack}`);
+  assert.match(lines[0], /uncaught exception: TypeError: boom\n\s+at /);
+});
+
+test("the shutdown log writes an unhandled rejection, Error or not", () => {
+  const { log, lines } = captured();
+  log.crash("unhandled rejection", new Error("nobody caught me"));
+  log.crash("unhandled rejection", "a bare string");
+  assert.match(lines[0], /unhandled rejection: Error: nobody caught me\n\s+at /);
+  assert.match(lines[1], /unhandled rejection: a bare string$/);
+});
+
+test("the log lines go to ~/.foreman/web.log by default", () => {
+  const log = S.createShutdownLog({ write: () => {} });
+  assert.equal(log.file, `${os.homedir()}/.foreman/web.log`);
 });

@@ -26,6 +26,20 @@
 // times are grouped per message id too, and they usually arrive on a later line
 // than the thinking block, so a thought may gain its duration after its row was
 // first written.
+//
+// The usage on those split lines is repeated for the whole message and its
+// output_tokens is the message_start placeholder (1 to a few dozen, also for a
+// 67 KB tool call that took four minutes). So a message's tokens are counted in
+// this order:
+//   1. the manager's `message_usage` record ({type, id, usage, t}) for that
+//      message, written from the message_delta usage at its end: exact;
+//   2. a line of it with a stop_reason (the CLI versions that send whole
+//      messages): exact, as before;
+//   3. otherwise nothing here: the turn's `result` line has the turn's real
+//      usage (all of its messages) and is counted once, with the turn's summed
+//      generation time as its speed.
+// Generation time is always grouped per message: its tFirst to the receive time
+// of its last line, capped at GEN_MAX_MS.
 import type {
   Action,
   ActionKind,
@@ -67,9 +81,10 @@ export interface ClaudeContextParse {
 export interface ClaudeParse {
   actions: Action[];            // oldest first
   tokens: Tokens;               // summed over complete assistant messages (or a turn's result line)
-  // One per complete model call: when it finished, its tokens, and its
-  // generation time (first streamed delta to completion, null when the line
-  // predates tFirst).
+  // One per counted model call: when it finished, its tokens, and its
+  // generation time (first streamed delta to the last line, null when the call
+  // predates tFirst). A turn whose messages had no usage of their own is one
+  // sample from its result line, with the turn's summed message time.
   samples: { at: number; tokens: Tokens; genMs: number | null }[];
   costs: { at: number; costUsd: number }[];  // one per result line
   costUsd: number;              // sum of result.total_cost_usd (an estimate)
@@ -160,13 +175,53 @@ interface ThoughtBlock {
   text: string; // the summary, which may be empty
 }
 
+// One API message as its assistant lines describe it: every line repeats the
+// same usage, and the usage of a split message is the message_start
+// placeholder, so only its timing is taken from here.
+interface MessageState {
+  first: number | null;  // tFirst: the first streamed delta of the message
+  last: number;          // receive time of its newest line
+  out: number;           // largest usage.output_tokens seen on its lines
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  complete: boolean;     // one of its lines carried a stop_reason
+}
+
 // What identifies a content block within its message when the same block can
-// appear on more than one line: a tool call has its id, a text or thinking
-// block only its type, because its body grows while it streams.
+// appear on more than one line: a tool call has its id, and any other block is
+// identified by its position in the message (see BlockSlot), because its body
+// may grow while it streams.
 function blockKey(block: Rec): string {
   const type = str(block.type);
   const id = str(block.id);
   return id ? `${type}:${id}` : type;
+}
+
+// The body of a block that has one: the text of a text block or the summary of
+// a thinking block. A tool call's input grows too, but its id is enough.
+function blockBody(block: Rec): string {
+  const type = str(block.type);
+  if (type === "text") return str(block.text);
+  if (type === "thinking") return str(block.thinking) || str(block.text);
+  return "";
+}
+
+// One content block of a message, at its position in the whole message. A split
+// message (one content block per assistant line, same message id) adds its
+// blocks in order, and a block that grows across lines (a partial snapshot)
+// keeps its slot: the later line's body wins.
+interface BlockSlot {
+  key: string;  // blockKey
+  body: string; // blockBody
+}
+
+// True when the next body continues the previous one: an unchanged block, or a
+// partial snapshot that has streamed more text. Two empty bodies are two blocks
+// (a message can hold two thoughts), so that is not a continuation.
+function continues(before: string, after: string): boolean {
+  if (before === "" && after === "") return false;
+  return after === before || after.startsWith(before);
 }
 
 // Merge a `thinkingTimes` array into the times already known for its message.
@@ -191,14 +246,6 @@ function firstLine(s: string, max = TITLE_MAX): string {
     if (t) return clip(t, max);
   }
   return "";
-}
-
-function restOf(s: string): string | undefined {
-  const lines = s.split("\n");
-  const i = lines.findIndex((l) => l.trim());
-  if (i < 0) return undefined;
-  const rest = lines.slice(i + 1).join("\n").trim();
-  return rest ? rest : undefined;
 }
 
 // The informative end of a tool result, never more than 40 lines.
@@ -332,38 +379,57 @@ export function phaseFor(toolName: string): ToolPhase {
 }
 
 export interface StreamEventInfo {
-  kind: "start" | "stop" | "delta" | "block_start" | "block_stop";
+  kind: "start" | "stop" | "delta" | "block_start" | "block_stop" | "usage";
   text?: string;      // present for a text delta
   index?: number;     // content block index of a block_start / block_stop
   blockType?: string; // block type of a block_start ("thinking", "text", "tool_use")
+  blockName?: string; // tool name of a tool_use block_start
+  inputBytes?: number; // input_json_delta: chars of the tool input streamed so far
+  messageId?: string; // message_start: the id of the message being generated
+  usage?: Rec;        // message_delta: the message's usage so far (final at its end)
 }
 
 // A `stream_event` line, reduced to what streaming needs: when the model
-// starts a message, the edges of each content block (the manager times thinking
-// blocks from them), any content delta (text, thinking or tool input: the
-// first of them is when generation began), and the end of the message.
+// starts a message, its id and usage, the edges of each content block (the
+// manager times thinking blocks and tool input from them), any content delta
+// (text, thinking or tool input: the first of them is when generation began),
+// and the end of the message.
 export function streamEventInfo(line: unknown): StreamEventInfo | null {
   if (!isRec(line) || line.type !== "stream_event") return null;
   const event = isRec(line.event) ? line.event : null;
   if (!event) return null;
   const index = typeof event.index === "number" && Number.isFinite(event.index) ? event.index : undefined;
   switch (event.type) {
-    case "message_start":
-      return { kind: "start" };
+    case "message_start": {
+      const message = isRec(event.message) ? event.message : null;
+      const messageId = message ? str(message.id) : "";
+      return messageId ? { kind: "start", messageId } : { kind: "start" };
+    }
     case "message_stop":
       return { kind: "stop" };
+    case "message_delta": {
+      const usage = isRec(event.usage) ? event.usage : null;
+      return usage ? { kind: "usage", usage } : null;
+    }
     case "content_block_start": {
       const block = isRec(event.content_block) ? event.content_block : null;
-      return { kind: "block_start", index, blockType: block ? str(block.type) : undefined };
+      const info: StreamEventInfo = { kind: "block_start", index, blockType: block ? str(block.type) : undefined };
+      if (block && str(block.type) === "tool_use") info.blockName = str(block.name);
+      return info;
     }
     case "content_block_stop":
       return { kind: "block_stop", index };
     case "content_block_delta": {
       const delta = isRec(event.delta) ? event.delta : null;
       if (!delta) return null;
-      if (delta.type !== "text_delta") return { kind: "delta" };
-      const text = str(delta.text);
-      return text ? { kind: "delta", text } : { kind: "delta" };
+      if (delta.type === "text_delta") {
+        const text = str(delta.text);
+        return text ? { kind: "delta", text } : { kind: "delta" };
+      }
+      if (delta.type === "input_json_delta") {
+        return { kind: "delta", inputBytes: str(delta.partial_json).length };
+      }
+      return { kind: "delta" };
     }
     default:
       return null;
@@ -396,11 +462,19 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
   // Split assistant lines: one message written as several lines, one content
   // block per line. Per message id: its blocks in order, its thinking times by
   // block index, and its thinking blocks waiting for a timing.
-  const messageBlocks = new Map<string, string[]>();
+  const messageBlocks = new Map<string, BlockSlot[]>();
   const messageSpans = new Map<string, Map<number, ThoughtSpan>>();
   const messageThoughts = new Map<string, Map<number, ThoughtBlock>>();
+  // Per message id: what its lines say (tFirst, the last line's time, the
+  // repeated usage) and the exact usage the manager recorded at its end.
+  const messages = new Map<string, MessageState>();
+  const exactUsage = new Map<string, Tokens>();
+  // The message whose lines are still arriving, and the generation time of the
+  // messages the current turn did not count (for its result line).
+  let pendingMessage: string | null = null;
+  let turnGenMs = 0;
 
-  const blocksOf = (id: string): string[] => {
+  const blocksOf = (id: string): BlockSlot[] => {
     let blocks = messageBlocks.get(id);
     if (!blocks) {
       blocks = [];
@@ -424,6 +498,14 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
     }
     return thoughts;
   };
+  const messageOf = (id: string): MessageState => {
+    let state = messages.get(id);
+    if (!state) {
+      state = { first: null, last: 0, out: 0, input: 0, cacheRead: 0, cacheWrite: 0, complete: false };
+      messages.set(id, state);
+    }
+    return state;
+  };
 
   let costUsd = 0;
   let genMs = 0;
@@ -438,11 +520,10 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
   let userMessages = 0;
   let rateLimit: RateWindows | null = null;
   let lastAt: number | null = null;
-  // Whether the turn so far produced a complete assistant message. With
-  // --include-partial-messages the stream also carries partial assistant
-  // messages whose usage is the message_start placeholder (input N, output 1);
-  // only a message with a stop_reason is complete. A turn that never shows one
-  // is counted from its result line instead.
+  // Whether the turn so far had a message whose usage was counted (its exact
+  // `message_usage` record, or a complete line with a stop_reason). A turn
+  // without one (a split message, or only a partial snapshot) is counted from
+  // its result line instead, so no token is ever counted twice.
   let completeInTurn = false;
 
   // Context diagnostics. The current process starts at the last init line, so
@@ -464,6 +545,74 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
       context.startupTokens = used;
       awaitingFirstCall = false;
     }
+  };
+
+  // Count one message once its lines are in: its tokens from the exact usage
+  // the manager recorded (or from a line that carried a stop_reason), and its
+  // generation time from tFirst to the last line. A split message with neither
+  // only lends its generation time to the turn's result line.
+  const countCall = (at: number, usage: Tokens, generation: number | null): void => {
+    const call: Tokens = { ...usage, reasoning: 0 };
+    tokens.input += call.input;
+    tokens.output += call.output;
+    tokens.cacheRead += call.cacheRead;
+    tokens.cacheWrite += call.cacheWrite;
+    samples.push({ at, tokens: call, genMs: generation });
+    if (generation !== null) {
+      genMs += generation;
+      genOutput += call.output;
+    }
+    contextTokens = call.input + call.cacheRead + call.cacheWrite;
+    measure(contextTokens);
+  };
+  const flushMessage = (): void => {
+    const id = pendingMessage;
+    pendingMessage = null;
+    if (id === null || counted.has(id)) return;
+    const state = messages.get(id);
+    if (!state) return;
+    const generation =
+      state.first !== null && state.last > state.first ? Math.min(state.last - state.first, GEN_MAX_MS) : null;
+    const exact = exactUsage.get(id);
+    if (exact) {
+      counted.add(id);
+      completeInTurn = true;
+      // The record's output count is the real one; its input and cache fields
+      // are taken from it too, but a record that omits them (or a line that
+      // carries more) wins by value, because the lines' input size is exact.
+      countCall(
+        state.last,
+        {
+          input: Math.max(exact.input, state.input),
+          output: exact.output,
+          reasoning: 0,
+          cacheRead: Math.max(exact.cacheRead, state.cacheRead),
+          cacheWrite: Math.max(exact.cacheWrite, state.cacheWrite),
+        },
+        generation,
+      );
+      return;
+    }
+    if (state.complete) {
+      counted.add(id);
+      completeInTurn = true;
+      countCall(
+        state.last,
+        {
+          input: state.input,
+          output: state.out,
+          reasoning: 0,
+          cacheRead: state.cacheRead,
+          cacheWrite: state.cacheWrite,
+        },
+        generation,
+      );
+      return;
+    }
+    // The repeated usage of a split message is the message_start placeholder:
+    // its tokens come from the turn's result line, which is counted with this
+    // generation time as its speed.
+    if (generation !== null) turnGenMs += generation;
   };
 
   // One Action per id: the same tool call and the same block arrive again as
@@ -495,6 +644,30 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
     if (lastAt === null || at > lastAt) lastAt = at;
 
     const type = str(parsed.type);
+    if (type === "message_usage") {
+      // The manager's record of one message's final usage, from the
+      // message_delta event: the exact output count of a message whose
+      // assistant lines only carry the placeholder. It is written at the end of
+      // the message, so the message is complete now.
+      const id = str(parsed.id);
+      const usage = isRec(parsed.usage) ? parsed.usage : null;
+      if (id && usage && num(usage.output_tokens) > (exactUsage.get(id)?.output ?? -1)) {
+        exactUsage.set(id, {
+          input: num(usage.input_tokens),
+          output: num(usage.output_tokens),
+          reasoning: 0,
+          cacheRead: num(usage.cache_read_input_tokens),
+          cacheWrite: num(usage.cache_creation_input_tokens),
+        });
+      }
+      flushMessage();
+      continue;
+    }
+    // A message's lines can have a tool result between them (several parallel
+    // tool calls answer one message), so a user line does not end one. The
+    // manager's message_usage record, a new message, a result line or a new
+    // process do.
+    if (type !== "assistant" && type !== "user" && type !== "rate_limit_event" && type !== "stream_event") flushMessage();
 
     if (type === "system") {
       if (parsed.subtype === "init") {
@@ -520,38 +693,29 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
     if (type === "assistant") {
       const message = isRec(parsed.message) ? parsed.message : {};
       const messageId = str(message.id) || str(parsed.uuid) || `msg:${index}`;
+      // A different message means the previous one's lines are all in: count it
+      // before this line's own state is collected.
+      if (pendingMessage !== null && pendingMessage !== messageId) flushMessage();
+      pendingMessage = messageId;
       const usage = isRec(message.usage) ? message.usage : {};
       const usageIn = num(usage.input_tokens);
       const usageOut = num(usage.output_tokens);
       const cacheRead = num(usage.cache_read_input_tokens);
       const cacheWrite = num(usage.cache_creation_input_tokens);
-      const complete = str(message.stop_reason) !== "";
-      if (complete) completeInTurn = true;
-      // Generation time of this call: its first streamed delta to the line that
-      // carries the finished message. A line without tFirst (an older run) adds
-      // nothing, because tStart would count prompt reading as generation.
+      // One message per id: its usage is repeated on every line, and the output
+      // count on a split message is a placeholder. Keep the largest of each,
+      // the first tFirst and the newest receive time.
+      const state = messageOf(messageId);
+      if (usageOut > state.out) state.out = usageOut;
+      if (usageIn > state.input) state.input = usageIn;
+      if (cacheRead > state.cacheRead) state.cacheRead = cacheRead;
+      if (cacheWrite > state.cacheWrite) state.cacheWrite = cacheWrite;
+      if (str(message.stop_reason) !== "") state.complete = true;
+      // A line without tFirst (an older run) leaves the message unmeasured,
+      // because tStart would count prompt reading as generation.
       const first = toMs(parsed.tFirst);
-      const countedNow = complete && !counted.has(messageId);
-      const generation =
-        countedNow && first !== null && at > first ? Math.min(at - first, GEN_MAX_MS) : null;
-      if (countedNow) {
-        counted.add(messageId);
-        tokens.input += usageIn;
-        tokens.output += usageOut;
-        tokens.cacheRead += cacheRead;
-        tokens.cacheWrite += cacheWrite;
-        samples.push({
-          at,
-          tokens: { input: usageIn, output: usageOut, reasoning: 0, cacheRead, cacheWrite },
-          genMs: generation,
-        });
-        if (generation !== null) {
-          genMs += generation;
-          genOutput += usageOut;
-        }
-        contextTokens = usageIn + cacheRead + cacheWrite;
-        measure(contextTokens);
-      }
+      if (first !== null && (state.first === null || first < state.first)) state.first = first;
+      if (at > state.last) state.last = at;
       if (str(message.model)) model = str(message.model);
 
       const content = Array.isArray(message.content) ? message.content : [];
@@ -569,9 +733,18 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
         if (!isRec(block)) continue;
         const blockType = str(block.type);
         const key = blockKey(block);
-        const repeat = blockIndex < seen.length && seen[blockIndex] === key;
+        const body = blockBody(block);
+        const previous = blockIndex < seen.length ? seen[blockIndex] : undefined;
+        // A tool call repeats when the same block (its id) is written again; any
+        // other block repeats only when its body continues. Two thoughts of one
+        // message are two blocks, even though both are "thinking".
+        const repeat =
+          previous !== undefined &&
+          previous.key === key &&
+          (blockType === "tool_use" || continues(previous.body, body));
         const position = repeat ? blockIndex : seen.length;
-        if (!repeat) seen.push(key);
+        if (repeat && previous) previous.body = body;
+        else seen.push({ key, body });
         const blockId = str(block.id) || `${messageId}:${position}`;
         const id = `${prefix}${blockId}`;
 
@@ -579,6 +752,8 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
           const text = str(block.text);
           if (!text.trim()) continue;
           texts.push(text);
+          // The row reads the first line as its title; the whole block is the
+          // body, so the pane can render it as markdown.
           const action: Action = {
             id,
             at,
@@ -586,10 +761,9 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
             actor: "opus",
             kind: "message",
             title: firstLine(text),
+            output: text,
             status: "ok",
           };
-          const output = restOf(text);
-          if (output) action.output = output;
           put(action);
           continue;
         }
@@ -721,7 +895,8 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
 
     if (type === "stream_event") {
       // The deltas themselves are already in the turn's assistant line; only
-      // the manager uses them live (it stamps tFirst from them).
+      // the manager uses them live (it stamps tFirst from them, and the
+      // message_delta usage becomes the message_usage record below).
       continue;
     }
 
@@ -750,9 +925,10 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
         const window = chosen ? num(chosen[1].contextWindow) : 0;
         if (window > 0) context.contextWindow = window;
       }
-      // No complete assistant message in this turn (the CLI only sent partial
-      // ones): the result line carries the turn's real usage. Keep `context`
-      // the input size of that last call.
+      // No message of this turn had a usage of its own (a split message, or
+      // only a partial snapshot): the result line carries the turn's real
+      // usage, and the turn's summed generation time is its speed. Keep
+      // `context` the input size of that last call.
       if (!completeInTurn) {
         const usage = isRec(parsed.usage) ? parsed.usage : null;
         const details = usage && isRec(usage.output_tokens_details) ? usage.output_tokens_details : null;
@@ -769,12 +945,18 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
           tokens.reasoning += turn.reasoning;
           tokens.cacheRead += turn.cacheRead;
           tokens.cacheWrite += turn.cacheWrite;
-          samples.push({ at, tokens: turn, genMs: null });
+          const generation = turnGenMs > 0 ? turnGenMs : null;
+          samples.push({ at, tokens: turn, genMs: generation });
+          if (generation !== null) {
+            genMs += generation;
+            genOutput += turn.output;
+          }
           contextTokens = turn.input + turn.cacheRead + turn.cacheWrite;
           measure(contextTokens);
         }
       }
       completeInTurn = false;
+      turnGenMs = 0;
       const text = str(parsed.result);
       if (parsed.is_error === true || (str(parsed.subtype) && parsed.subtype !== "success")) {
         failed = true;
@@ -826,6 +1008,9 @@ export function parseClaude(raw: string, options: ClaudeParseOptions): ClaudePar
       });
     }
   }
+
+  // The last message's lines are all in too.
+  flushMessage();
 
   const actions = order
     .map((id) => byId.get(id))

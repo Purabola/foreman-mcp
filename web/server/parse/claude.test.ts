@@ -103,7 +103,9 @@ test("an assistant message becomes text, thinking and tool actions", () => {
   assert.equal(message.actor, "opus");
   assert.equal(message.kind, "message");
   assert.equal(message.title, "Reading the tree.");
-  assert.equal(message.output, "Then I will report.");
+  // The title is a label; the body is the whole block, so the pane can render
+  // the first line too.
+  assert.equal(message.output, "Reading the tree.\nThen I will report.");
   assert.equal(message.status, "ok");
   assert.equal(message.at, 2000);
 
@@ -231,6 +233,61 @@ test("split lines keep the block order of the whole message", () => {
 
   const right = find(parse([init, splitThinking, textLine, splitTool]).actions, "thinking");
   assert.equal(right.durationMs, 2257);
+});
+
+test("two thinking blocks of one message both survive the split lines", () => {
+  // The real file has messages with two thinking blocks, one per line. Keying a
+  // block by its type alone made the second overwrite the first, and a Thought
+  // row was lost.
+  const secondThought = {
+    ...splitThinking,
+    t: 1796769536400,
+    message: {
+      ...splitThinking.message,
+      content: [{ type: "thinking", thinking: "Now count the files with a shell command.", signature: "sig2" }],
+    },
+    thinkingTimes: [{ index: 1, start: 1796769536034, end: 1796769536400 }],
+  };
+  const p = parse([init, splitThinking, secondThought]);
+  const thoughts = p.actions.filter((action) => action.kind === "thinking");
+  assert.equal(thoughts.length, 2);
+  assert.equal(thoughts[0].output, "I'm weighing whether a quick shell count is fine here.");
+  assert.equal(thoughts[1].output, "Now count the files with a shell command.");
+  assert.equal(thoughts[0].id, `opus:s1:${splitId}:0`);
+  assert.equal(thoughts[1].id, `opus:s1:${splitId}:1`);
+  assert.equal(thoughts[1].durationMs, 1796769536400 - 1796769536034);
+});
+
+test("a long first line is not lost: the title is a label, the output the block", () => {
+  // The old row took its output from the second line on, so the first line lost
+  // up to 49 characters mid-sentence.
+  const long = "x".repeat(190) + " and the rest of the sentence.";
+  const block = {
+    type: "assistant",
+    t: 2000,
+    message: {
+      id: "msg_long",
+      content: [{ type: "text", text: `${long}\n\nA second paragraph.` }],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 1, output_tokens: 120 },
+    },
+  };
+  const action = find(parse([init, block]).actions, "message");
+  assert.ok(action.title.length <= 160, `title ${action.title.length}`);
+  assert.equal(action.title.endsWith("…"), true);
+  assert.equal(action.output, `${long}\n\nA second paragraph.`);
+});
+
+test("a text block that grows across lines keeps one row, with its whole text", () => {
+  const line = (text: string, at: number) => ({
+    type: "assistant",
+    t: at,
+    message: { id: "msg_grow", content: [{ type: "text", text }], stop_reason: null, usage: {} },
+  });
+  const p = parse([init, line("Reading the", 2000), line("Reading the tree now.", 2100)]);
+  const messages = p.actions.filter((action) => action.kind === "message");
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].output, "Reading the tree now.");
 });
 
 test("an empty thinking block is kept only when it has a duration", () => {
@@ -477,6 +534,116 @@ test("a line without tFirst is left out of the speed, not measured from tStart",
   assert.deepEqual(speedOf(p, 3000), { avgTokPerSec: null, recentTokPerSec: null });
 });
 
+test("a split message is timed per message and its turn counted from the result line", () => {
+  // The real shape of claude 2.1.330: one message id, one assistant line per
+  // content block, stop_reason null on every line, the same placeholder usage
+  // repeated on each, and a tool result between the lines of parallel calls.
+  const line = (at: number, block: unknown) => ({
+    type: "assistant",
+    t: at,
+    tStart: 10_000,
+    tFirst: 11_000,
+    message: {
+      id: "msg_split",
+      content: [block],
+      stop_reason: null,
+      usage: { input_tokens: 4, output_tokens: 3, cache_read_input_tokens: 40_000, cache_creation_input_tokens: 900 },
+    },
+  });
+  const toolResult = (at: number) => ({
+    type: "user",
+    t: at,
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_a", content: "ok" }] },
+  });
+  const turnResult = {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    t: 20_000,
+    result: "Done.",
+    total_cost_usd: 0.5,
+    usage: { input_tokens: 6, output_tokens: 900, cache_read_input_tokens: 40_000, cache_creation_input_tokens: 900 },
+  };
+  const p = parse([
+    init,
+    line(12_000, { type: "tool_use", id: "toolu_a", name: "Bash", input: { command: "ls" } }),
+    toolResult(12_500),
+    line(13_000, { type: "tool_use", id: "toolu_b", name: "Bash", input: { command: "pwd" } }),
+    toolResult(13_500),
+    // 11 s of generation: tFirst -> the last line of the message.
+    turnResult,
+  ]);
+
+  // The placeholder usage is not counted per message: the turn's result line
+  // carries the real usage once.
+  assert.deepEqual(p.tokens, { input: 6, output: 900, reasoning: 0, cacheRead: 40_000, cacheWrite: 900 });
+  assert.equal(p.samples.length, 1);
+  assert.equal(p.samples[0].genMs, 2_000, "the message's tFirst -> its last line, counted once");
+  assert.equal(p.genOutput, 900);
+  const speed = speedOf(p, 30_000);
+  assert.equal(speed.avgTokPerSec, 450);
+  assert.equal(p.contextTokens, 6 + 40_000 + 900);
+});
+
+test("the manager's message_usage record gives a split message its exact tokens", () => {
+  // The message_delta usage the manager writes at the end of the message: the
+  // exact output count, so the message is counted as a call and its turn's
+  // result line is not added on top.
+  const first = {
+    type: "assistant",
+    t: 12_000,
+    tFirst: 11_000,
+    message: {
+      id: "msg_exact",
+      content: [{ type: "thinking", thinking: "planning" }],
+      stop_reason: null,
+      usage: { input_tokens: 2, output_tokens: 8 },
+    },
+  };
+  const second = {
+    type: "assistant",
+    t: 15_000,
+    tFirst: 11_000,
+    message: {
+      id: "msg_exact",
+      content: [{ type: "tool_use", id: "toolu_x", name: "Bash", input: { command: "git status" } }],
+      stop_reason: null,
+      usage: { input_tokens: 2, output_tokens: 8 },
+    },
+  };
+  const usageRecord = {
+    type: "message_usage",
+    t: 15_100,
+    id: "msg_exact",
+    usage: { input_tokens: 2, output_tokens: 2_400, cache_read_input_tokens: 30_000, cache_creation_input_tokens: 1_000 },
+  };
+  const turnResult = {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    t: 15_500,
+    result: "Done.",
+    total_cost_usd: 0.2,
+    usage: { input_tokens: 2, output_tokens: 2_400, cache_read_input_tokens: 30_000, cache_creation_input_tokens: 1_000 },
+  };
+  const p = parse([init, first, second, usageRecord, turnResult]);
+
+  assert.deepEqual(p.tokens, { input: 2, output: 2_400, reasoning: 0, cacheRead: 30_000, cacheWrite: 1_000 });
+  assert.equal(p.samples.length, 1, "the message, not also its result line");
+  assert.equal(p.samples[0].at, 15_000, "at the last line of the message");
+  assert.equal(p.samples[0].genMs, 4_000);
+  assert.equal(speedOf(p, 20_000).avgTokPerSec, 600);
+});
+
+test("a message with a stop_reason still counts from its own line", () => {
+  // The CLI versions that send a whole message per line are unchanged: their
+  // line carries the real usage, so no result line is needed.
+  const stamped = { ...assistant, t: 2000, tFirst: 1800 };
+  const p = parse([init, stamped, { ...result, usage: { input_tokens: 99, output_tokens: 99 } }]);
+  assert.deepEqual(p.tokens, { input: 2, output: 12, reasoning: 0, cacheRead: 19606, cacheWrite: 19074 });
+  assert.equal(p.samples.length, 1);
+});
+
 test("speedOf is the generated tokens over the generation time, recent too", () => {
   const now = 1_000_000;
   const call = (at: number, output: number, genMs: number | null) => ({
@@ -598,12 +765,35 @@ test("streamEventInfo finds text deltas and message edges", () => {
   );
   // Any content delta marks the start of generation, text or not.
   assert.deepEqual(
-    streamEventInfo({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "input_json_delta" } } }),
-    { kind: "delta" },
+    streamEventInfo({
+      type: "stream_event",
+      event: { type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: "{\"path\":" } },
+    }),
+    { kind: "delta", inputBytes: 8 },
   );
   assert.deepEqual(
     streamEventInfo({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta" } } }),
     { kind: "delta" },
+  );
+  // A tool call's input stream: the block names the tool, the deltas its bytes.
+  assert.deepEqual(
+    streamEventInfo({
+      type: "stream_event",
+      event: { type: "content_block_start", index: 2, content_block: { type: "tool_use", id: "toolu_1", name: "mcp__foreman__delegate_batch", input: {} } },
+    }),
+    { kind: "block_start", index: 2, blockType: "tool_use", blockName: "mcp__foreman__delegate_batch" },
+  );
+  // The message's own final usage arrives as message_delta, and the id with it.
+  assert.deepEqual(
+    streamEventInfo({ type: "stream_event", event: { type: "message_start", message: { id: "msg_9" } } }),
+    { kind: "start", messageId: "msg_9" },
+  );
+  assert.deepEqual(
+    streamEventInfo({
+      type: "stream_event",
+      event: { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { input_tokens: 4, output_tokens: 640 } },
+    }),
+    { kind: "usage", usage: { input_tokens: 4, output_tokens: 640 } },
   );
   // The manager times a thinking block from its edges.
   assert.deepEqual(

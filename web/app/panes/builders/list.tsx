@@ -1,11 +1,12 @@
-import { useState } from "react";
-import type { Project } from "../../../shared/types.ts";
+import { useLayoutEffect, useRef, useState } from "react";
+import type { Builder, Project } from "../../../shared/types.ts";
 import { buildHash, useRoute } from "../../router.ts";
 import { useStore } from "../../store.ts";
 import { BuilderCard } from "../../ui/BuilderCard.tsx";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { Panel } from "../../ui/Panel.tsx";
 import { IconSearch } from "../../ui/icons.tsx";
+import { GRID_GAP, MIN_GRID_PX, cellHeight, gridShape } from "./grid.ts";
 import { FILTERS, countFilter, filterBuilders, sortBuilders } from "./lib.ts";
 import type { BuilderFilter } from "./lib.ts";
 
@@ -21,6 +22,66 @@ function newestProject(projects: Project[]): Project | undefined {
     }
   }
   return newest;
+}
+
+function openBuilder(project: Project["key"], taskId: string): void {
+  window.location.hash = buildHash({ kind: "builder", project, taskId });
+}
+
+export interface BuildersGridProps {
+  builders: Builder[];
+  onOpen(builder: Builder): void;
+}
+
+/**
+ * The builder cards in a grid sized by their count. The card height is the
+ * cell height for every card, so no card can grow with its content: the
+ * activity list scrolls inside the card. Past 8 builders the cells keep the
+ * 8-cell size and this box scrolls vertically.
+ */
+export function BuildersGrid({ builders, onOpen }: BuildersGridProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [box, setBox] = useState<{ width: number; height: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const node = scrollRef.current;
+    if (node === null) return;
+    const measure = () => {
+      setBox({ width: node.clientWidth, height: node.clientHeight });
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [builders.length]);
+
+  const shape = gridShape(builders.length, box?.width ?? 0);
+  const measured = box !== null && box.height >= MIN_GRID_PX;
+  const cell = measured ? Math.round(cellHeight(box.height, shape, GRID_GAP)) : null;
+
+  return (
+    <div className="builders-scroll" ref={scrollRef}>
+      <div
+        className={cell === null ? "builders-grid" : "builders-grid is-fixed"}
+        style={{
+          gridTemplateColumns: `repeat(${shape.columns}, minmax(0, 1fr))`,
+          gridAutoRows: cell === null ? undefined : `${cell}px`,
+        }}
+        data-columns={shape.columns}
+        data-rows={shape.rows}
+      >
+        {builders.map((builder) => (
+          <BuilderCard
+            key={builder.id}
+            builder={builder}
+            height={cell ?? undefined}
+            onOpen={() => onOpen(builder)}
+          />
+        ))}
+      </div>
+    </div>
+  );
 }
 
 /** #/p/<key>/builders: filter chips, a search box and the builder grid. */
@@ -64,7 +125,7 @@ export function BuildersList() {
   const visible = sortBuilders(filterBuilders(builders, filter, query));
 
   return (
-    <Panel title="Builders" count={visible.length}>
+    <Panel className="builders-panel" title="Builders" count={visible.length}>
       <div className="builders-toolbar">
         <div className="builders-chips" role="group" aria-label="Filter builders">
           {FILTERS.map((chip) => (
@@ -104,21 +165,10 @@ export function BuildersList() {
           />
         )
       ) : (
-        <div className="builders-grid">
-          {visible.map((builder) => (
-            <BuilderCard
-              key={builder.id}
-              builder={builder}
-              onOpen={() => {
-                window.location.hash = buildHash({
-                  kind: "builder",
-                  project: key,
-                  taskId: builder.id,
-                });
-              }}
-            />
-          ))}
-        </div>
+        <BuildersGrid
+          builders={visible}
+          onOpen={(builder) => openBuilder(key, builder.id)}
+        />
       )}
     </Panel>
   );

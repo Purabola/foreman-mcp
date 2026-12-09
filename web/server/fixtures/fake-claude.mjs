@@ -95,6 +95,30 @@ function assistant(id, content, tokens, stopReason = "tool_use") {
   });
 }
 
+// message_delta carries the message's cumulative usage, message_stop its end.
+// The manager records that usage as the message's exact output count: the
+// assistant lines of a split message only repeat the message_start placeholder.
+function messageDelta(tokens) {
+  send({ type: "stream_event", event: { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: tokens } });
+}
+
+// A tool call whose input streams: content_block_start, one input_json_delta
+// per fragment, then content_block_stop. A big delegate_batch writes 67 KB this
+// way over minutes, so the manager can show the writing phase and its bytes.
+async function streamToolUse(index, id, name, input, fragments, gapMs) {
+  send({ type: "stream_event", event: { type: "content_block_start", index, content_block: { type: "tool_use", id, name, input: {} } } });
+  const json = JSON.stringify(input);
+  const size = Math.ceil(json.length / fragments);
+  for (let at = 0; at < json.length; at += size) {
+    send({
+      type: "stream_event",
+      event: { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: json.slice(at, at + size) } },
+    });
+    await sleep(gapMs);
+  }
+  send({ type: "stream_event", event: { type: "content_block_stop", index } });
+}
+
 function textBlock(text) {
   return { type: "text", text };
 }
@@ -227,6 +251,35 @@ async function runTurn(text, images) {
       },
     });
     finalText = "Read the status.";
+  } else if (/\bwriting\b/.test(text)) {
+    // A tool call whose input streams for over a second: the manager shows the
+    // writing phase with its byte count, then the tool phase.
+    const input = {
+      tasks: Array.from({ length: 30 }, (_, i) => ({ key: `k${i}`, spec: `task ${i} `.repeat(12) })),
+    };
+    messageStart(`msg_${turn}_2`);
+    await streamToolUse(2, "toolu_write", "mcp__foreman__delegate_batch", input, 24, 60);
+    // The assistant line carries the message_start placeholder, as claude
+    // 2.1.330 does; the exact count arrives in message_delta.
+    assistant(
+      `msg_${turn}_2`,
+      [{ type: "tool_use", id: "toolu_write", name: "mcp__foreman__delegate_batch", input }],
+      usage(120, 3, 1100, 0),
+      null,
+    );
+    messageDelta(usage(120, 900, 1100, 0));
+    messageStop();
+    send({
+      type: "user",
+      session_id: sessionId,
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_write", content: "k0 → t1\nk1 → t2", is_error: false },
+        ],
+      },
+    });
+    finalText = "Delegated the batch.";
   } else if (/question/.test(text)) {
     finalText = "Should I merge it?";
   }

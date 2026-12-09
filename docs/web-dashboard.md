@@ -56,21 +56,58 @@ every login:
 
 ```
 npm run web -- --install-login-item     # write the plist and bootstrap it
+npm run web -- --restart-login-item     # kickstart -k: stop the job and start it again
 npm run web -- --login-item-status      # plist present? job loaded? server answering?
 npm run web -- --uninstall-login-item   # bootout and delete the plist
 ```
 
 Install writes `~/Library/LaunchAgents/com.foreman.web.plist`: it runs
-`<node> <src/web.js> --no-open` from the repo root, starts at login, and
-restarts after a crash (not after a clean "already running" exit). The plist
-gets `HOME`, `PORT` and a `PATH` that includes node's directory, Homebrew and
-`~/.local/bin` (where `claude` lives). All output goes to `~/.foreman/web.log`.
+`<node> <src/web.js> --no-open` from the repo root, starts at login, and gets
+`KeepAlive true`, so launchd restarts the job after any exit: a crash, a clean
+exit 0, or a SIGTERM the launcher handled. `ThrottleInterval 10` holds launchd
+back for ten seconds between restarts, so a crash loop cannot spin. `bootout`
+from `--uninstall-login-item` unloads the job, which is the only thing that
+stops it for good. `--restart-login-item` is `launchctl kickstart -k` on the
+same job: it stops the running server and starts it again, which is how new
+code or a rewritten plist takes over without a logout.
+
+The plist gets `HOME`, `PORT` and a `PATH` that includes node's directory,
+Homebrew and `~/.local/bin` (where `claude` lives). All output goes to
+`~/.foreman/web.log`.
 
 `<node>` is the stable node, not the versioned one this command happens to run
 under: `/opt/homebrew/bin/node` or `/usr/local/bin/node` when that exists and
 runs, else `command -v node` from the login shell, else `process.execPath`. A
 `brew upgrade node` therefore does not break the login item (the Cellar path it
 would otherwise name is deleted by the upgrade).
+
+### Why it went down: the log says
+
+Both processes write a timestamped line when they stop, so a server that went
+away and came back is not a mystery:
+
+```
+2026-12-09T00:57:40.909Z foreman web server: listening on http://127.0.0.1:64341
+2026-12-09T00:57:41.154Z foreman web server: shutting down on SIGTERM: sender unknown (Node does not report it; parent pid 1: /sbin/launchd)
+```
+
+- The signal name is always there. The sender is not: Node's listener gets the
+  name only, and macOS has no unprivileged call that answers who sent it, so the
+  line says `sender unknown` and adds the parent process, the one relation that
+  can be named. The launcher prints its own line,
+  `foreman web: stopping on SIGTERM (parent pid 1: /sbin/launchd)`, so read the
+  two together: launchd stopped the launcher, the launcher stopped the server.
+  Parent pid 1 is launchd; a shell or `node src/web.js` as the parent means a
+  person or the launcher did it.
+- An uncaught exception or an unhandled rejection writes its message and stack
+  and exits 1: the `Error` and its frames, or the plain value for a rejection
+  that is not an `Error`.
+- A failure to start (a busy port, a bad `PORT`) is logged the same way.
+
+The server logs through the file itself, not through its stdout, so the lines
+appear even when the process started from a terminal; on a terminal it also
+prints them. The launcher writes `foreman web: starting the server on <url>` and
+`foreman web: stopping on <signal>` the same way.
 
 The server listens before it reads project data, and every git call has a
 timeout that kills it: macOS privacy protection can make a child process hang
@@ -83,8 +120,9 @@ foreman web: macOS blocked access to <path>. Allow it in System Settings >
 Privacy & Security > Files and Folders (or Full Disk Access) for <node path>.
 ```
 
-`--login-item-status` prints that line when the server does not answer. The
-snapshot has no field for it, so it stays in the log.
+`--login-item-status` prints that line when the server does not answer, and
+suggests `--restart-login-item` when there is none. The snapshot has no field for
+it, so it stays in the log.
 
 Because the login item starts the server with `--no-open`, `npm run web` finds
 it already running and only opens the browser. The server starts the OpenCode
@@ -137,8 +175,10 @@ lists the routes):
   never for builders that stopped. The service manager drops the entry when the
   builder ends.
 
-The parsed value is `Builder.live` (`BuilderLive` in `shared/types.ts`): a phase
-(`thinking` or `tool`), the tool name and short command/path, and `since`. The
+The parsed value is `Builder.live` (`BuilderLive` in `shared/types.ts`): a phase,
+the tool name and short command/path, and `since`. An OpenCode builder uses
+`thinking` and `tool`; Opus also uses `writing` while a tool call's input
+streams, with `bytes` (`docs/opus-headless.md`). The
 server sends a new builder event only when the phase, tool or title changes, so
 the poll is not a stream of events. The browser counts the seconds itself from
 `since` and stops when the builder stops.
@@ -151,6 +191,60 @@ The UI shows it collapsed as `Thought for 7s`; the row is the expander
 (`<button aria-expanded>`), and the text appears below in a readable, scrolling
 block. An empty reasoning part (the model reports thinking time but no text)
 still shows `Thought for 7s`, with no expander.
+
+## The builder context window: 400k, not 1M
+
+DeepSeek V4.1 Flash on OpenCode Go has a ~1M context window, and OpenCode only
+compacts automatically near 850k (`compactionTrigger` in its context usage).
+A builder that reads a lot of code would carry that whole window. Foreman caps
+it at 400k, `FOREMAN_BUILDER_CONTEXT` to change it (0 or less turns the cap off).
+
+How the cap reaches the run, checked against OpenCode v2.4.6 (the version in
+`~/Library/Application Support/ai.opencode.desktop/cli`):
+
+- `OPENCODE_CONFIG` and `OPENCODE_CONFIG_CONTENT` are read by the **background
+  service** when it starts (`opencode serve`, the config record has
+  `file`/`content` from those variables). A `run` client's env cannot change
+  them, so they cannot be used per run.
+- The service resolves config **per directory**, and a project-level
+  `opencode.json` in that directory is one of its sources. `debug config` lists
+  it as an extra document within a second or two, and `GET /api/model` for that
+  directory then reports the new limit.
+
+So `applyBuilderContextCap` in `src/core.js` (called from `runBuilder` on every
+run) writes this in the builder's worktree:
+
+```json
+{ "providers": { "opencode-go": { "models": { "deepseek-v4.1-flash": {
+  "limit": { "context": 400000 } } } } } }
+```
+
+Only `limit` is set, so every other setting still comes from the user's
+`~/.config/opencode/opencode.json`, which is never edited. The provider and model
+ids come from `FOREMAN_MODEL` (`<provider>/<model>`).
+
+- The file is added to the checkout's git exclude
+  (`git rev-parse --git-path info/exclude`), so `commitWorktree`'s `git add -A`
+  never stages it and no commit can carry it.
+- Scout tasks run in your main checkout, which foreman leaves untouched: they
+  are read-only and short, so they run uncapped. The log says nothing for them.
+- A project that already has its own tracked `opencode.json` (or `opencode.jsonc`)
+  keeps it: the cap is skipped and the log line says why, because editing it
+  would end up in the task's commit.
+- The worktree is fresh for each task, so nothing has to be cleaned up: merge
+  and discard delete the worktree.
+
+Measured with a real one-word builder run in a capped worktree
+(`GET /api/experimental/session/{id}/context/usage`):
+
+```
+window.measured          9943
+window.limit             400000
+window.compactionTrigger 340000   (reserve 60000, 15% of the limit)
+```
+
+`ContextPanel` needed no change: `parseContext` already reads `window.limit` and
+`window.compactionTrigger` from the service, so it shows 400k and 340k.
 
 ## Tests
 
