@@ -8,135 +8,325 @@
 
 import type {
   BadReason,
+  BandAction,
   ClientMode,
   ControlSender,
   Core,
+  Mode,
+  Phase,
   RunPolicy,
 } from "./types.js";
+import { BACKOFF_MS, backoffDelayAfter, setPhase } from "./core.js";
+import { writeState } from "./persist.js";
+
+/** §7.1: the delay from entering `device-error` to the first attempt. */
+const FIRST_ATTEMPT_DELAY_MS = BACKOFF_MS[0];
+
+/** §8.3 step 5: heat on at 40.0 °C, off at 37.0 °C. */
+const HEAT_ON_C = 40.0;
+const HEAT_OFF_C = 37.0;
+
+/** The control pair a phase wants (§8.2). */
+type Wanted = { charge: boolean; adapter: boolean };
+
+// ---------------------------------------------------------------------------
+// Sending commands (§8.2)
+// ---------------------------------------------------------------------------
 
 /**
- * One policy pass (§8.3), checks in table order: 1 no good reading, 2 full or
- * top-up ends on unplug, 3 pause, 4 not plugged, 5 heat guard, 6 hold band,
- * 7 full, 8 top-up band. Sets the phase through `setPhase` (core.ts), sends a
- * control command through `send` only when it would change the device state
- * (§8.2, charge first then adapter), and keeps `core.band` (§8.6),
- * `core.heated` (§8.3), `core.reached100` (§8.7, cleared when the mode leaves
- * `full`) and `core.topup.reachedTarget` (§10.5 level tracking). Writes
- * `state.json` when the mode changed. A top-up ended here (§8.3 step 2) calls
- * `finishTopup` with a no-op `runPolicy`: the pass continues with the new mode.
+ * Sends only the controls that differ from the latest good reading, charge
+ * first then adapter, each awaiting its reply. Never compares with what was
+ * just sent: a failed command is retried by a later pass.
  */
+async function sendWanted(
+  core: Core,
+  send: ControlSender,
+  wanted: Wanted,
+): Promise<void> {
+  const reading = core.reading;
+  if (reading === null) return;
+  if (wanted.charge !== reading.charging) await send(core, "charge", wanted.charge);
+  if (wanted.adapter !== reading.adapter) {
+    await send(core, "adapter", wanted.adapter);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bands (§8.6)
+// ---------------------------------------------------------------------------
+
+/** The §8.6 band table for `hold`: the two sticky rows, then the fresh ones. */
+function holdAction(band: BandAction, level: number, target: number): BandAction {
+  if (band === "sail" && level > target) return "sail";
+  if (band === "charge" && level < target) return "charge";
+  if (level > target + 2) return "sail";
+  if (level <= target - 5) return "charge";
+  return "hold";
+}
+
+/** The §8.6 band table for `topup`: the same table without the sail rows. */
+function topupAction(band: BandAction, level: number, target: number): BandAction {
+  if (band === "charge" && level < target) return "charge";
+  if (level <= target - 5) return "charge";
+  return "hold";
+}
+
+function actionPhase(action: BandAction): Phase {
+  if (action === "sail") return "sailing";
+  if (action === "charge") return "charging";
+  return "holding";
+}
+
+function actionWanted(action: BandAction): Wanted {
+  if (action === "sail") return { charge: false, adapter: false };
+  if (action === "charge") return { charge: true, adapter: true };
+  return { charge: false, adapter: true };
+}
+
+/** Runs one band evaluation: remembers the action, sets the phase, sends. */
+async function runBand(
+  core: Core,
+  send: ControlSender,
+  action: BandAction,
+): Promise<void> {
+  core.band = action;
+  setPhase(core, actionPhase(action));
+  await sendWanted(core, send, actionWanted(action));
+}
+
+// ---------------------------------------------------------------------------
+// Mode changes (§8.5)
+// ---------------------------------------------------------------------------
+
+/**
+ * Changes the mode outside a client command (the unplug rules): clears the §8.7
+ * flag when the mode leaves `full`, writes `state.json` and logs `mode`.
+ */
+function changeMode(core: Core, mode: Mode): void {
+  const prev = core.mode;
+  if (prev === mode) return;
+  core.mode = mode;
+  if (prev === "full") core.reached100 = false;
+  writeState(core);
+  core.emit({ type: "mode", mode, prev });
+}
+
+// ---------------------------------------------------------------------------
+// The policy pass (§8.3)
+// ---------------------------------------------------------------------------
+
 export async function policyPass(
   core: Core,
   send: ControlSender,
 ): Promise<void> {
-  throw new Error("not implemented");
+  // `device-error` outranks everything: no policy pass runs in that phase (§8.3).
+  if (core.error !== null) return;
+
+  const reading = core.reading;
+
+  // 1. No good reading yet: nothing is known, nothing is sent.
+  if (reading === null) {
+    setPhase(core, "starting");
+    return;
+  }
+
+  const level = reading.level;
+
+  // 2. A full charge or a top-up ends on unplug.
+  if (!reading.plugged) {
+    if (core.mode === "full" && core.reached100) {
+      changeMode(core, core.prevMode);
+    } else if (
+      core.mode === "topup" &&
+      core.topup !== null &&
+      level >= core.config.topupTarget
+    ) {
+      // §10.5: the pass continues with the restored mode (§8.5).
+      await finishTopup(core, "unplug", async () => {});
+    }
+  }
+
+  // 3. Pause hands off: the pair is sent once, when the phase was not paused.
+  if (core.mode === "pause") {
+    const wasPaused = core.phase === "paused";
+    setPhase(core, "paused");
+    if (!wasPaused) await sendWanted(core, send, { charge: true, adapter: true });
+    return;
+  }
+
+  // 4. Not plugged: the platform owns the battery now.
+  if (!reading.plugged) {
+    setPhase(core, "on-battery");
+    return;
+  }
+
+  // 5. Heat guard, with the 40/37 hysteresis; band memory is left untouched.
+  if (reading.tempC >= HEAT_ON_C) core.heated = true;
+  else if (reading.tempC <= HEAT_OFF_C) core.heated = false;
+  if (core.heated) {
+    setPhase(core, "heat-hold");
+    await sendWanted(core, send, { charge: false, adapter: true });
+    return;
+  }
+
+  // 7. Full: charge to 100, then hold there (§8.7).
+  if (core.mode === "full") {
+    if (level >= 100) {
+      core.reached100 = true;
+      setPhase(core, "holding");
+      await sendWanted(core, send, { charge: false, adapter: true });
+    } else {
+      setPhase(core, "charging");
+      await sendWanted(core, send, { charge: true, adapter: true });
+    }
+    return;
+  }
+
+  // 8. Top-up: the band table without the sail branches (§10.5 tracking).
+  if (core.mode === "topup") {
+    if (core.topup !== null && level >= core.config.topupTarget) {
+      core.topup.reachedTarget = true;
+    }
+    await runBand(
+      core,
+      send,
+      topupAction(core.band, level, core.config.topupTarget),
+    );
+    return;
+  }
+
+  // 6. Hold: the band action around `target`.
+  await runBand(core, send, holdAction(core.band, level, core.target));
 }
 
-/**
- * A client `mode` command (§8.5, §12.3), excluding argument validation: a
- * running top-up is cancelled first (`cancelTopup`: the mode goes back to its
- * `prevMode`, that is the base); `prevMode` becomes the base when the requested
- * mode is `full` and the base is not `full`; the mode becomes the requested one
- * and `target` is applied for `hold` only; `state.json` is written. When the
- * mode changed, logs `topup-end` (if a top-up was cancelled) then `mode` and
- * runs `runPolicy`: a mode change takes effect at once (§8.5). A command for the
- * mode already in force changes nothing, logs nothing and runs no pass.
- */
+// ---------------------------------------------------------------------------
+// Client mode commands (§8.5, §12.3)
+// ---------------------------------------------------------------------------
+
 export async function applyClientMode(
   core: Core,
   mode: ClientMode,
   target: number | undefined,
   runPolicy: RunPolicy,
 ): Promise<void> {
-  throw new Error("not implemented");
+  const runningTopup = core.mode === "topup";
+  const targetChanged =
+    mode === "hold" && target !== undefined && target !== core.target;
+  const modeChanged = runningTopup || core.mode !== mode;
+  // Same mode and same target: nothing at all happens (§8.5).
+  if (!modeChanged && !targetChanged) return;
+
+  const prev = core.mode;
+  const base = runningTopup ? core.prevMode : core.mode;
+  if (runningTopup) cancelTopup(core); // logs `topup-end`, reason `cancelled`
+  if (mode === "full" && base !== "full") core.prevMode = base;
+  core.mode = mode;
+  if (mode === "hold" && target !== undefined) core.target = target;
+  if (prev === "full" && mode !== "full") core.reached100 = false;
+  writeState(core);
+  if (prev !== mode) core.emit({ type: "mode", mode, prev });
+  await runPolicy();
 }
 
-/**
- * §10.5 start, called by the schedule: marks the leave handled, `prevMode` = the
- * mode in force, mode = `topup`, `core.topup` = `{leaveAt, startAt,
- * reachedTarget: false}`, logs `topup-start` then `mode` when the mode changed,
- * writes `state.json`, then runs `runPolicy`.
- */
+// ---------------------------------------------------------------------------
+// Top-up start and end (§10.5)
+// ---------------------------------------------------------------------------
+
 export async function beginTopup(
   core: Core,
   leaveAt: number,
   startAt: number,
   runPolicy: RunPolicy,
 ): Promise<void> {
-  throw new Error("not implemented");
+  const prev = core.mode;
+  core.prevMode = prev;
+  core.mode = "topup";
+  if (prev === "full") core.reached100 = false;
+  core.topup = { leaveAt, startAt, reachedTarget: false };
+  core.handled.add(leaveAt);
+  core.emit({ type: "topup-start", leaveAt, startAt });
+  if (prev !== "topup") core.emit({ type: "mode", mode: "topup", prev });
+  writeState(core);
+  await runPolicy();
 }
 
-/**
- * §10.5 end with reason `leave` or `unplug`: logs `topup-end {leaveAt, reason}`,
- * sets `lastSchedule` (`done`), clears `core.topup`, writes `state.json`, then
- * restores `prevMode` and logs `mode` when it changed, then runs `runPolicy`.
- * The §8.3 step 2 unplug rule runs inside a policy pass and passes a no-op
- * `runPolicy`: the pass continues with the new mode (§8.5).
- */
 export async function finishTopup(
   core: Core,
   reason: "leave" | "unplug",
   runPolicy: RunPolicy,
 ): Promise<void> {
-  throw new Error("not implemented");
+  const topup = core.topup;
+  if (topup === null) return;
+  core.emit({ type: "topup-end", leaveAt: topup.leaveAt, reason });
+  core.lastSchedule = { leaveAt: topup.leaveAt, result: "done" };
+  core.topup = null;
+  writeState(core);
+  const prev = core.mode;
+  const restored = core.prevMode;
+  if (prev !== restored) {
+    core.mode = restored;
+    if (prev === "full") core.reached100 = false;
+    core.emit({ type: "mode", mode: core.mode, prev });
+  }
+  await runPolicy();
 }
 
-/**
- * §10.5 end with reason `cancelled`, called by a client `mode` command (§8.5):
- * logs `topup-end {leaveAt, reason: "cancelled"}`, sets `lastSchedule`
- * (`cancelled`), clears `core.topup` and writes `state.json`. It leaves the mode
- * alone, so the caller produces a single `mode` event.
- */
 export function cancelTopup(core: Core): void {
-  throw new Error("not implemented");
+  const topup = core.topup;
+  if (topup === null) return;
+  core.emit({ type: "topup-end", leaveAt: topup.leaveAt, reason: "cancelled" });
+  core.lastSchedule = { leaveAt: topup.leaveAt, result: "cancelled" };
+  core.topup = null;
+  writeState(core);
 }
 
-/**
- * §7: the third bad reading in a row. Logs `device-error {reason}`, sets phase
- * `device-error`, opens `core.error` with `anchorAt = core.now`, attempt 0, the
- * first backoff attempt at `now + 2000` and both fail-safe commands pending. The
- * caller then calls `sendFailSafe` and ends the poll.
- */
+// ---------------------------------------------------------------------------
+// Device error and backoff (§7, §7.1)
+// ---------------------------------------------------------------------------
+
 export function enterDeviceError(core: Core, reason: BadReason): void {
-  throw new Error("not implemented");
+  core.emit({ type: "device-error", reason });
+  setPhase(core, "device-error");
+  core.error = {
+    anchorAt: core.now,
+    attempt: 0,
+    nextAttemptAt: core.now + FIRST_ATTEMPT_DELAY_MS,
+    pendingCharge: true,
+    pendingAdapter: true,
+  };
 }
 
-/**
- * §7, §7.1 step 2: sends the pending fail-safe `charge on` and then `adapter on`
- * through `send`, without the §8.2 change rule; a command whose reply is not ok
- * stays pending for the next attempt.
- */
 export async function sendFailSafe(
   core: Core,
   send: ControlSender,
 ): Promise<void> {
-  throw new Error("not implemented");
+  const error = core.error;
+  if (error === null) return;
+  if (error.pendingCharge) {
+    if (await send(core, "charge", true)) error.pendingCharge = false;
+  }
+  if (error.pendingAdapter) {
+    if (await send(core, "adapter", true)) error.pendingAdapter = false;
+  }
 }
 
-/**
- * §7.1: the attempt at `core.now` failed. Counts it (attempt + 1) and moves
- * `nextAttemptAt` to `now + backoffDelayAfter(attempt)` (core.ts).
- */
 export function noteAttemptFailed(core: Core): void {
-  throw new Error("not implemented");
+  const error = core.error;
+  if (error === null) return;
+  error.attempt += 1;
+  error.nextAttemptAt = core.now + backoffDelayAfter(error.attempt);
 }
 
-/**
- * §3.2, §7.1: a `clock.jump` that lands in `device-error` restarts the backoff
- * schedule from the landing time `at`, exactly as if the error had been entered
- * there. Sets `core.error.anchorAt` and `nextAttemptAt` to `at`/`at + 2000` and
- * `attempt` to 0; the pending fail-safe commands stay pending. Does nothing when
- * not in `device-error`.
- */
 export function resetBackoffAnchor(core: Core, at: number): void {
-  throw new Error("not implemented");
+  const error = core.error;
+  if (error === null) return;
+  error.anchorAt = at;
+  error.attempt = 0;
+  error.nextAttemptAt = at + FIRST_ATTEMPT_DELAY_MS;
 }
 
-/**
- * §7.1: a good reply during an attempt. Logs `device-ok` and clears `core.error`,
- * so the daemon leaves `device-error`; the policy pass that follows sets the
- * phase.
- */
 export function exitDeviceError(core: Core): void {
-  throw new Error("not implemented");
+  if (core.error === null) return;
+  core.emit({ type: "device-ok" });
+  core.error = null;
 }
