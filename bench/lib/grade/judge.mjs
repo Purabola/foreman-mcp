@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { exists, readJson, readJsonIf, runCommand, writeJson } from "./util.mjs";
 
-const JUDGE_MODEL = "claude-opus-5-5";
+export const JUDGE_MODEL = "claude-opus-5-5";
 const JUDGE_TIMEOUT_MS = 15 * 60_000;
 const SIDES = ["A", "B"];
 const DIMENSIONS = ["look", "readability", "alive", "overall"];
@@ -146,7 +146,9 @@ export function buildJudgePrompt(files) {
   return `${lines.join("\n")}\n`;
 }
 
-async function runJudge({ prompt, tempDir }) {
+// `allowedTools` lets another task's judge (Ballast reads code, so Glob and
+// Grep) add tools; Shuttle keeps its single Read tool.
+export async function runJudge({ prompt, tempDir, allowedTools = ["Read"] }) {
   const stubCommand = process.env.BENCH_JUDGE_CMD;
   if (stubCommand) {
     // A relative stub path in the command is resolved against the caller's cwd.
@@ -179,7 +181,7 @@ async function runJudge({ prompt, tempDir }) {
     "--permission-mode",
     "dontAsk",
     "--allowedTools",
-    "Read",
+    allowedTools.join(","),
     "--add-dir",
     tempDir,
     "--strict-mcp-config",
@@ -211,7 +213,7 @@ export function parseJudgeReply(raw) {
 
 // `claude -p --output-format json` prints one object whose `result` field is
 // the model text; a plain stub prints the model text itself.
-function unwrapResultEnvelope(raw) {
+export function unwrapResultEnvelope(raw) {
   const trimmed = String(raw ?? "").trim();
   if (!trimmed.startsWith("{")) return trimmed;
   try {
@@ -224,7 +226,7 @@ function unwrapResultEnvelope(raw) {
   return trimmed;
 }
 
-function extractJsonObject(text) {
+export function extractJsonObject(text) {
   let body = text.trim();
   const fence = body.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fence) body = fence[1].trim();
