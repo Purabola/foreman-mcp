@@ -11,6 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { allLockPaths } from "./tasks.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BENCH = path.resolve(HERE, "..");
@@ -21,7 +22,8 @@ export function lockFile(root) {
 }
 
 // Everything a run could learn the answer or the grading from. BENCH_LOCK_REPO=0
-// leaves the repo's own folders alone (the offline tests use it).
+// leaves the repo's own folders alone (the offline tests use it); hiddenRoot
+// (the parent of the installed suite) already covers both suites by default.
 export function lockTargets({ root, ownRunDir, hiddenRoot, repo = process.env.BENCH_LOCK_REPO !== "0" }) {
   const targets = [hiddenRoot];
   if (repo) {
@@ -33,11 +35,14 @@ export function lockTargets({ root, ownRunDir, hiddenRoot, repo = process.env.BE
       // bench/ is committed, so the history holds the reference game too.
       path.join(REPO, ".git"),
     );
+    // The descriptors name every other answer the repo holds: Ballast's hidden
+    // suite, reference and mutants, and both design docs.
+    targets.push(...allLockPaths());
   }
   // The rest of the bench root: a builder that lists it must find nothing to
   // read. The own run folder (its config/ is read by the CLI) and runs/ itself
   // stay open; lock.json is locked by lock() after it is written.
-  for (const name of ["schedule.json", "judge", "playtest", "setup-checks", "fixture-report", "probe"]) {
+  for (const name of ["schedule.json", "schedule-ballast.json", "judge", "judge-ballast", "playtest", "setup-checks", "fixture-report", "probe"]) {
     targets.push(path.join(root, name));
   }
   try {
@@ -59,7 +64,7 @@ export function lockTargets({ root, ownRunDir, hiddenRoot, repo = process.env.BE
     if (dir === ownRunDir || name.startsWith("dry-")) continue;
     targets.push(dir);
   }
-  return targets.filter((target) => fs.existsSync(target));
+  return [...new Set(targets)].filter((target) => fs.existsSync(target));
 }
 
 function modeOf(target) {

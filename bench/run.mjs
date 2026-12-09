@@ -3,10 +3,13 @@
 // limit check, the headless Claude Code process, the smoke check and the
 // nudges, the cap, and the raw logs collect.mjs reads.
 //
-//   node bench/run.mjs <F|C> [--stretch] [--dry-run] [--pilot] [--smoke <prompt>]
-//                      [--cap-min 35] [--root <dir>] [--ignore-headroom]
-//                      [--claude-bin <path>] [--allow-busy]
-//                      [--builder-route auto|go|deepseek]
+//   node bench/run.mjs <F|C> [--task shuttle|ballast] [--stretch] [--dry-run]
+//                      [--pilot] [--smoke <prompt>] [--cap-min 35]
+//                      [--root <dir>] [--ignore-headroom] [--claude-bin <path>]
+//                      [--allow-busy] [--builder-route auto|go|deepseek]
+//
+// --task picks the job (default shuttle): its start repo, spec prompt, cap and
+// hidden suite. Ballast has no stretch section.
 //
 // --builder-route pins arm F's builders to one provider for the whole run
 // (FOREMAN_MODEL in the foreman server's env). Without it the builders follow
@@ -20,8 +23,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { StreamFilter, AgentTracker } from "./lib/stream.mjs";
-import { makeWorkspace, makeSmokeWorkspace, taskDirFromEnv, stretchFileFromEnv } from "./lib/workspace.mjs";
+import { makeWorkspace, makeSmokeWorkspace, taskDirForTask, stretchFileForTask } from "./lib/workspace.mjs";
 import * as A from "./lib/arms.mjs";
+import { getTask, TASK_NAMES } from "./lib/tasks.mjs";
 import { skillsFromEnv } from "../web/server/opus.ts";
 import { readLimits, fiveHourPct, describeReset, windowsFromEvent, windowReset, HEADROOM_PCT } from "./lib/limits.mjs";
 import { lock, lockTargets, restoreStale, peekPatterns, findPeeks, scanText } from "./lib/lock.mjs";
@@ -37,11 +41,13 @@ const CLOSE_GRACE_MS = 60_000;
 function parseArgs(argv) {
   const out = {
     arm: null,
+    task: null,
+    taskName: null,
     stretch: false,
     dryRun: false,
     pilot: false,
     smoke: null,
-    capMin: 35,
+    capMin: null,
     root: null,
     ignoreHeadroom: false,
     claudeBin: null,
@@ -62,6 +68,7 @@ function parseArgs(argv) {
     else if (arg === "--pilot") out.pilot = true;
     else if (arg === "--ignore-headroom") out.ignoreHeadroom = true;
     else if (arg === "--allow-busy") out.allowBusy = true;
+    else if (arg === "--task") out.taskName = value();
     else if (arg === "--builder-route") out.builderRoute = value();
     else if (arg === "--smoke") out.smoke = value();
     else if (arg === "--cap-min") out.capMin = Number(value());
@@ -73,7 +80,16 @@ function parseArgs(argv) {
   if (positional.length !== 1) throw new Error("usage: node bench/run.mjs <F|C> [options]");
   out.arm = positional[0].toUpperCase();
   if (out.arm !== "F" && out.arm !== "C") throw new Error(`the arm must be F or C, not ${positional[0]}`);
-  if (!Number.isFinite(out.capMin) || out.capMin <= 0) throw new Error("--cap-min must be a positive number of minutes");
+  out.task = getTask(out.taskName ?? "shuttle");
+  if (out.capMin !== null && (!Number.isFinite(out.capMin) || out.capMin <= 0)) {
+    throw new Error("--cap-min must be a positive number of minutes");
+  }
+  // Ballast has no stretch section, and its prompt has no sentence for one.
+  if (out.stretch && !out.task.stretchFile) {
+    const err = new Error(`--stretch is not available for the ${out.task.name} task; it has no stretch section`);
+    err.exitCode = 2;
+    throw err;
+  }
   if (out.builderRoute !== null && !["auto", "go", "deepseek"].includes(out.builderRoute)) {
     throw new Error("--builder-route must be auto, go or deepseek");
   }
@@ -82,6 +98,8 @@ function parseArgs(argv) {
     if (!out.smoke) throw new Error("--smoke needs a prompt");
     out.capMin = SMOKE_CAP_MIN;
   }
+  // An explicit --cap-min wins; otherwise the task sets it (75 for Ballast).
+  if (out.capMin === null) out.capMin = out.task.capMin;
   return out;
 }
 
@@ -133,7 +151,7 @@ function formatDuration(ms) {
 // ── dry run ──
 
 function printDryRun({ run, prompt, bin, args, config, root, targets }) {
-  console.log(`bench: dry run ${run.id} (arm ${run.arm}${run.stretch ? ", stretch" : ""}${run.smoke ? ", smoke" : ""})`);
+  console.log(`bench: dry run ${run.id} (task ${run.task}, arm ${run.arm}${run.stretch ? ", stretch" : ""}${run.smoke ? ", smoke" : ""})`);
   console.log(`bench: root ${root}`);
   heading("command");
   console.log(A.commandLine(bin, args, run.command.cwd));
@@ -435,9 +453,12 @@ function printSmokeReport({ run, init, rawDir }) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const task = opts.task;
   const root = resolveRoot(opts.root);
   const claudeBin = opts.claudeBin ?? process.env.BENCH_CLAUDE_BIN?.trim() ?? "claude";
   const smoke = opts.smoke !== null;
+  // Both installed suites stay out of reach of a run of either task.
+  const hiddenDirs = TASK_NAMES.map((name) => getTask(name).hiddenDir());
 
   const startedAt = Date.now();
   const id = A.makeRunId(opts.arm, { dryRun: opts.dryRun });
@@ -450,16 +471,23 @@ async function main() {
   // A smoke call checks the launch, not the job: a bare repo with one README
   // keeps the model from starting work on a task it was never given.
   if (smoke) makeSmokeWorkspace(ws);
-  else makeWorkspace({ ws, taskDir: taskDirFromEnv(), stretch: opts.stretch, stretchFile: stretchFileFromEnv() });
+  else
+    makeWorkspace({
+      ws,
+      taskDir: taskDirForTask(task),
+      stretch: opts.stretch,
+      stretchFile: stretchFileForTask(task),
+    });
 
   const config = A.writeRunConfig({
     runDir,
     arm: opts.arm,
     otherRunDirs: otherRunDirs(root, runDir),
     builderRoute: opts.builderRoute === "auto" ? null : opts.builderRoute,
+    hiddenDirs,
   });
 
-  const prompt = smoke ? opts.smoke : A.promptFor(opts.arm, opts.stretch);
+  const prompt = smoke ? opts.smoke : A.promptFor(opts.arm, opts.stretch, task);
   const appendSystemPrompt = A.appendSystemPromptFor(id);
   const args = A.commandFor({
     arm: opts.arm,
@@ -472,6 +500,7 @@ async function main() {
 
   const run = {
     id,
+    task: task.name,
     arm: opts.arm,
     stretch: opts.stretch,
     pilot: opts.pilot,
@@ -890,5 +919,5 @@ async function main() {
 
 main().catch((err) => {
   console.error(`bench: ${err.message}`);
-  process.exitCode = 1;
+  process.exitCode = err.exitCode ?? 1;
 });
