@@ -1,0 +1,14 @@
+{
+  "name": "foreman-bench-hidden",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Hidden Playwright suite for the Shuttle benchmark build. See README.md.",
+  "scripts": {
+    "test": "playwright test",
+    "selftest": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2"
+  }
+}
