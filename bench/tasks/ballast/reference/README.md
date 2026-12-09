@@ -72,6 +72,14 @@ module that owns it:
 - **The real-time loop** (no `--test-clock`) keeps the poll grid in a cursor of
   its own, so a command that moves `core.now` to `Date.now()` cannot make the
   grid skip an instant.
+- **One control sender** (§8.2): every module gets a `ControlSender` that, when
+  the device acknowledges a command, records the new control in the latest
+  reading (`noteControlSent` in `core.ts`). The policy compares a wanted control
+  with the reading; without this the reading still describes the controls from
+  before the previous pass, so the follow-up pass of a mode change (a client
+  `mode`, a top-up start or end, a target-only `mode hold`) and the pause pair
+  of §8.4 would send nothing. A refused command is not recorded, so the next
+  pass that wants it sends it again.
 - **Shutdown** (§4.1) serialises `charge on` then `adapter on` (best effort, even
   when paused or in `device-error`), closes the device, closes the server,
   unlinks the socket file it created, and exits 0.
@@ -89,10 +97,13 @@ the order the work happens.
   test clock, `hello`, `status`, SIGTERM.
 - `test/daemon.test.mjs` — end-to-end wiring tests: the §8.6 hold bands over
   `clock.advance` with command counts and one poll per grid step; a top-up that
-  starts at `startAt` and ends at `leaveAt` in the §11.5 event order; three
-  timeouts opening `device-error` with the §7.1 attempt instants and recovery;
-  restart restoring mode, target and rate; SIGTERM handing the controls back
-  within 2 s; the real-time 2 s poll loop; a second daemon on a live socket
+  starts at `startAt` and ends at `leaveAt` in the §11.5 event order, with its
+  follow-up commands on the device before the reply; three timeouts opening
+  `device-error` with the §7.1 attempt instants and recovery; restart restoring
+  mode, target and rate; a client `mode`, a target-only `hold` and the pause pair
+  sending the commands the new phase wants before the reply (once per pause
+  entry); a refused control command being retried; SIGTERM handing the controls
+  back within 2 s; the real-time 2 s poll loop; a second daemon on a live socket
   exiting 1; and a stale socket file being replaced.
 
 The end-to-end tests start real processes on short `/tmp/bl-ref-*` paths (UNIX
