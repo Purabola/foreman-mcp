@@ -471,6 +471,31 @@ test("cache writes are priced at the 5-minute rate when the usage says so", (t) 
   assert.deepEqual(m.flags, ["cost-mismatch"]);
 });
 
+test("a smoke run is skipped by default and collected with --run", (t) => {
+  const root = tempRoot(t);
+  for (const dir of fs.readdirSync(path.join(root, "runs"))) {
+    fs.rmSync(path.join(root, "runs", dir, "metrics.json"), { force: true });
+  }
+  const file = path.join(root, "runs", C1, "raw", "run.json");
+  const run = JSON.parse(fs.readFileSync(file, "utf8"));
+  fs.writeFileSync(file, JSON.stringify({ ...run, smoke: true }));
+
+  // A launch check (smoke run) is not a benchmark run: no metrics without --run.
+  collect(root);
+  assert.ok(!fs.existsSync(path.join(root, "runs", C1, "metrics.json")));
+  assert.ok(fs.existsSync(path.join(root, "runs", F1, "metrics.json")));
+  assert.equal(metricsOf(root, F1).smoke, false);
+  assert.equal(metricsOf(root, F1).dryRun, false);
+
+  // Named explicitly, it is collected and says what it is.
+  const result = spawnSync(process.execPath, [COLLECT, "--root", root, "--run", C1], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  const metrics = metricsOf(root, C1);
+  assert.equal(metrics.id, C1);
+  assert.equal(metrics.smoke, true);
+  assert.equal(metrics.dryRun, false);
+});
+
 // ── the small pure rules ──
 
 test("testsPassed reads node:test and Playwright summaries", () => {
