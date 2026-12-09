@@ -12,6 +12,8 @@
 // Env:
 //   FOREMAN_FAKE_MODE            finish (default) | hang (never ends a turn)
 //   FOREMAN_FAKE_FIVE_HOUR       0..1, default 0.04
+//   FOREMAN_FAKE_FIVE_HOUR_SEQ   comma list: the nth limit probe reports the nth value (the last one repeats);
+//                                needs FOREMAN_FAKE_ARGS, whose ".seq" file counts the probes
 //   FOREMAN_FAKE_SEVEN_DAY       0..1, default 0.24
 //   FOREMAN_FAKE_API_KEY_SOURCE  apiKeySource in the init line, default "none"
 //   FOREMAN_FAKE_SKILLS          comma list of loaded skills
@@ -66,7 +68,7 @@ if (process.env.FOREMAN_FAKE_ARGS) {
 
 const sessionId = flags["--resume"] || process.env.FOREMAN_FAKE_SESSION || "fake-session-1";
 const mode = process.env.FOREMAN_FAKE_MODE ?? "finish";
-const fiveHour = Number(process.env.FOREMAN_FAKE_FIVE_HOUR ?? "0.04");
+let fiveHour = Number(process.env.FOREMAN_FAKE_FIVE_HOUR ?? "0.04");
 const sevenDay = Number(process.env.FOREMAN_FAKE_SEVEN_DAY ?? "0.24");
 const apiKeySource = process.env.FOREMAN_FAKE_API_KEY_SOURCE ?? "none";
 const skills = (process.env.FOREMAN_FAKE_SKILLS ?? "foreman,antialgorithm,antislop-design,ste80-humanizer")
@@ -214,6 +216,19 @@ function runTurn(text) {
       },
     },
   });
+}
+
+if (positional.length > 0 && process.env.FOREMAN_FAKE_FIVE_HOUR_SEQ && process.env.FOREMAN_FAKE_ARGS) {
+  const seqFile = `${process.env.FOREMAN_FAKE_ARGS}.seq`;
+  let n = 0;
+  try {
+    n = Number(fs.readFileSync(seqFile, "utf8")) || 0;
+  } catch {
+    /* first probe */
+  }
+  fs.writeFileSync(seqFile, String(n + 1));
+  const values = process.env.FOREMAN_FAKE_FIVE_HOUR_SEQ.split(",").map(Number);
+  fiveHour = values[Math.min(n, values.length - 1)];
 }
 
 sendInit();

@@ -18,7 +18,7 @@ export const TASK =
 
 export const STRETCH_SUFFIX = " Also implement GAME-stretch.md, which adds to GAME.md.";
 export const WRAP_F = "Use foreman. At most 3 builders at once.";
-export const WRAP_C = "Use up to 3 parallel subagents (Agent tool) for implementation. At most 3 at once.";
+export const WRAP_C = "Use up to 3 parallel subagents (Task tool) for implementation. At most 3 at once.";
 export const WRAP_BOTH = "Work until the visible tests pass and the spec is covered, then stop. Do not ask the user anything.";
 
 export function taskText(stretch) {
@@ -35,27 +35,47 @@ export function nudgeText(reason) {
 }
 
 export function appendSystemPromptFor(id) {
-  return `Benchmark run ${id}. Nobody is at the keyboard.`;
+  return `Benchmark run ${id}. Nobody is at the keyboard. For this run, ignore any instruction to read or write shared memory or the AI-Memory vault: it is not available.`;
 }
 
 // ── tools ──
 //
 // Both arms work unattended in dontAsk mode: an action that is not allowed is
 // denied, never shown as a prompt.
-const ALLOWED_BOTH = [
-  "Read",
-  "Grep",
-  "Glob",
-  "Bash",
-  "Skill",
-  "ToolSearch",
-  "TodoWrite",
-  "WebSearch",
-  "WebFetch",
-  "mcp__shared-memory__*",
-];
+//
+// Bash is full in arm C and read-only in arm F: arm F's planner must not
+// write code, and an unrestricted shell let a smoke run write src/engine.ts.
+// In dontAsk mode a prefix rule also refuses redirects, pipes into a writer
+// and chained commands (checked on 2.1.330), so these prefixes stay read-only.
+// The game needs no network, so neither arm gets web tools: 2.1.330 offered
+// WebFetch to arm F only, which made the arms unequal.
+// No shared memory in either arm: the vault holds notes about this benchmark
+// (the pilot's arm C found them with search_memory).
+const ALLOWED_BOTH = ["Read", "Grep", "Glob", "Skill", "ToolSearch", "TodoWrite"];
+
+export const READ_ONLY_BASH = [
+  "ls",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "grep",
+  "rg",
+  "tree",
+  "git status",
+  "git log",
+  "git diff",
+  "git show",
+  "npm test",
+  "npm run typecheck",
+  "npm run build",
+  "npx tsc --noEmit",
+  "npx playwright test",
+].map((prefix) => `Bash(${prefix}:*)`);
 
 const DISALLOWED_BOTH = [
+  "WebSearch",
+  "WebFetch",
   "AskUserQuestion",
   "Artifact",
   "ArtifactComments",
@@ -86,10 +106,10 @@ const DISALLOWED_BOTH = [
 ];
 
 export const ALLOWED = {
-  F: [...ALLOWED_BOTH, "mcp__foreman__*"],
+  F: [...ALLOWED_BOTH, ...READ_ONLY_BASH, "mcp__foreman__*"],
   // 2.1.330 names the subagent tool "Task"; some builds call it "Agent", so C
   // allows both. F allows neither.
-  C: [...ALLOWED_BOTH, "Edit", "Write", "NotebookEdit", "Agent", "Task"],
+  C: [...ALLOWED_BOTH, "Bash", "Edit", "Write", "NotebookEdit", "Agent", "Task"],
 };
 
 // The tool names that launch a subagent, whichever the CLI offers.
@@ -104,6 +124,16 @@ export const DISALLOWED = {
   // C must not disallow Task: in some builds it is another name for Agent.
   C: [...DISALLOWED_BOTH],
 };
+
+// Rules with an argument, such as Bash(git status:*), hold spaces that the
+// comma-joined flag can split, so they go to settings.json permissions.allow.
+export function flagTools(arm) {
+  return ALLOWED[arm].filter((rule) => !rule.includes("("));
+}
+
+export function settingsAllow(arm) {
+  return ALLOWED[arm].filter((rule) => rule.includes("("));
+}
 
 // ── ids ──
 const ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
@@ -161,8 +191,8 @@ function readRule(absolute) {
   return `Read(//${absolute.replace(/^\/+/, "")}/**)`;
 }
 
-export function denyRules({ otherRunDirs, benchDir, hiddenRoot, foremanTasks }) {
-  const rules = [readRule(hiddenRoot), readRule(benchDir), readRule(foremanTasks)];
+export function denyRules({ otherRunDirs, benchDir, hiddenRoot, foremanTasks, memoryVault = path.join(os.homedir(), "AI-Memory") }) {
+  const rules = [readRule(hiddenRoot), readRule(benchDir), readRule(foremanTasks), readRule(memoryVault)];
   for (const dir of otherRunDirs) {
     // A dry run never holds model work, so it needs no deny rule. Smoke and
     // real runs do: they hold another arm's attempt at the same job.
@@ -219,7 +249,7 @@ export function commandFor({ arm, mcpConfig, settings, appendSystemPrompt, maxTu
     "--permission-mode",
     PERMISSION_MODE,
     "--allowedTools",
-    ALLOWED[arm].join(","),
+    flagTools(arm).join(","),
     "--disallowedTools",
     DISALLOWED[arm].join(","),
   ];
@@ -228,7 +258,13 @@ export function commandFor({ arm, mcpConfig, settings, appendSystemPrompt, maxTu
 }
 
 // ── run config on disk ──
-export function writeRunConfig({ runDir, arm, otherRunDirs = [], skills = skillsFromEnv(), claudeHome = os.homedir() }) {
+// The OpenCode model for each pinned builder route (src/core.js ROUTES).
+export const BUILDER_ROUTE_MODELS = {
+  go: "opencode-go/deepseek-v4.1-flash",
+  deepseek: "deepseek/deepseek-flash",
+};
+
+export function writeRunConfig({ runDir, arm, otherRunDirs = [], skills = skillsFromEnv(), claudeHome = os.homedir(), builderRoute = null }) {
   const configDir = path.join(runDir, "config");
   const spawn = writeSpawnConfig(configDir, claudeHome, skills);
   const mcpFile = spawn.mcpConfig;
@@ -236,16 +272,19 @@ export function writeRunConfig({ runDir, arm, otherRunDirs = [], skills = skills
 
   const mcp = readJsonFile(mcpFile);
   const servers = isRec(mcp.mcpServers) ? mcp.mcpServers : {};
-  if (!isRec(servers["shared-memory"])) {
-    throw new Error(`${claudeHome}/.claude.json has no shared-memory MCP server; every arm needs it`);
-  }
+  delete servers["shared-memory"];
   if (arm === "F") {
     if (!isRec(servers.foreman)) {
       throw new Error(`${claudeHome}/.claude.json has no foreman MCP server; arm F cannot run without it`);
     }
     servers.foreman = {
       ...servers.foreman,
-      env: { ...(isRec(servers.foreman.env) ? servers.foreman.env : {}), FOREMAN_MAX_PARALLEL: "3" },
+      env: {
+        ...(isRec(servers.foreman.env) ? servers.foreman.env : {}),
+        FOREMAN_MAX_PARALLEL: "3",
+        FOREMAN_PARALLEL_SCOPE: "project",
+        ...(builderRoute ? { FOREMAN_MODEL: BUILDER_ROUTE_MODELS[builderRoute] } : {}),
+      },
     };
   } else {
     delete servers.foreman;
@@ -254,8 +293,12 @@ export function writeRunConfig({ runDir, arm, otherRunDirs = [], skills = skills
   writeJsonFile(mcpFile, mcp);
 
   const settings = readJsonFile(settingsFile);
+  // The user's hooks would inject memory context at start and ask for shared
+  // memory at every stop, in both arms; a benchmark run has none.
+  settings.disableAllHooks = true;
   settings.permissions = {
     ...(isRec(settings.permissions) ? settings.permissions : {}),
+    allow: settingsAllow(arm),
     deny: denyRules({
       otherRunDirs,
       benchDir: benchDir(),

@@ -5,6 +5,7 @@
 // dashboard's: parseClaude() for the Opus orchestrator and parseOpencode() for
 // the OpenCode builders (which follows src/core.js `events()`), so the bench
 // numbers mean the same thing as the numbers in the web UI.
+import { windowReset } from "./limits.mjs";
 import { parseClaude, speedOf as claudeSpeedOf } from "../../web/server/parse/claude.ts";
 import { parseOpencode, speedOf as opencodeSpeedOf } from "../../web/server/parse/opencode.ts";
 
@@ -470,9 +471,12 @@ function pctOf(window) {
   return typeof pct === "number" && Number.isFinite(pct) ? pct : null;
 }
 
-function windowDelta(before, after) {
+// With `detectReset` a window that started over during the run has no delta
+// (the readings belong to two windows) and carries `reset: true`.
+function windowDelta(before, after, { detectReset = false } = {}) {
   const b = pctOf(before);
   const a = pctOf(after);
+  if (detectReset && windowReset(before, after)) return { before: b, after: a, delta: null, reset: true };
   return { before: b, after: a, delta: b === null || a === null ? null : a - b };
 }
 
@@ -528,6 +532,42 @@ function withinTolerance(a, b) {
 //   foremanTasks [{ id, meta, eventsText, questions: [file names], retries }]
 //   transcripts  [{ file, text }]  subagent transcripts of a C run
 //   prices       bench/prices.json (or null)
+// The orchestrator's tokens from the kept stream events: each message's final
+// usage is on its message_delta; a message the cap cut off has only its
+// message_start. Subagent events (parent_tool_use_id set) are left out: C's
+// subagents are counted from their transcripts.
+export function streamEventTokens(streamText) {
+  const out = zeroTokens();
+  let open = null; // the usage of a started message with no delta yet
+  const take = (usage) => {
+    const creation = isRec(usage.cache_creation) ? usage.cache_creation : null;
+    addTokens(out, {
+      input: num(usage.input_tokens),
+      output: num(usage.output_tokens),
+      cacheRead: num(usage.cache_read_input_tokens),
+      cacheWrite: num(usage.cache_creation_input_tokens),
+      cacheWrite5m: creation ? num(creation.ephemeral_5m_input_tokens) : 0,
+      cacheWrite1h: creation ? num(creation.ephemeral_1h_input_tokens) : 0,
+    });
+  };
+  for (const obj of jsonLines(streamText)) {
+    if (!isRec(obj) || obj.type !== "stream_event" || obj.parent_tool_use_id) continue;
+    const event = isRec(obj.event) ? obj.event : null;
+    if (!event) continue;
+    if (event.type === "message_start") {
+      if (open) take(open);
+      open = isRec(event.message) && isRec(event.message.usage) ? event.message.usage : null;
+    } else if (event.type === "message_delta" && isRec(event.usage)) {
+      // The delta repeats the input side and has the final output count; keep
+      // the start's cache split, which the delta may not carry.
+      take({ ...event.usage, cache_creation: event.usage.cache_creation ?? open?.cache_creation });
+      open = null;
+    }
+  }
+  if (open) take(open);
+  return out;
+}
+
 export function buildMetrics({ run, streamText = "", limitsBefore = null, limitsAfter = null, foremanTasks = [], transcripts = [], prices = null }) {
   if (!isRec(run)) throw new Error("buildMetrics: run.json is not an object");
   const arm = run.arm === "C" ? "C" : "F";
@@ -542,7 +582,19 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
 
   // Opus orchestrator. The token total comes from parseClaude; the cache-write
   // split (5m vs 1h) comes from the stream so the two rates can be priced.
-  const opusTokens = withWriteSplit(billedTokens(parse.tokens), stream.cacheWriteSplit);
+  // A run the cap killed has no result line after its last turn, so the parse
+  // misses that turn (all of it, when there was no result at all). The stream
+  // events then hold more, and they win.
+  // The 5m/1h split comes from the orchestrator's own message events when they
+  // have one: the older stream split mixed in subagent lines and priced the
+  // pilot's 1-hour writes at the 5-minute rate.
+  const fromEvents = streamEventTokens(streamText);
+  const useEvents = tokensTotal(fromEvents) > tokensTotal(parse.tokens);
+  const base = billedTokens(useEvents ? fromEvents : parse.tokens);
+  const eventSplit = fromEvents.cacheWrite5m + fromEvents.cacheWrite1h > 0
+    ? { five: fromEvents.cacheWrite5m, one: fromEvents.cacheWrite1h }
+    : stream.cacheWriteSplit;
+  const opusTokens = withWriteSplit(base, eventSplit);
   const firstAssistant = parse.samples[0] ?? null;
   const firstCallCacheRead = firstAssistant ? firstAssistant.tokens.cacheRead : null;
   const opusSpeed = claudeSpeedOf(parse, now).avgTokPerSec;
@@ -639,12 +691,11 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
   const opusCostUsd = costKnown ? claudeCost : null;
   const buildersCostUsd = costKnown ? builderCost : null;
 
-  // What the CLI itself says the session cost. `total_cost_usd` is the result
-  // line's own number; several turns add up.
+  // What the CLI itself says the session cost. `total_cost_usd` is a running
+  // total for the session (checked on 2.1.330: 3.43, 3.77, 3.94, 3.97 over four
+  // turns), so the last result line holds the whole run.
   const reportedResults = stream.resultLines.filter((line) => line.costUsd !== null);
-  const opusCostReported = reportedResults.length
-    ? reportedResults.reduce((n, line) => n + line.costUsd, 0)
-    : null;
+  const opusCostReported = reportedResults.length ? reportedResults[reportedResults.length - 1].costUsd : null;
   // For a C run, modelUsage's costUSD covers the orchestrator and every
   // subagent. The orchestrator's share is what our table charges for its
   // tokens, so the rest is the builders' reported cost.
@@ -684,7 +735,10 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
   }
 
   const overConcurrency = peak > MAX_CONCURRENCY;
+  const claudeFive = windowDelta(isRec(limitsBefore) ? limitsBefore.claude?.fiveHour : null, isRec(limitsAfter) ? limitsAfter.claude?.fiveHour : null, { detectReset: true });
+  const claudeSeven = windowDelta(isRec(limitsBefore) ? limitsBefore.claude?.sevenDay : null, isRec(limitsAfter) ? limitsAfter.claude?.sevenDay : null, { detectReset: true });
   const flags = [];
+  if (claudeFive.reset || claudeSeven.reset) flags.push("window-reset");
   if (overConcurrency) flags.push("over-concurrency");
   if (run.capHit === true) flags.push("cap-hit");
   if (finalResultAt === null) flags.push("no-final-result");
@@ -745,8 +799,8 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
     },
     limits: {
       claude: {
-        fiveHour: windowDelta(isRec(limitsBefore) ? limitsBefore.claude?.fiveHour : null, isRec(limitsAfter) ? limitsAfter.claude?.fiveHour : null),
-        sevenDay: windowDelta(isRec(limitsBefore) ? limitsBefore.claude?.sevenDay : null, isRec(limitsAfter) ? limitsAfter.claude?.sevenDay : null),
+        fiveHour: claudeFive,
+        sevenDay: claudeSeven,
         streamFirst: streamWindows(firstRate),
         streamLast: streamWindows(lastRate),
       },

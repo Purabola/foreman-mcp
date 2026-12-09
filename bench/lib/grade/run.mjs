@@ -5,8 +5,11 @@ import { buildRun } from "./build.mjs";
 import { runHiddenSuite } from "./hidden.mjs";
 import { playSecondsFromEnv, recordMedia } from "./media.mjs";
 import { formatMs, hiddenDirPath, readJsonIf, writeJson } from "./util.mjs";
+import { restoreStale } from "../lock.mjs";
 
 export async function gradeRun({ root, runId, dist, stretch, log = (line) => console.log(line) }) {
+  // A killed run can leave the hidden suite locked; grading needs it back.
+  restoreStale(root, log);
   const runDir = path.join(root, "runs", runId);
   const raw = readJsonIf(path.join(runDir, "raw", "run.json"));
   if (!raw) throw new Error(`run ${runId} has no raw/run.json under ${root}`);

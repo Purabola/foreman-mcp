@@ -40,6 +40,18 @@ function goWindowOf(raw) {
   return { pct, resetsAt };
 }
 
+// A window that started over during a run: the percent fell, or the reset
+// time moved (the old window ended and a new one began). The two readings then
+// belong to different windows, so their difference is not what the run used.
+// `before` and `after` are { pct, resetsAt } in ms, as the snapshots hold them.
+export const RESET_MOVED_MS = 60_000;
+export function windowReset(before, after) {
+  const b = isRec(before) ? before : {};
+  const a = isRec(after) ? after : {};
+  if (typeof b.pct === "number" && typeof a.pct === "number" && a.pct < b.pct) return true;
+  return typeof b.resetsAt === "number" && typeof a.resetsAt === "number" && a.resetsAt - b.resetsAt > RESET_MOVED_MS;
+}
+
 // ── Claude ──
 
 export function probeClaudeLimits({ bin = "claude", settings = null, emptyMcp, cwd, env = process.env, timeoutMs = PROBE_TIMEOUT_MS }) {

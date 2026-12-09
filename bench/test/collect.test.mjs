@@ -11,6 +11,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { windowReset } from "../lib/limits.mjs";
+import { pairDeltaPct } from "../lib/spread.mjs";
 import { buildMetrics, costOf, peakConcurrency, testsPassed, withFirstDeltaTimes } from "../lib/metrics.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -88,7 +90,7 @@ test("F run: wall time, tokens, builders, limits and cost", (t) => {
   // 4,070 in, 54,700 out, 2,716,000 cache read, 248,000 cache write, all
   // 1-hour writes at $8/MTok ($4 in, $20 out, $0.20 read).
   near(m.opus.costUsd, 3.63748, "opus cost");
-  // The CLI's own number for the session, summed over its two turns.
+  // The CLI's own number for the session: the last result's running total.
   near(m.opus.costUsdReported, 3.63748, "reported opus cost");
   assert.equal(m.builders.costUsdReported, null, "DeepSeek builders are not in the Claude result");
 
@@ -314,6 +316,54 @@ test("missing optional parts become nulls plus a flag", (t) => {
   assert.equal(m.builders.count, 3);
 });
 
+test("a five-hour window that reset during the run has no delta and is flagged", (t) => {
+  const root = tempRoot(t);
+  const file = path.join(root, "runs", F1, "raw", "limits-after.json");
+  const after = JSON.parse(fs.readFileSync(file, "utf8"));
+  after.claude.fiveHour.pct = 2; // was 42 before the run
+  fs.writeFileSync(file, JSON.stringify(after));
+  collect(root);
+  const m = metricsOf(root, F1);
+  assert.deepEqual(m.limits.claude.fiveHour, { before: 42, after: 2, delta: null, reset: true });
+  assert.deepEqual(m.limits.claude.sevenDay, { before: 61, after: 63, delta: 2 }, "the other window is untouched");
+  assert.ok(m.flags.includes("window-reset"), m.flags.join(","));
+});
+
+test("a moved reset time marks a reset even when the percent rose", (t) => {
+  const root = tempRoot(t);
+  const file = path.join(root, "runs", F1, "raw", "limits-after.json");
+  const after = JSON.parse(fs.readFileSync(file, "utf8"));
+  after.claude.fiveHour.resetsAt += 5 * 3600_000; // a new window
+  after.claude.fiveHour.pct = 50;
+  fs.writeFileSync(file, JSON.stringify(after));
+  collect(root);
+  const m = metricsOf(root, F1);
+  assert.equal(m.limits.claude.fiveHour.delta, null);
+  assert.equal(m.limits.claude.fiveHour.reset, true);
+  assert.ok(m.flags.includes("window-reset"));
+});
+
+test("windowReset ignores a jitter in the reset time and a rise in the percent", () => {
+  assert.equal(windowReset({ pct: 10, resetsAt: 1_000_000 }, { pct: 14, resetsAt: 1_000_900 }), false);
+  assert.equal(windowReset({ pct: 34, resetsAt: 1_000_000 }, { pct: 2, resetsAt: 1_000_000 }), true);
+  assert.equal(windowReset({ pct: 34, resetsAt: 1_000_000 }, { pct: 36, resetsAt: 1_000_000 + 5 * 3600_000 }), true);
+  assert.equal(windowReset(null, { pct: 3, resetsAt: 1 }), false);
+  assert.equal(windowReset({ pct: 3 }, { pct: null }), false);
+});
+
+test("the spread rule ignores a pair with a reset window", (t) => {
+  const root = tempRoot(t);
+  const pair = { id: "pair-01", runs: { F: F1, C: C1 } };
+  // Untouched fixtures: F1 used 4 points, C1 whatever its own files say.
+  const plain = pairDeltaPct(root, pair);
+  assert.ok(typeof plain === "number" && plain >= 4, `plain delta ${plain}`);
+  const file = path.join(root, "runs", C1, "raw", "limits-after.json");
+  const after = JSON.parse(fs.readFileSync(file, "utf8"));
+  after.claude.fiveHour.pct = 1;
+  fs.writeFileSync(file, JSON.stringify(after));
+  assert.equal(pairDeltaPct(root, pair), null, "a reset in either run drops the pair");
+});
+
 test("collect reads only the run named with --run", (t) => {
   const root = tempRoot(t);
   for (const dir of fs.readdirSync(path.join(root, "runs"))) {
@@ -438,7 +488,7 @@ test("a result whose total_cost_usd disagrees with the tokens is flagged", (t) =
   const patched = fs.readFileSync(stream, "utf8").trim().split("\n").map((line) => {
     const row = JSON.parse(line);
     if (row.type !== "result") return line;
-    row.total_cost_usd = 5; // two turns -> $10 reported against $3.64 priced
+    row.total_cost_usd = 10; // the running total says $10 against $3.64 priced
     return JSON.stringify(row);
   });
   fs.writeFileSync(stream, patched.join("\n") + "\n");

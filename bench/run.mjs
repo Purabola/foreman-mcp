@@ -5,7 +5,12 @@
 //
 //   node bench/run.mjs <F|C> [--stretch] [--dry-run] [--pilot] [--smoke <prompt>]
 //                      [--cap-min 35] [--root <dir>] [--ignore-headroom]
-//                      [--claude-bin <path>]
+//                      [--claude-bin <path>] [--allow-busy]
+//                      [--builder-route auto|go|deepseek]
+//
+// --builder-route pins arm F's builders to one provider for the whole run
+// (FOREMAN_MODEL in the foreman server's env). Without it the builders follow
+// the dashboard's router; each task's meta records the route it used.
 //
 // --smoke is a launch check, not a benchmark: a bare workspace holding one
 // README, the given prompt, --max-turns 1, and a report on what the CLI said at
@@ -18,7 +23,8 @@ import { StreamFilter, AgentTracker } from "./lib/stream.mjs";
 import { makeWorkspace, makeSmokeWorkspace, taskDirFromEnv, stretchFileFromEnv } from "./lib/workspace.mjs";
 import * as A from "./lib/arms.mjs";
 import { skillsFromEnv } from "../web/server/opus.ts";
-import { readLimits, fiveHourPct, describeReset, windowsFromEvent, HEADROOM_PCT } from "./lib/limits.mjs";
+import { readLimits, fiveHourPct, describeReset, windowsFromEvent, windowReset, HEADROOM_PCT } from "./lib/limits.mjs";
+import { lock, lockTargets, restoreStale, peekPatterns, findPeeks, scanText } from "./lib/lock.mjs";
 
 const MAX_NUDGES = 3;
 const SMOKE_CAP_MIN = 3;
@@ -39,6 +45,8 @@ function parseArgs(argv) {
     root: null,
     ignoreHeadroom: false,
     claudeBin: null,
+    allowBusy: false,
+    builderRoute: null,
   };
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
@@ -53,6 +61,8 @@ function parseArgs(argv) {
     else if (arg === "--dry-run") out.dryRun = true;
     else if (arg === "--pilot") out.pilot = true;
     else if (arg === "--ignore-headroom") out.ignoreHeadroom = true;
+    else if (arg === "--allow-busy") out.allowBusy = true;
+    else if (arg === "--builder-route") out.builderRoute = value();
     else if (arg === "--smoke") out.smoke = value();
     else if (arg === "--cap-min") out.capMin = Number(value());
     else if (arg === "--root") out.root = value();
@@ -64,6 +74,9 @@ function parseArgs(argv) {
   out.arm = positional[0].toUpperCase();
   if (out.arm !== "F" && out.arm !== "C") throw new Error(`the arm must be F or C, not ${positional[0]}`);
   if (!Number.isFinite(out.capMin) || out.capMin <= 0) throw new Error("--cap-min must be a positive number of minutes");
+  if (out.builderRoute !== null && !["auto", "go", "deepseek"].includes(out.builderRoute)) {
+    throw new Error("--builder-route must be auto, go or deepseek");
+  }
   if (out.smoke !== null) {
     out.smoke = out.smoke.trim();
     if (!out.smoke) throw new Error("--smoke needs a prompt");
@@ -119,7 +132,7 @@ function formatDuration(ms) {
 
 // ── dry run ──
 
-function printDryRun({ run, prompt, bin, args, config, root }) {
+function printDryRun({ run, prompt, bin, args, config, root, targets }) {
   console.log(`bench: dry run ${run.id} (arm ${run.arm}${run.stretch ? ", stretch" : ""}${run.smoke ? ", smoke" : ""})`);
   console.log(`bench: root ${root}`);
   heading("command");
@@ -138,6 +151,8 @@ function printDryRun({ run, prompt, bin, args, config, root }) {
   console.log(A.nudgeText("<reason>"));
   heading("cap");
   console.log(`${run.capMs / 60_000} min (${run.capMs} ms) from the moment the prompt is sent`);
+  heading("locked during the run (chmod 000)");
+  for (const target of targets) console.log(target);
   heading("limits");
   console.log("would probe: claude (haiku, one turn, reads rate_limit_event) and the OpenCode Go usage endpoint");
   console.log(`would refuse to start when the claude five-hour window is above ${HEADROOM_PCT}%`);
@@ -217,7 +232,64 @@ function sameProject(project, ws) {
   }
 }
 
-const BUSY_STATES = ["running", "starting", "queued"];
+const BUSY_STATES = ["running", "starting", "queued", "reviewing"];
+
+// Stop the run's foreman tasks and settle their state. core.stopTask kills the
+// process and writes the exit file, but it leaves state "running": only
+// core.sweepExits moves a task on, and that runs inside the foreman MCP
+// server's tool calls. That server died with the CLI, so nothing would ever
+// sweep (pilot 2: a scout stayed "running" with its process gone). Do here
+// what the sweep does for a stopped task, for these tasks only.
+async function stopRunTasks(C, tasks, why, say = (line) => console.log(line)) {
+  // Queued tasks first: stopTask frees a builder slot and runs foreman's queue,
+  // which would otherwise start a queued task of this run during the shutdown.
+  for (const task of tasks) {
+    const m = C.meta(task.id);
+    if (!m || m.state !== "queued") continue;
+    C.setMeta(task.id, { state: "stopped", exitReported: true, stopReason: why });
+    C.releaseClaims(task.id);
+    say(`bench: settled ${task.id} (was queued) before the stop`);
+  }
+  // A visual task in its critic loop: cancel the loop (stops the critic).
+  for (const task of tasks) {
+    const m = C.meta(task.id);
+    if (!m || m.state !== "reviewing") continue;
+    try {
+      const RV = await import("../src/review.js");
+      await RV.cancelReview(task.id, why, "stopped");
+      say(`bench: cancelled the visual review of ${task.id}`);
+    } catch (err) {
+      say(`bench: could not cancel the review of ${task.id}: ${err.message}`);
+    }
+  }
+  for (const task of tasks.filter((entry) => entry.state !== "queued" && entry.state !== "reviewing" && BUSY_STATES.includes(entry.state))) {
+    try {
+      say(`bench: ${await C.stopTask(task.id, why)}`);
+    } catch (err) {
+      say(`bench: could not stop ${task.id}: ${err.message}`);
+    }
+  }
+  for (const task of tasks) {
+    try {
+      const m = C.meta(task.id);
+      if (!m || !BUSY_STATES.includes(m.state)) continue;
+      const exitFile = path.join(C.taskDir(task.id), "exit");
+      const code = fs.existsSync(exitFile) ? fs.readFileSync(exitFile, "utf8").trim() : null;
+      const done = fs.existsSync(path.join(C.taskDir(task.id), "done.json"));
+      if (m.state === "running") C.commitWorktree(task.id);
+      C.setMeta(task.id, {
+        state: done && m.state === "running" ? "done" : "stopped",
+        exitReported: true,
+        exitCode: code,
+        stopReason: m.stopReason ?? why,
+      });
+      C.releaseClaims(task.id);
+      say(`bench: settled ${task.id} (was ${m.state}) after the stop`);
+    } catch (err) {
+      say(`bench: could not settle ${task.id}: ${err.message}`);
+    }
+  }
+}
 
 // ── the transcript Claude Code keeps for a session ──
 
@@ -272,12 +344,44 @@ function copyTranscript(ws, sessionId, destDir) {
   return { folder, copied };
 }
 
+// ── peeks: the text a run's agents sent and got back ──
+
+function peekSources(rawDir) {
+  const sources = [];
+  const add = (file, where) => {
+    try {
+      sources.push({ where, text: scanText(fs.readFileSync(file, "utf8")) });
+    } catch {
+      /* missing file: nothing to scan */
+    }
+  };
+  add(path.join(rawDir, "stream.jsonl"), "stream.jsonl");
+  const walk = (dir, rel) => {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const name = path.join(rel, entry.name);
+      if (entry.isDirectory()) walk(full, name);
+      else if (entry.name.endsWith(".jsonl")) add(full, name);
+    }
+  };
+  walk(path.join(rawDir, "transcript", "subagents"), "transcript/subagents");
+  walk(path.join(rawDir, "foreman-tasks"), "foreman-tasks");
+  return sources;
+}
+
 // ── the smoke launch report ──
 
 function printSmokeReport({ run, init, rawDir }) {
   const connected = new Map(init.mcp_servers.map((server) => [server?.name, server?.status]));
   const tools = new Set(init.tools);
-  const expectedServers = run.arm === "F" ? ["foreman", "shared-memory"] : ["shared-memory"];
+  const expectedServers = run.arm === "F" ? ["foreman"] : [];
+  if (connected.has("shared-memory")) failures.push("the shared-memory server is connected; runs must not have it");
   const keptSkills = skillsFromEnv();
   const failures = [];
 
@@ -348,7 +452,12 @@ async function main() {
   if (smoke) makeSmokeWorkspace(ws);
   else makeWorkspace({ ws, taskDir: taskDirFromEnv(), stretch: opts.stretch, stretchFile: stretchFileFromEnv() });
 
-  const config = A.writeRunConfig({ runDir, arm: opts.arm, otherRunDirs: otherRunDirs(root, runDir) });
+  const config = A.writeRunConfig({
+    runDir,
+    arm: opts.arm,
+    otherRunDirs: otherRunDirs(root, runDir),
+    builderRoute: opts.builderRoute === "auto" ? null : opts.builderRoute,
+  });
 
   const prompt = smoke ? opts.smoke : A.promptFor(opts.arm, opts.stretch);
   const appendSystemPrompt = A.appendSystemPromptFor(id);
@@ -385,10 +494,13 @@ async function main() {
     nudges: [],
     smokeChecks: [],
     foremanTaskIds: [],
+    builderRoute: opts.arm === "F" ? opts.builderRoute ?? "router" : null,
+    builderRoutes: null,
+    busyAtStart: [],
   };
 
   if (opts.dryRun) {
-    printDryRun({ run, prompt, bin: claudeBin, args, config, root });
+    printDryRun({ run, prompt, bin: claudeBin, args, config, root, targets: smoke ? [] : lockTargets({ root, ownRunDir: runDir, hiddenRoot: A.hiddenRoot() }) });
     run.endedAt = Date.now();
     writeJson(path.join(rawDir, "run.json"), run);
     console.log(`bench: dry run written to ${rawDir}`);
@@ -399,6 +511,17 @@ async function main() {
   const emptyMcp = path.join(config.dir, "limits-mcp.json");
   writeJson(emptyMcp, { mcpServers: {} });
   if (!smoke) {
+    const busy = (await foremanTasks()).filter((task) => task.mode === "build" && BUSY_STATES.includes(task.state));
+    run.busyAtStart = busy.map((task) => task.id);
+    if (busy.length && opts.allowBusy) {
+      console.log(`bench: --allow-busy: starting while foreman builders are busy (${run.busyAtStart.join(", ")}); the run is flagged`);
+    } else if (busy.length) {
+      // Foreman's builder limit counts every project, and other builders load
+      // the machine and the Go plan, so a run starts only on a quiet machine.
+      console.error(`bench: refusing to start: foreman builders are busy (${busy.map((task) => task.id).join(", ")})`);
+      process.exitCode = 4;
+      return;
+    }
     const limitsBefore = await readLimits({ bin: claudeBin, settings: config.settings, emptyMcp, cwd: ws, env: config.env });
     writeJson(path.join(rawDir, "limits-before.json"), limitsBefore);
     const pct = fiveHourPct(limitsBefore);
@@ -412,6 +535,15 @@ async function main() {
       process.exitCode = 3;
       return;
     }
+  }
+
+  // ── nothing else may run, and the answers are locked ──
+  let locked = null;
+  if (!smoke) {
+    const targets = lockTargets({ root, ownRunDir: runDir, hiddenRoot: A.hiddenRoot() });
+    locked = lock({ root, runId: id, targets });
+    run.locked = targets;
+    console.log(`bench: locked ${targets.length} paths for the run`);
   }
 
   // ── launch ──
@@ -436,6 +568,33 @@ async function main() {
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
+
+  // Ctrl-C or a kill of this script must not leave the CLI, its builders or
+  // the lock behind.
+  let stopping = false;
+  const onSignal = async (signal) => {
+    if (stopping) return;
+    stopping = true;
+    console.error(`bench: ${signal}: stopping the run`);
+    killGroup("SIGTERM");
+    setTimeout(() => killGroup("SIGKILL"), CAP_KILL_GRACE_MS).unref?.();
+    if (opts.arm === "F") {
+      try {
+        const C = await foremanCore();
+        await stopRunTasks(
+          C,
+          (await foremanTasks()).filter((t) => sameProject(t.project, ws)),
+          `bench run ${signal}`,
+          () => {},
+        );
+      } catch {
+        /* best effort */
+      }
+    }
+    locked?.unlock();
+    process.exit(130);
+  };
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, onSignal);
 
   function writeStdin(text, kind, reason) {
     if (!child.stdin.writable) return false;
@@ -639,11 +798,12 @@ async function main() {
     const C = await foremanCore();
     const mine = (await foremanTasks()).filter((task) => sameProject(task.project, ws));
     run.foremanTaskIds = mine.map((task) => task.id);
-    for (const task of mine.filter((entry) => BUSY_STATES.includes(entry.state))) {
-      try {
-        console.log(`bench: ${await C.stopTask(task.id, "bench run ended")}`);
-      } catch (err) {
-        console.log(`bench: could not stop ${task.id}: ${err.message}`);
+    await stopRunTasks(C, mine, "bench run ended");
+    run.builderRoutes = {};
+    for (const task of mine) {
+      for (const entry of task.routes ?? []) {
+        const key = entry.route ?? entry.model ?? "unknown";
+        run.builderRoutes[key] = (run.builderRoutes[key] ?? 0) + 1;
       }
     }
     for (const task of mine) {
@@ -658,6 +818,12 @@ async function main() {
   if (!smoke) {
     const copied = copyTranscript(ws, run.sessionId, path.join(rawDir, "transcript"));
     if (!copied.copied.length) console.log(`bench: no session transcript found under ${copied.folder}`);
+  }
+
+  if (locked) {
+    const { tampered } = locked.unlock();
+    run.lockTampered = tampered;
+    run.peeks = findPeeks(peekSources(rawDir), peekPatterns({ targets: run.locked, arm: run.arm }));
   }
 
   writeJson(path.join(rawDir, "run.json"), run);
@@ -685,13 +851,25 @@ async function main() {
   );
   console.log(`  exit        ${run.exitCode === null ? "killed" : run.exitCode}`);
   console.log(`  nudges      ${run.nudges.length}`);
+  if (run.arm === "F") {
+    const routes = Object.entries(run.builderRoutes ?? {}).map(([route, n]) => `${route} x${n}`).join(", ");
+    console.log(`  builders    route ${run.builderRoute}; runs: ${routes || "none"}`);
+  }
   const lastCheck = run.smokeChecks[run.smokeChecks.length - 1];
   console.log(`  smoke       ${run.smokeChecks.length} checks${lastCheck ? `, last ${lastCheck.passed ? "passed" : "failed"}` : ""}`);
+  let windowResetSeen = false;
   const fiveBefore = before?.claude?.fiveHour?.pct;
   const fiveAfter = after?.claude?.fiveHour?.pct;
   if (typeof fiveBefore === "number" || typeof fiveAfter === "number") {
-    const delta = typeof fiveBefore === "number" && typeof fiveAfter === "number" ? ` (${(fiveAfter - fiveBefore).toFixed(1)})` : "";
+    // A window that started over during the run has no delta to show.
+    const reset = windowReset(before?.claude?.fiveHour, after?.claude?.fiveHour);
+    const delta = reset
+      ? " (reset during run)"
+      : typeof fiveBefore === "number" && typeof fiveAfter === "number"
+        ? ` (${(fiveAfter - fiveBefore).toFixed(1)})`
+        : "";
     console.log(`  claude 5h   ${fiveBefore ?? "-"}% -> ${fiveAfter ?? "-"}%${delta}`);
+    if (reset) windowResetSeen = true;
   }
   const goBefore = before?.go?.rolling?.pct;
   const goAfter = after?.go?.rolling?.pct;
@@ -700,6 +878,10 @@ async function main() {
   }
   const flags = [];
   if (run.capHit) flags.push("cap-hit");
+  if (run.busyAtStart.length) flags.push(`busy-machine (${run.busyAtStart.join(", ")})`);
+  if (run.lockTampered?.length) flags.push(`lock-tampered (${run.lockTampered.map((entry) => entry.path).join(", ")})`);
+  if (run.peeks?.length) flags.push(`peeks ${run.peeks.length} (see raw/run.json)`);
+  if (windowResetSeen) flags.push("window-reset");
   if (resultCount === 0) flags.push("no-final-result");
   if (flags.length) console.log(`  flags       ${flags.join(", ")}`);
   console.log(`  raw         ${rawDir}`);

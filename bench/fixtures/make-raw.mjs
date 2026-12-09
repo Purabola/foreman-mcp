@@ -561,8 +561,8 @@ function resultLine(run, cumulative, usageThisTurn) {
     duration_ms: run.wallMs,
     result: "The game is implemented and the visible tests pass.",
     session_id: run.sessionId,
-    // A turn's own cost; the results of several turns add up to the session's.
-    total_cost_usd: claudeCost(usageThisTurn) + builderCost,
+    // The session's running total up to this turn, as 2.1.330 reports it.
+    total_cost_usd: claudeCost(cumulative) + builderCost,
     usage: messageUsage(
       { input: usageThisTurn.input, output: usageThisTurn.output, cacheRead: usageThisTurn.cacheRead, cacheWrite: usageThisTurn.cacheWrite },
       { five: usageThisTurn.five, one: usageThisTurn.one },

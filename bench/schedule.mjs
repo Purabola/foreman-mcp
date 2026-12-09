@@ -15,6 +15,8 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { probeClaudeLimits, fiveHourPct, describeReset, HEADROOM_PCT } from "./lib/limits.mjs";
 import { armEnv } from "./lib/arms.mjs";
+import { restoreStale } from "./lib/lock.mjs";
+import { pairDeltaPct } from "./lib/spread.mjs";
 import { writeSpawnConfig, skillsFromEnv } from "../web/server/opus.ts";
 
 const PILOT_ID = "pair-00";
@@ -33,6 +35,7 @@ function parseArgs(argv) {
     root: null,
     capMin: 35,
     claudeBin: null,
+    passThrough: [],
   };
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
@@ -50,6 +53,8 @@ function parseArgs(argv) {
     else if (arg === "--root") out.root = value();
     else if (arg === "--cap-min") out.capMin = Number(value());
     else if (arg === "--claude-bin") out.claudeBin = value();
+    else if (arg === "--allow-busy") out.passThrough.push(arg);
+    else if (arg === "--builder-route") out.passThrough.push(arg, value());
     else if (arg.startsWith("-")) throw new Error(`unknown flag ${arg}`);
     else positional.push(arg);
   }
@@ -170,23 +175,6 @@ async function waitForReset(windows, reason) {
   }
 }
 
-// Five-hour points the last finished pair used, from its own limit files.
-function pairDeltaPct(root, pair) {
-  let delta = null;
-  for (const arm of ["F", "C"]) {
-    const id = pair.runs[arm];
-    if (!id) continue;
-    const before = readJsonOrNull(path.join(root, "runs", id, "raw", "limits-before.json"));
-    const after = readJsonOrNull(path.join(root, "runs", id, "raw", "limits-after.json"));
-    const a = before?.claude?.fiveHour?.pct;
-    const b = after?.claude?.fiveHour?.pct;
-    if (typeof a !== "number" || typeof b !== "number") continue;
-    const used = b - a;
-    if (typeof used === "number" && (delta === null || used > delta)) delta = used;
-  }
-  return delta;
-}
-
 function lastFinishedPair(state, beforeIndex) {
   for (let i = beforeIndex - 1; i >= 0; i -= 1) {
     const pair = state.pairs[i];
@@ -196,14 +184,6 @@ function lastFinishedPair(state, beforeIndex) {
 }
 
 // ── child processes ──
-
-function readJsonOrNull(file) {
-  try {
-    return JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch {
-    return null;
-  }
-}
 
 function runChild(args, { onLine, echo = true } = {}) {
   return new Promise((resolve) => {
@@ -261,8 +241,8 @@ async function judgePair(root, pairId) {
 
 // ── one arm of one pair ──
 
-function runArgs({ arm, root, stretch, pilot, capMin, claudeBin }) {
-  const args = [path.join(HERE, "run.mjs"), arm, "--root", root, "--cap-min", String(capMin)];
+function runArgs({ arm, root, stretch, pilot, capMin, claudeBin, passThrough = [] }) {
+  const args = [path.join(HERE, "run.mjs"), arm, "--root", root, "--cap-min", String(capMin), ...passThrough];
   if (stretch) args.push("--stretch");
   if (pilot) args.push("--pilot");
   if (claudeBin) args.push("--claude-bin", claudeBin);
@@ -324,8 +304,11 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const root = resolveRoot(opts.root);
   const claudeBin = opts.claudeBin ?? process.env.BENCH_CLAUDE_BIN?.trim() ?? null;
-  const options = { root, stretch: opts.stretch, capMin: opts.capMin, claudeBin, dryRun: opts.dryRun };
+  const options = { root, stretch: opts.stretch, capMin: opts.capMin, claudeBin, dryRun: opts.dryRun, passThrough: opts.passThrough };
 
+  // A run killed with SIGKILL leaves schedule.json at mode 000 (the lock hides
+  // it from builders); give it back before it is read.
+  if (!opts.dryRun) restoreStale(root);
   const state = ensureState(root, { seed: opts.seed, mode: opts.mode, n: opts.n });
 
   if (opts.dryRun) {

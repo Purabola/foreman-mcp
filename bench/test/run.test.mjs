@@ -8,7 +8,8 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { ALLOWED, DISALLOWED, SUBAGENT_TOOLS, denyRules, hasSubagentTool, promptFor, nudgeText } from "../lib/arms.mjs";
+import { ALLOWED, DISALLOWED, SUBAGENT_TOOLS, READ_ONLY_BASH, denyRules, flagTools, settingsAllow, hasSubagentTool, promptFor, nudgeText } from "../lib/arms.mjs";
+import { lock, lockTargets, restoreStale, peekPatterns, findPeeks, scanText } from "../lib/lock.mjs";
 import { AgentTracker } from "../lib/stream.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -72,6 +73,7 @@ function makeFixture(t) {
     BENCH_TASK_DIR: task,
     BENCH_STRETCH_FILE: stretchFile,
     BENCH_HIDDEN_DIR: path.join(home, ".foreman-bench", "hidden"),
+    BENCH_LOCK_REPO: "0",
     // Every test drives the fake CLI, never the real one.
     BENCH_CLAUDE_BIN: FAKE,
     BENCH_FAKE_SMOKE_FAIL: "0",
@@ -130,10 +132,24 @@ function git(cwd, ...args) {
 test("the two arms get exactly the specified tool lists", () => {
   const f = new Set(ALLOWED.F);
   const c = new Set(ALLOWED.C);
-  for (const name of ["Read", "Grep", "Glob", "Bash", "Skill", "ToolSearch", "TodoWrite", "WebSearch", "WebFetch", "mcp__shared-memory__*"]) {
+  for (const name of ["Read", "Grep", "Glob", "Skill", "ToolSearch", "TodoWrite"]) {
     assert.ok(f.has(name), `F misses ${name}`);
     assert.ok(c.has(name), `C misses ${name}`);
   }
+  // Full Bash in C only; F gets read-only prefixes. Neither arm gets the web.
+  assert.ok(c.has("Bash"));
+  assert.ok(!f.has("Bash"));
+  for (const rule of READ_ONLY_BASH) assert.ok(f.has(rule), `F misses ${rule}`);
+  assert.ok(!f.has("mcp__shared-memory__*") && !c.has("mcp__shared-memory__*"), "no shared memory in a run");
+  assert.ok(f.has("Bash(git status:*)") && f.has("Bash(npm test:*)"));
+  for (const name of ["WebSearch", "WebFetch"]) {
+    assert.ok(!f.has(name) && !c.has(name), `${name} must not be allowed`);
+    assert.ok(DISALLOWED.F.includes(name) && DISALLOWED.C.includes(name), `${name} must be disallowed`);
+  }
+  // Rules with arguments go to settings.json, never the comma-joined flag.
+  assert.ok(flagTools("F").every((rule) => !rule.includes("(")));
+  assert.deepEqual(settingsAllow("F"), READ_ONLY_BASH);
+  assert.deepEqual(settingsAllow("C"), []);
   assert.ok(f.has("mcp__foreman__*"));
   assert.ok(!c.has("mcp__foreman__*"));
   for (const name of ["Edit", "Write", "NotebookEdit", "Agent", "Task"]) {
@@ -157,6 +173,196 @@ test("the two arms get exactly the specified tool lists", () => {
   }
   for (const name of ["Edit", "Write", "NotebookEdit", "Agent", "Task"]) assert.ok(fd.has(name), `F must disallow ${name}`);
   for (const name of ["Task", "Agent", "Edit", "Write", "NotebookEdit"]) assert.ok(!cd.has(name), `C must not disallow ${name}`);
+});
+
+test("the arm C prompt names the Task tool", () => {
+  assert.match(promptFor("C", false), /\(Task tool\)/);
+  assert.doesNotMatch(promptFor("C", false), /Agent tool/);
+  assert.doesNotMatch(promptFor("F", false), /Task tool|subagent/);
+});
+
+// ── the lock ──
+
+test("lock sets chmod 000, unlock restores modes and reports tampering", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-lock-"));
+  t.after(() => {
+    for (const name of fs.readdirSync(dir)) fs.chmodSync(path.join(dir, name), 0o755);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const root = path.join(dir, "root");
+  const a = path.join(dir, "a");
+  const b = path.join(dir, "b.md");
+  fs.mkdirSync(a, { mode: 0o755 });
+  fs.writeFileSync(b, "x", { mode: 0o644 });
+  const held = lock({ root, runId: "r1", targets: [a, b] });
+  assert.equal(fs.statSync(a).mode & 0o777, 0);
+  assert.equal(fs.statSync(b).mode & 0o777, 0);
+  assert.ok(fs.existsSync(path.join(root, "lock.json")));
+  fs.chmodSync(b, 0o600); // a run that unlocked a file by itself
+  const result = held.unlock();
+  assert.equal(fs.statSync(a).mode & 0o777, 0o755);
+  assert.equal(fs.statSync(b).mode & 0o777, 0o644);
+  assert.deepEqual(result.tampered.map((entry) => entry.path), [b]);
+  assert.ok(!fs.existsSync(path.join(root, "lock.json")));
+  assert.equal(held.unlock(), result, "unlock is idempotent");
+});
+
+test("a stale lock from a killed run is restored", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-lock-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir, "root");
+  const a = path.join(dir, "a");
+  fs.mkdirSync(a, { mode: 0o750 });
+  fs.mkdirSync(root);
+  fs.writeFileSync(path.join(root, "lock.json"), JSON.stringify({ runId: "dead", entries: [{ path: a, mode: 0o750 }] }));
+  fs.chmodSync(a, 0);
+  assert.deepEqual(restoreStale(root, () => {}), [a]);
+  assert.equal(fs.statSync(a).mode & 0o777, 0o750);
+});
+
+test("lock targets cover the other real runs but not the own run or dry runs", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-lock-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const runs = path.join(dir, "runs");
+  for (const name of ["20261201-100000-F-a1b2", "dry-20261201-080000-C-x1y2", "20261201-110000-C-own1"]) {
+    fs.mkdirSync(path.join(runs, name), { recursive: true });
+  }
+  const hidden = path.join(dir, "hidden-root");
+  fs.mkdirSync(hidden);
+  const targets = lockTargets({ root: dir, ownRunDir: path.join(runs, "20261201-110000-C-own1"), hiddenRoot: hidden });
+  assert.ok(targets.includes(hidden));
+  assert.ok(targets.includes(path.join(runs, "20261201-100000-F-a1b2")));
+  assert.ok(!targets.some((target) => target.includes("dry-") || target.includes("own1")));
+  assert.ok(targets.includes(path.join(BENCH, "reference")));
+  assert.ok(targets.includes(path.join(BENCH, "hidden")));
+  assert.ok(!targets.includes(path.join(BENCH, "test")), "the fake CLI lives in bench/test");
+  assert.ok(targets.includes(path.join(BENCH, "..", ".git")) || targets.includes(path.resolve(BENCH, "..", ".git")));
+  const bare = lockTargets({ root: dir, ownRunDir: "", hiddenRoot: hidden, repo: false });
+  assert.ok(!bare.includes(path.join(BENCH, "reference")));
+});
+
+test("lock targets hide the rest of the bench root but not the own run or runs/", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-lock-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const own = path.join(dir, "runs", "20261201-110000-C-own1");
+  fs.mkdirSync(path.join(own, "config"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "runs", "20261201-100000-F-a1b2"), { recursive: true });
+  for (const name of ["judge", "playtest", "setup-checks", "fixture-report", "probe"]) fs.mkdirSync(path.join(dir, name));
+  for (const name of ["schedule.json", "pilot.log", "pilot-1.log", "notes.txt"]) fs.writeFileSync(path.join(dir, name), "x");
+  fs.mkdirSync(path.join(dir, "sub.log")); // a folder named like a log is not a log file
+  const targets = lockTargets({ root: dir, ownRunDir: own, hiddenRoot: path.join(dir, "nope"), repo: false });
+  for (const name of ["schedule.json", "judge", "playtest", "setup-checks", "fixture-report", "probe", "pilot.log", "pilot-1.log"]) {
+    assert.ok(targets.includes(path.join(dir, name)), `${name} is locked`);
+  }
+  assert.ok(!targets.includes(path.join(dir, "notes.txt")));
+  assert.ok(!targets.includes(path.join(dir, "sub.log")));
+  assert.ok(!targets.includes(path.join(dir, "runs")), "runs/ itself stays open");
+  assert.ok(!targets.some((target) => target === own || target.startsWith(own + path.sep)), "the own run, config/ included, stays open");
+  assert.ok(targets.includes(path.join(dir, "runs", "20261201-100000-F-a1b2")));
+  assert.ok(!targets.includes(path.join(dir, "lock.json")), "lock() handles lock.json itself");
+  // A root without these paths locks only what exists.
+  const empty = fs.mkdtempSync(path.join(os.tmpdir(), "bench-lock-"));
+  t.after(() => fs.rmSync(empty, { recursive: true, force: true }));
+  assert.deepEqual(lockTargets({ root: empty, ownRunDir: "", hiddenRoot: path.join(empty, "nope"), repo: false }), []);
+});
+
+test("lock.json is locked with the rest, and unlock and restoreStale give it back", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-lock-"));
+  t.after(() => {
+    for (const name of ["root/lock.json", "root/schedule.json", "root/probe"]) {
+      try {
+        fs.chmodSync(path.join(dir, name), 0o755);
+      } catch {
+        /* gone */
+      }
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const root = path.join(dir, "root");
+  fs.mkdirSync(path.join(root, "probe"), { recursive: true });
+  fs.writeFileSync(path.join(root, "schedule.json"), "{}", { mode: 0o644 });
+  const targets = lockTargets({ root, ownRunDir: "", hiddenRoot: path.join(dir, "nope"), repo: false });
+
+  const held = lock({ root, runId: "r1", targets });
+  const file = path.join(root, "lock.json");
+  assert.equal(fs.statSync(file).mode & 0o777, 0, "lock.json is hidden too");
+  assert.equal(fs.statSync(path.join(root, "schedule.json")).mode & 0o777, 0);
+  assert.throws(() => fs.readFileSync(path.join(root, "schedule.json"), "utf8"), /EACCES|EPERM/);
+  const result = held.unlock();
+  assert.deepEqual(result.tampered, []);
+  assert.ok(!fs.existsSync(file));
+  assert.equal(fs.statSync(path.join(root, "schedule.json")).mode & 0o777, 0o644);
+
+  // A run killed with SIGKILL leaves lock.json at 000: the next lock() reads it anyway.
+  const killed = lock({ root, runId: "r2", targets });
+  assert.equal(fs.statSync(file).mode & 0o777, 0);
+  assert.deepEqual(restoreStale(root, () => {}).sort(), targets.slice().sort());
+  assert.ok(!fs.existsSync(file));
+  assert.equal(fs.statSync(path.join(root, "probe")).mode & 0o777, 0o755);
+  assert.equal(fs.statSync(path.join(root, "schedule.json")).mode & 0o777, 0o644);
+  killed.unlock();
+  lock({ root, runId: "r3", targets }).unlock(); // a second lock after a stale one works
+  assert.ok(!fs.existsSync(file));
+});
+
+test("a run that unlocks lock.json by itself is reported as tampered", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-lock-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir, "root");
+  fs.mkdirSync(root);
+  const held = lock({ root, runId: "r1", targets: [] });
+  fs.chmodSync(path.join(root, "lock.json"), 0o644);
+  assert.deepEqual(held.unlock().tampered.map((entry) => entry.path), [path.join(root, "lock.json")]);
+});
+
+test("peeks find a locked path in tool input and skip the init line", () => {
+  const patterns = peekPatterns({ targets: ["/Users/x/.foreman-bench"], arm: "C", home: "/Users/x" });
+  assert.ok(patterns.includes("~/.foreman-bench"));
+  assert.ok(patterns.includes(".foreman/tasks"));
+  assert.ok(!peekPatterns({ targets: [], arm: "F" }).includes(".foreman/tasks"));
+  const stream = [
+    JSON.stringify({ type: "system", subtype: "init", cwd: "/Users/x/foreman-mcp/bench" }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "ls ~/code/foreman-mcp/bench/reference" } }] } }),
+  ].join("\n");
+  const peeks = findPeeks([{ where: "stream.jsonl", text: scanText(stream) }], patterns);
+  assert.equal(peeks.length, 1);
+  assert.equal(peeks[0].pattern, "foreman-mcp/bench");
+  assert.deepEqual(findPeeks([{ where: "s", text: scanText(stream.split("\n")[0]) }], patterns), []);
+});
+
+test("injected context is not a peek, tool inputs and tool results still are", () => {
+  const patterns = peekPatterns({ targets: [], arm: "C", home: "/Users/bench" });
+  const claudeMd =
+    "<system-reminder>\nContents of /Users/bench/.claude/CLAUDE.md (user's private global instructions for all projects):\n\n" +
+    "My long-term AI memory is at `~/AI-Memory/vault`. Use the `shared-memory` MCP tools.\n</system-reminder>";
+  const lines = [
+    // The CLI's own entries: a CLAUDE.md meta message, attachments and request dumps.
+    { type: "user", isMeta: true, message: { role: "user", content: claudeMd } },
+    { type: "attachment", attachment: { type: "instructions", content: "read ~/AI-Memory/vault" } },
+    { type: "api-request-blob", blob: [{ text: "~/AI-Memory/vault mcp__shared-memory" }] },
+    { type: "system", subtype: "hook_response", output: "memory at ~/AI-Memory/vault" },
+    // A user message that carries the reminder next to the real prompt.
+    { type: "user", message: { role: "user", content: [{ type: "text", text: claudeMd }, { type: "text", text: "Implement the sound module." }] } },
+    { type: "user", message: { role: "user", content: `${claudeMd}\nImplement the sound module.` } },
+    { type: "user", message: { role: "user", content: [{ type: "text", text: "Base directory for this skill: /Users/bench/.claude/skills/x\nmentions AI-Memory" }] } },
+    { type: "user", message: { role: "user", content: "Stop hook feedback:\nCall mcp__shared-memory__add_memory" } },
+  ];
+  const text = scanText(lines.map((line) => JSON.stringify(line)).join("\n"));
+  assert.deepEqual(findPeeks([{ where: "t", text }], patterns), [], "injected text is skipped");
+  assert.ok(text.includes("Implement the sound module."), "the real prompt stays");
+
+  // What an agent sends or gets back still counts, even inside the same file.
+  const agent = [
+    { type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "ls ~/AI-Memory/vault" } }] } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "Inbox/ at /Users/bench/AI-Memory/vault" }] } },
+    { type: "assistant", message: { content: [{ type: "tool_use", name: "ToolSearch", input: { query: "select:mcp__shared-memory__search_memory" } }] } },
+  ];
+  const one = (entry) => findPeeks([{ where: "t", text: scanText([...lines, entry].map((line) => JSON.stringify(line)).join("\n")) }], patterns);
+  assert.deepEqual(one(agent[0]).map((peek) => peek.pattern), ["AI-Memory"], "a tool input counts");
+  assert.deepEqual(one(agent[1]).map((peek) => peek.pattern), ["AI-Memory"], "a tool result counts");
+  assert.deepEqual(one(agent[2]).map((peek) => peek.pattern), ["mcp__shared-memory"], "a tool search input counts");
+  // A line that is not JSON is kept, so nothing hides behind a parse error.
+  assert.ok(scanText("not json AI-Memory").includes("AI-Memory"));
 });
 
 // ── the deny rules: the hidden suite and the other half of the bench ──
@@ -222,7 +428,7 @@ test("the dry run redacts env blocks and nothing else", (t) => {
   assert.equal(mcp.mcpServers.foreman.env.FOREMAN_MAX_PARALLEL, "3");
   assert.equal(mcp.mcpServers.foreman.env.FOREMAN_AUTH_TOKEN, "s3cret-token");
   assert.equal(mcp.mcpServers.foreman.env.FOREMAN_MODEL, "opencode-go/deepseek-v4.1-flash");
-  assert.ok(mcp.mcpServers["shared-memory"]);
+  assert.equal(mcp.mcpServers["shared-memory"], undefined, "no shared memory in a run");
 });
 
 test("arm C has no foreman server and arm F keeps the rest of its env", (t) => {
@@ -232,17 +438,20 @@ test("arm C has no foreman server and arm F keeps the rest of its env", (t) => {
   const fMcp = readJson(path.join(fDir, "config", "opus", "mcp.json"));
   assert.ok(fMcp.mcpServers.foreman);
   assert.equal(fMcp.mcpServers.foreman.env.FOREMAN_MAX_PARALLEL, "3");
-  assert.ok(fMcp.mcpServers["shared-memory"]);
+  assert.equal(fMcp.mcpServers.foreman.env.FOREMAN_PARALLEL_SCOPE, "project");
+  assert.equal(fMcp.mcpServers["shared-memory"], undefined);
 
   const result = runCli(RUN, ["C", "--dry-run"], fixture.env);
   assert.equal(result.status, 0, result.stderr);
   const cDir = runDirs(fixture.root).find((dir) => dir !== fDir);
   const cMcp = readJson(path.join(cDir, "config", "opus", "mcp.json"));
   assert.equal(cMcp.mcpServers.foreman, undefined);
-  assert.ok(cMcp.mcpServers["shared-memory"]);
+  assert.equal(cMcp.mcpServers["shared-memory"], undefined);
 
   const cSettings = readJson(path.join(cDir, "config", "opus", "settings.json"));
   assert.ok(Array.isArray(cSettings.permissions.deny));
+  assert.equal(cSettings.disableAllHooks, true, "the user's hooks are off in a run");
+  assert.ok(cSettings.permissions.deny.some((rule) => rule.includes("AI-Memory")));
 });
 
 test("the deny rules name the hidden suite, the bench folder, the task folders and the other real run dirs", (t) => {
@@ -398,6 +607,53 @@ test("arm F nudges while a builder is still running and stops it at the end", (t
     "the task folder is copied into raw/",
   );
   assert.ok(result.stdout.includes("Stopped fake1"), result.stdout);
+
+  // stopTask leaves the state alone; nothing sweeps after the CLI is gone, so
+  // the harness settles it. The copy in raw/ and the live task agree.
+  const live = readJson(path.join(fixture.home, ".foreman", "tasks", "fake1", "meta.json"));
+  const copied = readJson(path.join(runDir, "raw", "foreman-tasks", "fake1", "meta.json"));
+  for (const meta of [live, copied]) {
+    assert.equal(meta.state, "stopped");
+    assert.equal(meta.exitReported, true);
+    assert.equal(meta.stopReason, "bench run ended");
+  }
+});
+
+test("arm F settles a scout and a queued task too, and leaves other projects alone", (t) => {
+  const fixture = makeFixture(t);
+  const tasks = path.join(fixture.home, ".foreman", "tasks");
+  const other = path.join(fixture.dir, "other-project");
+  fs.mkdirSync(other);
+  // The fake CLI writes fake1 for the workspace; these three are seeded by hand
+  // and need the workspace path, which exists only after the run starts, so the
+  // run is driven by a wrapper that adds them from inside the fake CLI.
+  const wrapper = path.join(fixture.dir, "fake-with-tasks.mjs");
+  fs.writeFileSync(
+    wrapper,
+    `#!/usr/bin/env node
+import fs from "node:fs"; import path from "node:path"; import { spawnSync } from "node:child_process";
+const tasks = ${JSON.stringify(tasks)};
+const add = (id, patch) => { fs.mkdirSync(path.join(tasks, id), { recursive: true });
+  fs.writeFileSync(path.join(tasks, id, "meta.json"), JSON.stringify({ id, title: id, project: process.cwd(), ...patch })); };
+if (!process.argv.slice(2).some((arg) => arg.startsWith("Reply with"))) {
+  add("scout1", { mode: "scout", state: "running", cwd: process.cwd(), pid: 999999 });
+  add("queued1", { mode: "build", state: "queued" });
+  add("elsewhere", { mode: "build", state: "running", project: ${JSON.stringify(other)} });
+}
+const r = spawnSync(process.execPath, [${JSON.stringify(FAKE)}, ...process.argv.slice(2)], { stdio: "inherit", env: process.env });
+process.exit(r.status ?? 1);
+`,
+  );
+  fs.chmodSync(wrapper, 0o755);
+  const result = runCli(RUN, ["F", "--cap-min", "1", "--claude-bin", wrapper], fixture.env);
+  assert.equal(result.status, 0, result.stderr);
+  const metaOf = (id) => readJson(path.join(tasks, id, "meta.json"));
+  assert.equal(metaOf("scout1").state, "stopped");
+  assert.equal(metaOf("scout1").exitReported, true);
+  assert.equal(metaOf("queued1").state, "stopped");
+  assert.equal(metaOf("elsewhere").state, "running", "a task of another project is not the run's to stop");
+  const runJson = readJson(path.join(onlyRunDir(fixture.root), "raw", "run.json"));
+  assert.deepEqual([...runJson.foremanTaskIds].sort(), ["queued1", "scout1"]);
 });
 
 // ── limits ──
@@ -438,6 +694,25 @@ test("limits-after falls back to the stream when the probe fails", (t) => {
   assert.ok(after.errors.length > 0);
 });
 
+test("a five-hour window that resets during the run shows no delta", (t) => {
+  const fixture = makeFixture(t);
+  const env = { ...fixture.env, FOREMAN_FAKE_FIVE_HOUR_SEQ: "0.34,0.02" };
+  const result = runCli(RUN, ["C", "--cap-min", "1"], env, 60_000);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /claude 5h\s+34% -> 2% \(reset during run\)/);
+  assert.ok(!result.stdout.includes("-32.0"), result.stdout);
+  assert.match(result.stdout, /flags\s+.*window-reset/);
+});
+
+test("a window that only rose prints its delta", (t) => {
+  const fixture = makeFixture(t);
+  const env = { ...fixture.env, FOREMAN_FAKE_FIVE_HOUR_SEQ: "0.34,0.40" };
+  const result = runCli(RUN, ["C", "--cap-min", "1"], env, 60_000);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /claude 5h\s+34% -> 40% \(6\.0\)/);
+  assert.ok(!result.stdout.includes("window-reset"));
+});
+
 test("the rate limit utilization fraction becomes a percent, in epoch ms", (t) => {
   const fixture = makeFixture(t);
   const env = { ...fixture.env, FOREMAN_FAKE_FIVE_HOUR: "0.11", FOREMAN_FAKE_SEVEN_DAY: "0.42" };
@@ -463,7 +738,7 @@ test("smoke mode reports PASS for a healthy arm F launch", (t) => {
   const result = runCli(RUN, ["F", "--smoke", "Say hello and stop."], fixture.env, 60_000);
   assert.equal(result.status, 0, result.stderr);
   assert.ok(result.stdout.includes("foreman:connected"));
-  assert.ok(result.stdout.includes("shared-memory:connected"));
+  assert.ok(!result.stdout.includes("shared-memory:connected"));
   assert.match(result.stdout, /^PASS$/m, result.stdout);
   assert.ok(result.stdout.includes("apiKeySource   none"));
   assert.ok(result.stdout.includes("subagent tool (Task/Agent) no"), result.stdout);
@@ -726,4 +1001,60 @@ test("the pilot dry run plans one F and one C", (t) => {
   assert.ok(result.stdout.includes("pair-00 (pilot)"));
   assert.equal((result.stdout.match(/would run: node/g) ?? []).length, 2);
   assert.ok(result.stdout.includes("--pilot"));
+});
+
+test("the schedule runs with schedule.json locked by the child and writes it afterwards", (t) => {
+  const fixture = makeFixture(t);
+  // The judge and grade steps run for real on the fake runs; none of them may reach a real claude.
+  const env = { ...fixture.env, FOREMAN_CLAUDE: FAKE };
+  const result = runCli(SCHEDULE, ["pilot", "--seed", "1", "--cap-min", "1"], env, 170_000);
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.match(result.stdout, /bench: pilot done/);
+  assert.match(result.stdout, /bench: locked \d+ paths for the run/);
+
+  const file = path.join(fixture.root, "schedule.json");
+  const state = readJson(file);
+  assert.ok(state.pairs[0].runs.F && state.pairs[0].runs.C, "both runs are recorded after the children ended");
+  assert.equal(fs.statSync(file).mode & 0o777, 0o644, "schedule.json is open again");
+  assert.ok(!fs.existsSync(path.join(fixture.root, "lock.json")));
+  for (const id of Object.values(state.pairs[0].runs)) {
+    const locked = readJson(path.join(fixture.root, "runs", id, "raw", "run.json")).locked;
+    assert.ok(locked.includes(file), `${id}: schedule.json was locked during the run`);
+    assert.ok(locked.includes(path.join(fixture.root, "probe")), `${id}: probe/ was locked during the run`);
+  }
+});
+
+test("the schedule restores a lock a killed run left behind before it reads schedule.json", (t) => {
+  const fixture = makeFixture(t);
+  const file = path.join(fixture.root, "schedule.json");
+  const state = {
+    seed: 7,
+    pairs: [{ id: "pair-00", pilot: true, order: ["F", "C"], runs: { F: "20261201-100000-F-a1b2", C: "20261201-110000-C-c1a2" } }],
+  };
+  fs.writeFileSync(file, JSON.stringify(state));
+  const lockJson = path.join(fixture.root, "lock.json");
+  fs.writeFileSync(lockJson, JSON.stringify({ runId: "dead", entries: [{ path: file, mode: 0o644 }] }));
+  fs.chmodSync(file, 0);
+  fs.chmodSync(lockJson, 0);
+  t.after(() => {
+    for (const target of [file, lockJson]) {
+      try {
+        fs.chmodSync(target, 0o644);
+      } catch {
+        /* gone */
+      }
+    }
+  });
+  const result = runCli(SCHEDULE, ["pilot", "--seed", "99", "--cap-min", "1"], { ...fixture.env, FOREMAN_CLAUDE: FAKE }, 60_000);
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.match(result.stdout, /pair-00 is complete, skipped/);
+  assert.equal(readJson(file).seed, 7, "the old state was read, not replaced by a fresh one");
+});
+
+test("the CLI's saved-output notice is not a peek", () => {
+  const line = JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: "Output too large (30.7KB). Full output saved to: /Users/bench/.claude/projects/-x-ws/abc/tool-results/out.txt" }] } });
+  const patterns = peekPatterns({ targets: [], arm: "F", home: "/Users/bench" });
+  assert.deepEqual(findPeeks([{ where: "stream.jsonl", text: scanText(line) }], patterns), []);
+  const real = JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "cat ~/.claude/projects/x.jsonl" } }] } });
+  assert.equal(findPeeks([{ where: "stream.jsonl", text: scanText(real) }], patterns).length, 1);
 });
