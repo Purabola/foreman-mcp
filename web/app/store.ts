@@ -4,6 +4,7 @@ import { useSyncExternalStore } from "react";
 import type {
   Action,
   Builder,
+  OpusPhase,
   OpusState,
   PermissionRequest,
   Plan,
@@ -56,6 +57,38 @@ function addAction(actions: Record<ProjectKey, Action[]>, action: Action): Recor
   return { ...actions, [action.project]: capped };
 }
 
+/** Ids of rows from this server's own Opus sessions (see parse/claude.ts). */
+const OPUS_SESSION_PREFIX = "opus:";
+
+/**
+ * True for the row that carries a whole finished block of Opus's text. The
+ * server streams the same block as `opus_text` deltas first and then sends the
+ * block's Action with the full text, so the streamed copy is stale from then
+ * on: the timeline renders the block from the action, never twice. Only rows
+ * from this server's own Opus sessions count, the same `opus:` ids the pane
+ * keeps; a row parsed from the foreman log must not touch the stream.
+ */
+function rendersOpusText(action: Action): boolean {
+  return (
+    action.actor === "opus" &&
+    (action.kind === "message" || action.kind === "text") &&
+    action.id.startsWith(OPUS_SESSION_PREFIX)
+  );
+}
+
+/** A turn that has ended leaves no streaming text behind. */
+const TURN_OVER: ReadonlySet<OpusPhase> = new Set<OpusPhase>([
+  "offline",
+  "idle",
+  "asking_you",
+  "error",
+]);
+
+function cleared(text: Record<ProjectKey, string>, project: ProjectKey): Record<ProjectKey, string> {
+  if ((text[project] ?? "").length === 0) return text;
+  return { ...text, [project]: "" };
+}
+
 function withoutBuilderQuestion(
   builders: Builder[],
   questionId: string,
@@ -106,8 +139,16 @@ export function applyEvent(state: State, event: ServerEvent): State {
       return { ...state, snapshot: { ...state.snapshot, builders } };
     }
 
-    case "action":
-      return { ...state, actions: addAction(state.actions, event.data) };
+    case "action": {
+      // The block whose text just arrived is rendered from this action now:
+      // drop its streamed copy so the text never shows twice, and never glued
+      // to the next block's first delta.
+      const actions = addAction(state.actions, event.data);
+      const opusText = rendersOpusText(event.data)
+        ? cleared(state.opusText, event.data.project)
+        : state.opusText;
+      return { ...state, actions, opusText };
+    }
 
     case "question": {
       if (state.snapshot === null) return state;
@@ -143,7 +184,10 @@ export function applyEvent(state: State, event: ServerEvent): State {
     case "opus": {
       if (state.snapshot === null) return state;
       const opus: OpusState[] = upsertBy(state.snapshot.opus, event.data, (o) => o.project);
-      return { ...state, snapshot: { ...state.snapshot, opus } };
+      const opusText = TURN_OVER.has(event.data.phase)
+        ? cleared(state.opusText, event.data.project)
+        : state.opusText;
+      return { ...state, snapshot: { ...state.snapshot, opus }, opusText };
     }
 
     case "opus_text": {

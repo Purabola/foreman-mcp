@@ -347,6 +347,138 @@
   white-space: pre-wrap;
 }
 
+/* Markdown the model writes: headings, lists, quotes, rules, tables and links.
+   The renderer builds elements (never HTML), so all of this is plain styling. */
+.msg-heading {
+  margin: var(--sp-3) 0 var(--sp-2);
+  font-size: var(--fs-lg);
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--text);
+}
+
+.msg-heading:first-child {
+  margin-top: 0;
+}
+
+.msg-heading[data-level="1"] {
+  font-size: var(--fs-xl);
+}
+
+.msg-heading[data-level="3"],
+.msg-heading[data-level="4"],
+.msg-heading[data-level="5"],
+.msg-heading[data-level="6"] {
+  font-size: var(--fs-md);
+  color: var(--muted);
+}
+
+.msg-body strong {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.msg-body em {
+  font-style: italic;
+}
+
+.msg-body del {
+  color: var(--muted);
+}
+
+.msg-link {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.msg-link:hover {
+  color: var(--text);
+}
+
+.msg-list {
+  margin: 0 0 var(--sp-2);
+  padding-left: var(--sp-5);
+}
+
+.msg-list .msg-list {
+  margin: var(--sp-1) 0 0;
+}
+
+.msg-list li {
+  margin: 0 0 2px;
+}
+
+.msg-list li::marker {
+  color: var(--muted);
+}
+
+.msg-list li > .msg-paragraph {
+  margin-bottom: 0;
+}
+
+.msg-quote {
+  margin: 0 0 var(--sp-2);
+  padding: 0 var(--sp-3);
+  color: var(--muted);
+  border-left: 2px solid var(--border-strong);
+}
+
+.msg-rule {
+  height: 1px;
+  margin: var(--sp-3) 0;
+  background: var(--border);
+  border: none;
+}
+
+/* A wide table scrolls instead of pushing the thread sideways; a narrow one
+   keeps its own width, so the border hugs the data. */
+.msg-table-wrap {
+  display: inline-block;
+  max-width: 100%;
+  margin: 0 0 var(--sp-2);
+  overflow-x: auto;
+  vertical-align: top;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+}
+
+.msg-table {
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+}
+
+.msg-table th,
+.msg-table td {
+  padding: var(--sp-1) var(--sp-2);
+  text-align: left;
+  white-space: nowrap;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.msg-table th {
+  font-weight: 500;
+  color: var(--muted);
+  background: var(--panel-2);
+}
+
+.msg-table tr:last-child td {
+  border-bottom: none;
+}
+
+.msg-table th:last-child,
+.msg-table td:last-child {
+  border-right: none;
+}
+
+.msg-table .is-center {
+  text-align: center;
+}
+
+.msg-table .is-right {
+  text-align: right;
+}
+
 /* Attachment names under a sent message. */
 .msg-attachments {
   display: flex;
@@ -466,6 +598,66 @@
 }
 
 .tool-group-body .action-row {
+  padding: 2px 0;
+}
+
+/* ── runs of thoughts ── */
+
+.thought-group {
+  overflow: hidden;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+}
+
+.thought-group-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: var(--sp-1) var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  text-align: left;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  transition:
+    background-color var(--motion),
+    color var(--motion);
+}
+
+.thought-group-head:hover {
+  color: var(--text);
+  background: var(--panel-2);
+}
+
+.thought-group-chevron {
+  display: inline-flex;
+  flex: none;
+  transition: transform var(--motion);
+}
+
+.thought-group-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.thought-group-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thought-group-body {
+  display: flex;
+  flex-direction: column;
+  padding: 0 var(--sp-2) var(--sp-1);
+  border-top: 1px solid var(--border);
+}
+
+.thought-group-body .action-row {
   padding: 2px 0;
 }
 
@@ -687,7 +879,9 @@
   }
 
   .tool-group-chevron,
+  .thought-group-chevron,
   .tool-group-head,
+  .thought-group-head,
   .attach-remove {
     transition: none;
   }

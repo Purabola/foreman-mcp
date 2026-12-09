@@ -96,11 +96,24 @@ function formatElapsed(ms: number): string {
   return `${Math.floor(minutes / 60)}h ${two(minutes % 60)}m`;
 }
 
-/** The one-line live status both the card and the detail show. */
+/** Streamed tool input: B under a kilobyte, KB above it. */
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes))} B`;
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
+/**
+ * The one-line live status both the card and the detail show. The server sends
+ * the phase and its `since`; the browser counts the seconds itself.
+ */
 export function liveStatusText(live: BuilderLive, now: number): string {
   const elapsed = formatElapsed(now - live.since);
   if (live.phase === "thinking") return `Thinking · ${elapsed}`;
   const tool = live.tool ?? "tool";
+  if (live.phase === "writing") {
+    const size = live.bytes === undefined ? "" : ` · ${formatBytes(live.bytes)}`;
+    return `Writing ${tool}${size} · ${elapsed}`;
+  }
   return live.title
     ? `Waiting for output · ${tool} ${live.title} · ${elapsed}`
     : `Waiting for output · ${tool} · ${elapsed}`;

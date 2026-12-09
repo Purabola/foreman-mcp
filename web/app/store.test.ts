@@ -302,6 +302,74 @@ describe("applyEvent", () => {
     expect(state.opusText["0f9e8d7c6b5a"]).toBe("Other");
   });
 
+  it("drops a block's streamed text once its action arrives, so it never shows twice", () => {
+    // claude 2.1.330 writes one API message as several assistant lines with the
+    // same message id, one content block per line and stop_reason null: the
+    // text of the first message lands, then the next message streams.
+    let state = createInitialState();
+    state = applyEvent(state, {
+      type: "opus_text",
+      project: project.key,
+      text: "Branch feat/benchmark is created.",
+    });
+    state = applyEvent(state, {
+      type: "opus_text",
+      project: project.key,
+      text: " I fixed the shot numbers, now handing the work to builders.",
+    });
+    expect(state.opusText[project.key]).toBe(
+      "Branch feat/benchmark is created. I fixed the shot numbers, now handing the work to builders.",
+    );
+
+    // The finished block arrives as an action with its whole text.
+    state = applyEvent(state, {
+      type: "action",
+      data: makeAction({
+        id: "opus:s1:msg_a:1",
+        actor: "opus",
+        kind: "message",
+        title: "Branch feat/benchmark is created.",
+        output: "Branch feat/benchmark is created. I fixed the shot numbers, now handing the work to builders.",
+      }),
+    });
+    expect(state.opusText[project.key]).toBe("");
+
+    // The next message streams from an empty buffer, so no glued text.
+    state = applyEvent(state, {
+      type: "opus_text",
+      project: project.key,
+      text: "Now writing the builder specs.",
+    });
+    expect(state.opusText[project.key]).toBe("Now writing the builder specs.");
+  });
+
+  it("keeps the streamed text of a tool or a thought", () => {
+    let state = createInitialState();
+    state = applyEvent(state, { type: "opus_text", project: project.key, text: "Plan forming." });
+    state = applyEvent(state, {
+      type: "action",
+      data: makeAction({ id: "opus:s1:tool", actor: "opus", kind: "command", title: "git status" }),
+    });
+    state = applyEvent(state, {
+      type: "action",
+      data: makeAction({ id: "opus:s1:th", actor: "opus", kind: "thinking", title: "thinking" }),
+    });
+    expect(state.opusText[project.key]).toBe("Plan forming.");
+  });
+
+  it("clears the streamed text when the turn ends", () => {
+    let state: State = { ...createInitialState(), snapshot: makeSnapshot() };
+    state = applyEvent(state, { type: "opus_text", project: project.key, text: "All parts merged." });
+    for (const phase of ["idle", "asking_you", "offline", "error"] as const) {
+      const next = applyEvent(state, { type: "opus", data: makeOpus({ phase }) });
+      expect(next.opusText[project.key]).toBe("");
+    }
+
+    // A running turn keeps it: only the end of the turn clears.
+    const running = applyEvent(state, { type: "opus", data: makeOpus({ phase: "thinking" }) });
+    expect(running.opusText[project.key]).toBe("All parts merged.");
+  });
+
   it("replaces usage", () => {
     const state: State = { ...createInitialState(), snapshot: makeSnapshot() };
     const next = applyEvent(state, {
