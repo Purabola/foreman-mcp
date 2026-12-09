@@ -1,0 +1,19 @@
+{"t":"2026-03-10T09:00:00Z","app":"Safari","watts":8.5,"plugged":false}
+{"t":"2026-03-10T09:00:00Z","app":"Xcode","watts":14.0,"plugged":false}
+{"t":"2026-03-10T09:00:02Z","app":"Safari","watts":9.0,"plugged":false}
+{"t":"2026-03-10T09:00:02Z","app":"Xcode","watts":14.0,"plugged":false}
+{"t":"2026-03-10T09:00:04Z","app":"Safari","watts":9.5,"plugged":false}
+{"t":"2026-03-10T09:00:04Z","app":"Xcode","watts":14.0,"plugged":false}
+{"t":"2026-03-10T09:00:06Z","app":"Safari","watts":10.0,"plugged":false}
+{"t":"2026-03-10T09:00:06Z","app":"Xcode","watts":14.0,"plugged":false}
+{"t":"2026-03-10T09:00:08Z","app":"Safari","watts":10.5,"plugged":false}
+{"t":"2026-03-10T09:00:08Z","app":"Xcode","watts":14.0,"plugged":false}
+{"t":"2026-03-10T09:00:10Z","app":"Safari","watts":11.0,"plugged":false}
+{"t":"2026-03-10T09:00:10Z","app":"Xcode","watts":14.0,"plugged":false}
+this line is not json
+{"t":"2026-03-10T09:30:00Z","app":"Mail","watts":3.2,"plugged":true}
+{"t":"2026-03-10T09:30:02Z","app":"Mail","watts":3.2,"plugged":true}
+{"t":"2026-03-10T09:30:04Z","app":"Mail","watts":3.2,"plugged":true}
+{"t":"2026-03-10T09:31:30Z","app":"Safari","watts":9.0,"plugged":true}
+{"t":"2026-03-10T09:31:32Z","app":"Safari","watts":9.0,"plugged":true}
+{"t":"2026-03-10T09:31:34Z","app":"Safari","watts":9.0,"plugged":true}

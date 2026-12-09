@@ -1,0 +1,11 @@
+{
+  "name": "tiny",
+  "title": "Tiny: add()",
+  "kind": "logic",
+  "skills": [],
+  "files": ["src/add.js", "test/add.test.js"],
+  "test_cmd": "node check.mjs && node --test test/",
+  "install": "mkdir -p node_modules/fakedep && echo '{\"name\":\"fakedep\"}' > node_modules/fakedep/package.json",
+  "judge": "code",
+  "expectedMinutes": 1
+}

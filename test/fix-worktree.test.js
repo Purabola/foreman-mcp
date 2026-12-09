@@ -242,3 +242,12 @@ test("a reopened round reuses the round-1 folder once merge has removed it", asy
   fs.mkdirSync(first, { recursive: true });
   assert.equal(C.reopenPath(proj, "tre1", 2), path.join(proj, ".foreman", "wt", "tre1-r2"), "taken: a round folder");
 });
+
+test("a task's own model pin wins over the env and the router, and reaches the context cap", () => {
+  const id = C.createTask({ title: "pinned", spec: "x", project: repo("wt-pin"), model: "meta/muse-ember-1.1" });
+  assert.equal(C.meta(id).pinnedModel, "meta/muse-ember-1.1");
+  assert.equal(C.builderModel(Date.now(), null, "meta/muse-ember-1.1"), `meta/muse-ember-1.1${C.BUILDER_VARIANT ? `#${C.BUILDER_VARIANT}` : ""}`);
+  assert.equal(C.builderModel(Date.now(), "low", "meta/muse-ember-1.1"), "meta/muse-ember-1.1#low");
+  const cfg = JSON.parse(C.builderConfigText(400000, "meta/muse-ember-1.1"));
+  assert.ok(cfg.providers.meta.models["muse-ember-1.1"], "the pinned model gets the context cap");
+});

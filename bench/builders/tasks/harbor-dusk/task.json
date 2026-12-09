@@ -1,0 +1,11 @@
+{
+  "name": "harbor-dusk",
+  "title": "Harbor at dusk: steerable sailboat, sweeping lighthouse beam, layered waves on a canvas",
+  "kind": "render",
+  "skills": ["canvas-rendering", "ui-guidance"],
+  "files": ["src/main.ts", "src/sim.ts", "src/draw.ts"],
+  "test_cmd": "npm test",
+  "install": "npm ci",
+  "judge": "visual",
+  "expectedMinutes": 10
+}

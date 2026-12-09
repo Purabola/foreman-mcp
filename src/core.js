@@ -143,8 +143,8 @@ export function routeOfModel(model) {
 
 // The model a builder run started now should use. A task's own `effort`
 // replaces any variant; without one the default pin (or none) applies.
-export function builderModel(at = Date.now(), effort = null) {
-  const model = process.env.FOREMAN_MODEL || ROUTES[routeFor(routerSettings().mode, at)];
+export function builderModel(at = Date.now(), effort = null, pinned = null) {
+  const model = pinned || process.env.FOREMAN_MODEL || ROUTES[routeFor(routerSettings().mode, at)];
   return effort ? `${baseModel(model)}#${effort}` : withVariant(model);
 }
 
@@ -287,11 +287,13 @@ export const BUILDER_CONFIG = "opencode.json";
 // other setting still comes from the user's own config. It covers both routes
 // (and FOREMAN_MODEL when set), so the file stays the same when a task's next
 // run takes the other route.
-export function builderConfigText(limit = BUILDER_CONTEXT) {
+export function builderConfigText(limit = BUILDER_CONTEXT, taskModel = null) {
   const providers = {};
   const models = [ROUTES.go, ROUTES.deepseek];
-  const pinned = process.env.FOREMAN_MODEL ? baseModel(process.env.FOREMAN_MODEL) : null;
-  if (pinned && !models.includes(pinned)) models.push(pinned);
+  for (const extra of [process.env.FOREMAN_MODEL, taskModel]) {
+    const pinned = extra ? baseModel(extra) : null;
+    if (pinned && !models.includes(pinned)) models.push(pinned);
+  }
   for (const full of models) {
     const slash = full.indexOf("/");
     const provider = slash > 0 ? full.slice(0, slash) : "opencode";
@@ -393,7 +395,7 @@ export function applyBuilderContextCap(m) {
   if (!(BUILDER_CONTEXT > 0)) return "off";
   if (m.mode !== "build" || !m.cwd) return "not-build";
   const file = path.join(m.cwd, BUILDER_CONFIG);
-  const text = builderConfigText();
+  const text = builderConfigText(BUILDER_CONTEXT, m.pinnedModel || null);
   try {
     const tracked = git(m.cwd, "ls-files", "--", BUILDER_CONFIG, "opencode.jsonc").trim();
     if (tracked) {
@@ -422,7 +424,10 @@ export function applyBuilderContextCap(m) {
 export function runBuilder(id, message) {
   const m = meta(id);
   const dir = taskDir(id);
-  const model = builderModel(Date.now(), m.effort);
+  // A task's own model pin wins over the env and the router, so a retry or
+  // follow-up started by another foreman process (the dashboard, a planner)
+  // keeps the model the task began with.
+  const model = builderModel(Date.now(), m.effort, m.pinnedModel || null);
   const route = routeOfModel(model);
   // A worktree from before the router holds the one-provider file; it is
   // foreman's own, so it is rewritten rather than left uncapped.
@@ -725,7 +730,7 @@ export function kindFields({ kind = "other", skills = [], review_states = [], vi
 }
 
 export function createTask({ title, spec, files = [], test_cmd, mode = "build", project, depends_on = [], plan_step, effort = null, max_minutes = null,
-  kind = "other", skills = [], review_states = [], visual_review }) {
+  kind = "other", skills = [], review_states = [], visual_review, model = null }) {
   if (effort && !BUILDER_EFFORTS.includes(effort)) throw new Error(`effort must be one of ${BUILDER_EFFORTS.join(", ")}`);
   const kinds = kindFields({ kind, skills, review_states, visual_review, mode });
   const id = `t${Date.now().toString(36)}${crypto.randomBytes(1).toString("hex")}`;
@@ -735,7 +740,7 @@ export function createTask({ title, spec, files = [], test_cmd, mode = "build", 
   writeJSON(path.join(dir, "meta.json"), { id, title, mode, files, test_cmd, project, depends_on, plan_step: plan_step || null,
     effort: effort || KIND_EFFORT[kinds.kind] || null, max_minutes: budget, ...kinds, review: null,
     session: "ses_foreman" + crypto.randomBytes(6).toString("hex"), agent: mode === "scout" ? "scout" : "builder",
-    created: now(), state: "queued", cwd: project, branch: null, base: null });
+    created: now(), state: "queued", cwd: project, branch: null, base: null, ...(model ? { pinnedModel: model } : {}) });
   log("OPUS", id, "spec", `${title}\n${spec}`, { mode, files, depends_on, kind: kinds.kind });
   return id;
 }

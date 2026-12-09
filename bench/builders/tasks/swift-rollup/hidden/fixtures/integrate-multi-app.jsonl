@@ -1,0 +1,9 @@
+{"t":"2026-03-10T12:00:00Z","app":"Safari","watts":10,"plugged":true}
+{"t":"2026-03-10T12:00:00Z","app":"Mail","watts":100,"plugged":false}
+{"t":"2026-03-10T12:00:00Z","app":"Xcode","watts":10,"plugged":false}
+{"t":"2026-03-10T12:00:02Z","app":"Safari","watts":20,"plugged":false}
+{"t":"2026-03-10T12:00:02Z","app":"Mail","watts":100,"plugged":false}
+{"t":"2026-03-10T12:00:02Z","app":"Xcode","watts":20,"plugged":true}
+{"t":"2026-03-10T12:00:04Z","app":"Safari","watts":20,"plugged":true}
+{"t":"2026-03-10T12:00:04Z","app":"Mail","watts":100,"plugged":false}
+{"t":"2026-03-10T12:00:04Z","app":"Xcode","watts":20,"plugged":false}

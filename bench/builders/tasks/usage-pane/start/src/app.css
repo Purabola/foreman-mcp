@@ -1,0 +1,87 @@
+/* App shell: header, sidebar, main. Do not edit while building the Usage pane. */
+.shell {
+  display: grid;
+  grid-template-columns: 208px 1fr;
+  grid-template-rows: 56px 1fr;
+  grid-template-areas:
+    "header header"
+    "sidebar main";
+  height: 100vh;
+}
+
+.shell-header {
+  grid-area: header;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0 var(--space-5);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-family: var(--font-display);
+  font-size: var(--fs-lg);
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.brand h1 {
+  font-size: inherit;
+  font-weight: inherit;
+}
+
+.brand svg {
+  color: var(--accent);
+}
+
+.shell-header .crumb {
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  padding-left: var(--space-3);
+  border-left: 1px solid var(--border-strong);
+}
+
+.shell-sidebar {
+  grid-area: sidebar;
+  padding: var(--space-4) var(--space-3);
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+}
+
+.shell-sidebar ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-1);
+}
+
+.nav-item {
+  display: block;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  text-decoration: none;
+}
+
+.nav-item[aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.nav-item[aria-disabled="true"] {
+  color: var(--text-faint);
+  cursor: default;
+}
+
+.shell-main {
+  grid-area: main;
+  overflow-y: auto;
+  padding: var(--space-5) var(--space-6) 0;
+  position: relative;
+}

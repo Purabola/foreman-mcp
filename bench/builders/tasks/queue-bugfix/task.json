@@ -1,0 +1,29 @@
+{
+  "name": "queue-bugfix",
+  "title": "taskq: fix three reported bugs and add task priorities",
+  "kind": "logic",
+  "skills": ["robustness"],
+  "files": [
+    "src/types.ts",
+    "src/clock.ts",
+    "src/emitter.ts",
+    "src/backoff.ts",
+    "src/claims.ts",
+    "src/graph.ts",
+    "src/store.ts",
+    "src/queue.ts",
+    "src/index.ts",
+    "test/helpers.ts",
+    "test/queue.test.ts",
+    "test/claims.test.ts",
+    "test/retry.test.ts",
+    "test/store.test.ts",
+    "test/regressions.test.ts",
+    "test/priority.test.ts",
+    "README.md"
+  ],
+  "test_cmd": "npm test",
+  "install": "npm ci",
+  "judge": "code",
+  "expectedMinutes": 9
+}

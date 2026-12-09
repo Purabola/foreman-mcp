@@ -1,0 +1,17 @@
+{
+  "name": "usage-pane",
+  "title": "Usage pane: sortable builder-run table",
+  "kind": "ui",
+  "skills": [
+    "ui-guidance"
+  ],
+  "files": [
+    "src/UsagePane.tsx",
+    "src/usage.css"
+  ],
+  "test_cmd": "npm test",
+  "install": "npm ci",
+  "judge": "visual",
+  "expectedMinutes": 9,
+  "visual_review": false
+}

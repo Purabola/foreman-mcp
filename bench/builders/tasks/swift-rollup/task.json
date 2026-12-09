@@ -1,0 +1,11 @@
+{
+  "name": "swift-rollup",
+  "title": "rollup: Swift CLI that sums a power log into Wh per app, per local hour or day",
+  "kind": "logic",
+  "skills": ["robustness", "verify-math"],
+  "files": ["Sources/rollup/", "Tests/rollupTests/", "README.md"],
+  "test_cmd": "swift build && swift test",
+  "install": null,
+  "judge": "code",
+  "expectedMinutes": 8
+}

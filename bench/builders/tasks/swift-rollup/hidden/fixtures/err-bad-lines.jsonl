@@ -1,0 +1,16 @@
+{"t":"2026-03-10T12:00:00Z","app":"Safari","watts":36,"plugged":false}
+not json at all
+{"t":"2026-03-10T12:00:02Z","app":"Safari","watts":36,"plugged":false}
+{"t":"2026-03-10T12:00:04Z","app":"Safari","plugged":false}
+{"t":"2026-03-10T12:00:04Z","app":"Safari","watts":"36","plugged":false}
+{"t":"2026-03-10T12:00:04Z","app":"Safari","watts":-1,"plugged":false}
+{"t":"yesterday","app":"Safari","watts":36,"plugged":false}
+{"t":"2026-03-10T12:00:04","app":"Safari","watts":36,"plugged":false}
+
+[1,2,3]
+{"t":"2026-03-10T12:00:04Z","app":"","watts":36,"plugged":false}
+{"t":true,"app":"Safari","watts":36,"plugged":false}
+{"t":"2026-03-10T12:00:04Z","app":"Safari","watts":36,"plugged":false}
+{"t":"2026-13-01T00:00:00Z","app":"Safari","watts":36,"plugged":false}
+{"t":"2026-03-10T12:00:04Z","app":"Safari","watts":36,"plugged":"false"}
+{"t":"2026-03-10T12:00:06Z","app":"Safari","watts":36,"plugged":false,"extra":1}

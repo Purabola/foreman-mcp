@@ -1,0 +1,1 @@
+{ "name": "tiny", "private": true, "type": "module", "dependencies": { "fakedep": "1.0.0" } }

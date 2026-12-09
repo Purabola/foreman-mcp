@@ -1,0 +1,12 @@
+{"t":"2026-03-10T12:10:00Z","app":"Alpha","watts":72,"plugged":false}
+{"t":"2026-03-10T12:10:10Z","app":"Alpha","watts":72,"plugged":false}
+{"t":"2026-03-10T12:10:00Z","app":"Bravo","watts":72,"plugged":false}
+{"t":"2026-03-10T12:10:10Z","app":"Bravo","watts":72,"plugged":false}
+{"t":"2026-03-10T12:10:00Z","app":"Charlie","watts":180,"plugged":false}
+{"t":"2026-03-10T12:10:10Z","app":"Charlie","watts":180,"plugged":false}
+{"t":"2026-03-10T12:10:00Z","app":"Delta","watts":36,"plugged":false}
+{"t":"2026-03-10T12:10:10Z","app":"Delta","watts":36,"plugged":false}
+{"t":"2026-03-10T13:10:00Z","app":"Alpha","watts":36,"plugged":false}
+{"t":"2026-03-10T13:10:10Z","app":"Alpha","watts":36,"plugged":false}
+{"t":"2026-03-10T13:10:00Z","app":"Echo","watts":108,"plugged":false}
+{"t":"2026-03-10T13:10:10Z","app":"Echo","watts":108,"plugged":false}
