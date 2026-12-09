@@ -94,6 +94,13 @@ export function waitingLine(running, open = []) {
 // start as normal and the tool result ends with the warning.
 const PLACEHOLDER = /@[A-Z][A-Z0-9_]{2,}@|\{\{\s*[\w.-]+\s*\}\}|<<[A-Z][A-Z0-9_]{2,}>>|\$\{[A-Z][A-Z0-9_]{2,}\}/;
 
+// Template text a builder sent to done instead of its report.
+const DONE_FILLER = /<[a-z]+(?: [a-z'/-]+){3,}>|^\s*(placeholder|todo|tbd|\.\.\.|summary|risks)\s*$/i;
+export function doneFiller(text) {
+  const m = String(text || "").match(DONE_FILLER);
+  return m ? m[0].trim() : "";
+}
+
 // `label` reads as "<label> contains <match>": "task k1 spec", "common_spec".
 export function placeholderWarning(label, spec) {
   const m = spec.match(PLACEHOLDER);
@@ -374,7 +381,11 @@ function planner() {
       if (m.mode !== "build") return fail("Only build tasks can be reopened.");
       const round = (m.round || 1) + 1;
       const base = C.git(m.project, "rev-parse", "HEAD");
-      const branch = `foreman/${task_id}-r${round}`; const cwd = path.join(m.project, ".foreman", "wt", `${task_id}-r${round}`);
+      const branch = `foreman/${task_id}-r${round}`;
+      // The builder's OpenCode session remembers its first folder as the
+      // shell's default working directory, so a round in a new folder starts
+      // with failing shell calls. Reuse the round-1 path when it is free.
+      const cwd = C.reopenPath(m.project, task_id, round);
       if (m.files?.length) { const c = C.claimCheck(m.project, task_id, m.files); if (c.length) return fail(`Files busy: ${c.join(", ")}`); }
       C.git(m.project, "worktree", "add", "-q", "-b", branch, cwd, base);
       const linkedNodeModules = C.linkNodeModules(m.project, cwd);
@@ -459,10 +470,16 @@ function builder() {
     }));
 
   server.tool("done", "Finish the task. Call once, last, after the acceptance test passes (or explain why it does not).",
-    { task_id: z.string(), summary: z.string().describe("What you did, files changed, test result"), risks: z.string().default(""),
+    { task_id: z.string(), summary: z.string().describe("What you did, files changed, test result"),
+      risks: z.union([z.string(), z.array(z.string())]).default("").describe("One string, or a list of short strings; empty when there are none"),
       artifacts: z.array(z.string()).default([]).describe("Files you produced that need a look rather than a read: renders, screenshots, images, generated reports (paths relative to your folder)") },
-    wrap(async ({ task_id, summary, risks, artifacts }) => {
+    wrap(async ({ task_id, summary, risks: rawRisks, artifacts }) => {
       const m = need(task_id);
+      const risks = Array.isArray(rawRisks) ? rawRisks.filter(Boolean).join("; ") : rawRisks;
+      // A template line sent as-is ("<ordered list of ...>", "placeholder")
+      // would reach the planner as the real report: make the builder resend.
+      const filler = doneFiller(summary) || doneFiller(risks);
+      if (filler) return fail(`Not recorded: "${filler}" looks like template text, not your report. Call done again with the real summary and risks (risks may be "" when there are none).`);
       C.writeJSON(path.join(C.taskDir(task_id), "done.json"), { summary, risks, artifacts, t: C.now() });
       // A critic's verdict and a visual task's done go to the review loop
       // (src/review.js), which sends the planner one event when it ends.

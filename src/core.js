@@ -337,15 +337,55 @@ export const ignoreBuilderConfig = (cwd) => addExclude(cwd, BUILDER_CONFIG);
 // .gitignore matches only directories, not a symlink, and the link must never
 // reach a commit.
 export function linkNodeModules(project, cwd) {
-  const src = path.join(project, "node_modules");
-  const dst = path.join(cwd, "node_modules");
-  if (!fs.existsSync(src)) return false;
-  let own = null; // our link from an earlier start counts as linked
-  try { own = fs.readlinkSync(dst) === src; } catch (e) { if (e.code !== "ENOENT") return false; }
-  if (own === false) return false;
-  if (own === null) fs.symlinkSync(src, dst, "dir");
-  addExclude(cwd, "/node_modules");
-  return true;
+  let any = false;
+  for (const rel of nodeModulesDirs(project)) {
+    const src = path.join(project, rel);
+    const dst = path.join(cwd, rel);
+    // A nested one only where the worktree has that package (its package.json).
+    if (rel !== "node_modules" && !fs.existsSync(path.join(path.dirname(dst), "package.json"))) continue;
+    let own = null; // our link from an earlier start counts as linked
+    try { own = fs.readlinkSync(dst) === src; } catch (e) { if (e.code !== "ENOENT") continue; }
+    if (own === false) continue;
+    if (own === null) fs.symlinkSync(src, dst, "dir");
+    addExclude(cwd, `/${rel}`);
+    // The return value (meta.linkedNodeModules) is about the root link,
+    // which commitWorktree keeps out of commits.
+    if (rel === "node_modules") any = true;
+  }
+  return any;
+}
+
+// The installed node_modules folders of a project, relative to its root: the
+// root one and those of packages up to three folders down (bench/,
+// bench/tasks/x/reference/, ...). Fresh worktrees have none of them, and a
+// builder's first test run then fails on a missing package.
+export function nodeModulesDirs(project, maxDepth = 4) {
+  const out = [];
+  const walk = (rel, depth) => {
+    let entries;
+    try { entries = fs.readdirSync(path.join(project, rel), { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name === ".git" || e.name === ".foreman") continue;
+      const child = rel ? path.join(rel, e.name) : e.name;
+      if (e.name === "node_modules") {
+        if (!rel || fs.existsSync(path.join(project, rel, "package.json"))) out.push(child);
+        continue;
+      }
+      if (e.name.startsWith(".") || depth >= maxDepth) continue;
+      walk(child, depth + 1);
+    }
+  };
+  walk("", 0);
+  return out.sort();
+}
+
+// The folder for a reopened round: the round-1 path when it is free (merge
+// removed that worktree), so the builder session's default directory stays
+// valid; otherwise <id>-r<round>.
+export function reopenPath(project, id, round) {
+  const first = path.join(project, ".foreman", "wt", id);
+  try { git(project, "worktree", "prune"); } catch {}
+  return fs.existsSync(first) ? path.join(project, ".foreman", "wt", `${id}-r${round}`) : first;
 }
 
 // Give this builder the context cap, or explain in the log why it gets none.
@@ -438,17 +478,74 @@ export function killTaskOrphans(m) {
 
 export function killOrphans(dir) {
   if (!dir) return [];
+  const killed = [];
+  for (const { pid } of processesIn(cwdTable(), dir)) {
+    try { process.kill(pid, "SIGKILL"); killed.push(pid); } catch {}
+  }
+  return killed;
+}
+
+// Every process's working folder, from one lsof call: [{pid, cwd}].
+function cwdTable() {
   let out = "";
   try { out = execFileSync("lsof", ["-a", "-d", "cwd", "-Fpn"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 15000 }); } catch (e) { out = e.stdout || ""; }
-  const killed = []; let pid = null;
+  const rows = []; let pid = null;
   for (const line of out.split("\n")) {
     if (line[0] === "p") pid = Number(line.slice(1));
-    else if (line[0] === "n" && pid && pid !== process.pid && (line.slice(1) === dir || line.slice(1).startsWith(dir + "/"))) {
-      let args = "";
-      try { args = execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" }); } catch { continue; }
-      if (/opencode|foreman-mcp|claude/i.test(args)) continue; // never the service, our MCP, or Claude itself
-      try { process.kill(pid, "SIGKILL"); killed.push(pid); } catch {}
-    }
+    else if (line[0] === "n" && pid) rows.push({ pid, cwd: line.slice(1) });
+  }
+  return rows;
+}
+
+// The processes working in `dir`, with their age and command line; never the
+// OpenCode service, our MCP server, or Claude itself.
+function processesIn(rows, dir) {
+  const out = [];
+  for (const { pid, cwd } of rows) {
+    if (pid === process.pid || !(cwd === dir || cwd.startsWith(dir + "/"))) continue;
+    let line = "";
+    try { line = execFileSync("ps", ["-o", "etime=,args=", "-p", String(pid)], { encoding: "utf8" }).trim(); } catch { continue; }
+    const [, etime = "", args = ""] = line.match(/^(\S+)\s+(.*)$/) || [];
+    if (!args || /opencode|foreman-mcp|claude/i.test(args)) continue;
+    out.push({ pid, args, seconds: etimeSeconds(etime) });
+  }
+  return out;
+}
+
+// ps etime is [[dd-]hh:]mm:ss.
+export function etimeSeconds(text) {
+  const [days, rest] = String(text).includes("-") ? String(text).split("-") : ["0", String(text)];
+  const parts = rest.split(":").map(Number);
+  while (parts.length < 3) parts.unshift(0);
+  const [h, m, sec] = parts;
+  const total = Number(days) * 86400 + h * 3600 + m * 60 + sec;
+  return Number.isFinite(total) ? total : 0;
+}
+
+// ── long shell commands ──
+// Builders must keep every shell command under 120 s (builder.md) but do not
+// always: transcripts show 180, 245 and three 300 s hangs. A command still
+// running in a build worktree after SHELL_MAX_S is killed, and the builder is
+// told why, so a hung test costs minutes instead of a quarter hour. Checked
+// from sweepExits at most every 20 s. FOREMAN_SHELL_MAX_S=0 turns it off.
+export const SHELL_MAX_S = Number(process.env.FOREMAN_SHELL_MAX_S ?? 150);
+let lastLongCheck = 0;
+export function killLongCommands(tasks, { force = false } = {}) {
+  if (!(SHELL_MAX_S > 0)) return [];
+  if (!force && Date.now() - lastLongCheck < 20_000) return [];
+  const builds = tasks.filter((m) => m.mode === "build" && m.state === "running" && m.cwd);
+  if (!builds.length) return [];
+  lastLongCheck = Date.now();
+  const rows = cwdTable();
+  const killed = [];
+  for (const m of builds) {
+    const old = processesIn(rows, m.cwd).filter((p) => p.seconds > SHELL_MAX_S);
+    if (!old.length) continue;
+    for (const p of old) { try { process.kill(p.pid, "SIGKILL"); killed.push({ task: m.id, ...p }); } catch {} }
+    const list = old.map((p) => `${p.pid} (${Math.round(p.seconds)} s): ${p.args.slice(0, 160)}`).join("; ");
+    log("FOREMAN", m.id, "killed", `commands over ${SHELL_MAX_S} s: ${list}`);
+    const text = `Foreman stopped commands that ran over ${SHELL_MAX_S} s in your worktree: ${list}. No shell command may run longer than 120 s. If it was a test run, a test hangs: write the output to a file, read its tail, and run tests one at a time (-g) to find it.`;
+    if (!steer(m.session, `ARCHITECT NOTE for task ${m.id} (read it, adjust your work, then carry on): ${text}`)) addNote(m.id, text, "note");
   }
   return killed;
 }
@@ -852,7 +949,9 @@ function checkStall(m) {
 }
 
 export function sweepExits() {
-  for (const m of [...allTasks(), ...RV.allCritics()]) {
+  const tasks = allTasks();
+  try { killLongCommands(tasks); } catch (e) { log("FOREMAN", "-", "error", `long-command check failed: ${e.message}`); }
+  for (const m of [...tasks, ...RV.allCritics()]) {
     if (m.state !== "running" || m.exitReported) continue;
     const ef = path.join(taskDir(m.id), "exit");
     if (!fs.existsSync(ef)) {

@@ -200,3 +200,45 @@ test("a build worktree links the project's node_modules and git ignores the link
   assert.deepEqual(committed, ["b.txt"], "node_modules is never committed");
   assert.equal(C.commitWorktree(id), null, "nothing left to commit");
 });
+
+test("nested packages get their node_modules linked too, and git ignores those links", async () => {
+  process.env.FOREMAN_TEST_SLEEP = "0";
+  const proj = repo("wt-nested", { "a.txt": "a\n", "package.json": "{}\n", ".gitignore": "node_modules/\n" });
+  for (const rel of ["bench", "tools/x"]) {
+    fs.mkdirSync(path.join(proj, rel), { recursive: true });
+    fs.writeFileSync(path.join(proj, rel, "package.json"), "{}\n");
+  }
+  sh(proj, "add", "-A");
+  commit(proj, "packages");
+  for (const rel of ["node_modules", "bench/node_modules", "tools/x/node_modules", "docs/node_modules"]) {
+    fs.mkdirSync(path.join(proj, rel, "dep"), { recursive: true });
+    fs.writeFileSync(path.join(proj, rel, "dep", "index.js"), "module.exports = 1;\n");
+  }
+  // docs/ has no package.json, so its node_modules is not a package's.
+  assert.deepEqual(C.nodeModulesDirs(proj), ["bench/node_modules", "node_modules", "tools/x/node_modules"]);
+
+  const id = C.createTask({ title: "nested modules", spec: "x", project: proj });
+  C.startTask(id);
+  const m = C.meta(id);
+  for (const rel of ["node_modules", "bench/node_modules", "tools/x/node_modules"]) {
+    const link = path.join(m.cwd, rel);
+    assert.ok(fs.lstatSync(link).isSymbolicLink(), `${rel} is linked`);
+    assert.equal(fs.readlinkSync(link), path.join(proj, rel));
+  }
+  assert.ok(!fs.existsSync(path.join(m.cwd, "docs", "node_modules")));
+  assert.equal(sh(m.cwd, "status", "--porcelain"), "", "no link shows as a change");
+
+  await until(() => fs.existsSync(path.join(C.taskDir(id), "exit")), "the run to end");
+  fs.writeFileSync(path.join(m.cwd, "bench", "b.txt"), "b\n");
+  C.commitWorktree(id);
+  const committed = sh(m.cwd, "show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean);
+  assert.deepEqual(committed, ["bench/b.txt"], "no node_modules link is committed");
+});
+
+test("a reopened round reuses the round-1 folder once merge has removed it", async () => {
+  const proj = repo("wt-reopen");
+  const first = path.join(proj, ".foreman", "wt", "tre1");
+  assert.equal(C.reopenPath(proj, "tre1", 2), first, "free: the round-1 path");
+  fs.mkdirSync(first, { recursive: true });
+  assert.equal(C.reopenPath(proj, "tre1", 2), path.join(proj, ".foreman", "wt", "tre1-r2"), "taken: a round folder");
+});
