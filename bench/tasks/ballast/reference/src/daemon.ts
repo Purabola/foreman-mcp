@@ -19,6 +19,7 @@ import {
   createCore,
   nextDueInstant,
   nextGridInstant,
+  noteControlSent,
   noteReadAttempt,
 } from "./core.js";
 import { closeDevice, ensureConnection, readDevice, sendControl } from "./device.js";
@@ -53,6 +54,7 @@ import type {
   ClientMode,
   CommandMap,
   ConfigKey,
+  ControlSender,
   Event,
   EventBody,
   NextInfo,
@@ -263,9 +265,23 @@ async function run(flags: DaemonFlags): Promise<number> {
   // One poll (§6) and one backoff attempt (§7.1)
   // -------------------------------------------------------------------------
 
+  /**
+   * The `ControlSender` every module gets (§8.2). A command the device
+   * acknowledged changes the device's controls, so the known state is kept in
+   * step: otherwise the follow-up pass of a mode change (§8.5), the pause pair
+   * (§8.4) or any later pass in the same reading's lifetime would compare a
+   * wanted control with the controls from before the previous pass and send
+   * nothing. A failure is not recorded, so the next pass sends it again.
+   */
+  const controlSender: ControlSender = async (state, op, on) => {
+    const sent = await sendControl(state, op, on);
+    if (sent) noteControlSent(state, op, on);
+    return sent;
+  };
+
   /** §8.5: the guarded "policy pass at once" the other modules call. */
   const runPolicy: RunPolicy = async () => {
-    if (canRunPolicy(core)) await policyPass(core, sendControl);
+    if (canRunPolicy(core)) await policyPass(core, controlSender);
   };
 
   /** §6: read, rate update, policy pass, schedule check — event order included. */
@@ -279,7 +295,7 @@ async function run(flags: DaemonFlags): Promise<number> {
     // there (no rate update, no policy pass, no schedule check).
     if (!result.ok && core.failures >= 3 && core.error === null) {
       enterDeviceError(core, result.reason);
-      await sendFailSafe(core, sendControl);
+      await sendFailSafe(core, controlSender);
       return;
     }
 
@@ -291,7 +307,7 @@ async function run(flags: DaemonFlags): Promise<number> {
     }
 
     // On a bad read the pass still runs on the earlier good reading (§6).
-    await policyPass(core, sendControl);
+    await policyPass(core, controlSender);
     await scheduleCheck(core, runPolicy);
   }
 
@@ -305,7 +321,7 @@ async function run(flags: DaemonFlags): Promise<number> {
       return;
     }
 
-    await sendFailSafe(core, sendControl);
+    await sendFailSafe(core, controlSender);
 
     const result = await readDevice(core);
     noteReadAttempt(core, result);
@@ -314,7 +330,7 @@ async function run(flags: DaemonFlags): Promise<number> {
       // §7.1 recovery: device-ok, failures = 0, leave the phase, policy pass.
       exitDeviceError(core);
       core.reading = result.reading;
-      await policyPass(core, sendControl);
+      await policyPass(core, controlSender);
     } else {
       noteAttemptFailed(core);
     }
@@ -718,12 +734,12 @@ async function run(flags: DaemonFlags): Promise<number> {
     // poll that is still running.
     await serialize(async () => {
       try {
-        await sendControl(core, "charge", true);
+        await controlSender(core, "charge", true);
       } catch {
         // best effort
       }
       try {
-        await sendControl(core, "adapter", true);
+        await controlSender(core, "adapter", true);
       } catch {
         // best effort
       }

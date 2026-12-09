@@ -329,10 +329,12 @@ function startFaultDevice(options = {}) {
     adapter: options.adapter ?? true,
     tempC: 30,
   };
-  /** Control ops received, in arrival order: {op, on}. */
+  /** Control ops received, in arrival order: {op, on} (+ `ok` when it failed). */
   const commands = [];
   let reads = 0;
   let ignoreReads = false;
+  /** How many of the next control commands to answer with `{ok: false}`. */
+  let failControls = 0;
   const connections = new Set();
 
   const server = net.createServer((socket) => {
@@ -386,6 +388,13 @@ function startFaultDevice(options = {}) {
     }
     if (request.op === "charge" || request.op === "adapter") {
       const on = request.on === true;
+      if (failControls > 0) {
+        // The fault: the command is refused and the device keeps its control.
+        failControls -= 1;
+        commands.push({ op: request.op, on, ok: false });
+        socket.write(`${JSON.stringify({ id, ok: false })}\n`);
+        return;
+      }
       if (request.op === "charge") state.charging = on;
       else state.adapter = on;
       commands.push({ op: request.op, on });
@@ -407,6 +416,9 @@ function startFaultDevice(options = {}) {
         },
         setIgnoreReads(value) {
           ignoreReads = value;
+        },
+        failNextControls(count) {
+          failControls = count;
         },
         async close() {
           for (const socket of connections) socket.destroy();
@@ -525,9 +537,9 @@ test("daemon: the §8.6 hold bands send one command set per band change", { time
 
 test("daemon: a top-up starts at startAt and ends at leaveAt in the §11.5 order", { timeout: 30000 }, async (t) => {
   const { dir, track } = await fixture(t);
-  const device = await startFakeDevice(dir, ["--level", "70"]);
-  track(() => stopProcess(device.proc, 1000));
-  const daemon = await startDaemon({ dir, deviceSocket: device.socket });
+  const device = await startFaultDevice({ socketPath: path.join(dir, "dev.sock"), level: 70 });
+  track(() => device.close());
+  const daemon = await startDaemon({ dir, deviceSocket: device.socketPath });
   track(() => stopProcess(daemon.proc, 1000));
   track(() => daemon.client.close());
   const client = daemon.client;
@@ -544,9 +556,13 @@ test("daemon: a top-up starts at startAt and ends at leaveAt in the §11.5 order
   const startAt = leaveAt - 20 * 60000;
   assert.deepEqual(schedule.next, { leaveAt, startAt, target: 90 });
 
-  // Level 70 > target + 2: the first poll sails.
+  // Level 70 > target + 2: the first poll sails and turns both controls off.
   let status = await request("status", {});
   assert.equal(status.phase, "sailing");
+  assert.deepEqual(device.commands, [
+    { op: "charge", on: false },
+    { op: "adapter", on: false },
+  ]);
 
   // Land 2 s before startAt, then advance onto it: the poll's schedule check
   // starts the top-up.
@@ -559,6 +575,13 @@ test("daemon: a top-up starts at startAt and ends at leaveAt in the §11.5 order
   status = await request("status", {});
   assert.equal(status.mode, "topup", `mode after startAt: ${JSON.stringify(status)}`);
   assert.equal(status.phase, "charging", `phase after startAt: ${JSON.stringify(status)}`);
+
+  // §10.5: the top-up's follow-up pass sends the pair before the reply, even
+  // though the last reading still showed the controls off.
+  assert.deepEqual(device.commands.slice(2), [
+    { op: "charge", on: true },
+    { op: "adapter", on: true },
+  ]);
 
   let events = await readEvents(daemon.stateDir);
   let tail = events.slice(-3);
@@ -581,6 +604,12 @@ test("daemon: a top-up starts at startAt and ends at leaveAt in the §11.5 order
 
   status = await request("status", {});
   assert.equal(status.mode, "hold", `mode after leaveAt: ${JSON.stringify(status)}`);
+
+  // The restored `hold` at level 70 sails again, before the reply.
+  assert.deepEqual(device.commands.slice(4), [
+    { op: "charge", on: false },
+    { op: "adapter", on: false },
+  ]);
 
   events = await readEvents(daemon.stateDir);
   tail = events.slice(-3);
@@ -802,6 +831,174 @@ test("daemon: pause hands off once and resume takes the controls back", { timeou
     ["paused", "holding"],
     ["holding", "paused"],
   ]);
+});
+
+test("daemon: mode full sends its commands before the reply", { timeout: 30000 }, async (t) => {
+  const { dir, track } = await fixture(t);
+  // Level 95 > target + 2: the first poll sails and turns both controls off.
+  const device = await startFaultDevice({ socketPath: path.join(dir, "dev.sock"), level: 95 });
+  track(() => device.close());
+  const daemon = await startDaemon({ dir, deviceSocket: device.socketPath });
+  track(() => stopProcess(daemon.proc, 1000));
+  track(() => daemon.client.close());
+  const client = daemon.client;
+
+  const request = async (cmd, args) => {
+    const reply = await client.request({ id: 1, cmd, args });
+    assert.equal(reply.ok, true, `${cmd} failed: ${JSON.stringify(reply)}`);
+    return reply.result;
+  };
+
+  assert.equal((await request("status", {})).phase, "sailing");
+  assert.deepEqual(device.commands, [
+    { op: "charge", on: false },
+    { op: "adapter", on: false },
+  ]);
+
+  // §8.5: the follow-up pass runs before the reply and sends what `full` wants.
+  // No clock.advance here, so no new reading can explain the commands: they must
+  // come from the pass itself.
+  const before = device.commands.length;
+  assert.deepEqual(await request("mode", { mode: "full" }), { mode: "full", target: 60 });
+  assert.deepEqual(device.commands.slice(before), [
+    { op: "charge", on: true },
+    { op: "adapter", on: true },
+  ]);
+  assert.deepEqual(
+    { charging: device.state.charging, adapter: device.state.adapter },
+    { charging: true, adapter: true },
+    "the device has the controls when the reply arrives",
+  );
+  assert.equal((await request("status", {})).phase, "charging");
+});
+
+test("daemon: the target-only mode hold sends the new band's commands before the reply", { timeout: 30000 }, async (t) => {
+  const { dir, track } = await fixture(t);
+  // Level 64 > target + 2 (60 + 2): the first poll sails.
+  const device = await startFaultDevice({ socketPath: path.join(dir, "dev.sock"), level: 64 });
+  track(() => device.close());
+  const daemon = await startDaemon({ dir, deviceSocket: device.socketPath });
+  track(() => stopProcess(daemon.proc, 1000));
+  track(() => daemon.client.close());
+  const client = daemon.client;
+
+  const request = async (cmd, args) => {
+    const reply = await client.request({ id: 1, cmd, args });
+    assert.equal(reply.ok, true, `${cmd} failed: ${JSON.stringify(reply)}`);
+    return reply.result;
+  };
+
+  assert.equal((await request("status", {})).phase, "sailing");
+  assert.deepEqual(device.commands, [
+    { op: "charge", on: false },
+    { op: "adapter", on: false },
+  ]);
+
+  // A target-only change keeps the mode, so no `mode` event; but the follow-up
+  // pass applies the new band before the reply: 64 <= 70 - 5 charges.
+  const before = device.commands.length;
+  assert.deepEqual(await request("mode", { mode: "hold", target: 70 }), { mode: "hold", target: 70 });
+  assert.deepEqual(device.commands.slice(before), [
+    { op: "charge", on: true },
+    { op: "adapter", on: true },
+  ]);
+  assert.equal((await request("status", {})).phase, "charging");
+
+  const state = await readJsonFile(path.join(daemon.stateDir, "state.json"));
+  assert.equal(state.target, 70, `state.json target after the change: ${JSON.stringify(state)}`);
+  const modes = (await readEvents(daemon.stateDir)).filter((event) => event.type === "mode");
+  assert.deepEqual(modes, [], "a target-only change logs no mode event");
+});
+
+test("daemon: entering pause sends the pair before the reply, once per entry", { timeout: 30000 }, async (t) => {
+  const { dir, track } = await fixture(t);
+  // The controls start on, so holding turns the charge control off first: the
+  // reading then still shows it on, which is what used to swallow the pair.
+  const device = await startFaultDevice({ socketPath: path.join(dir, "dev.sock"), level: 60 });
+  track(() => device.close());
+  const daemon = await startDaemon({ dir, deviceSocket: device.socketPath });
+  track(() => stopProcess(daemon.proc, 1000));
+  track(() => daemon.client.close());
+  const client = daemon.client;
+
+  const request = async (cmd, args) => {
+    const reply = await client.request({ id: 1, cmd, args });
+    assert.equal(reply.ok, true, `${cmd} failed: ${JSON.stringify(reply)}`);
+    return reply.result;
+  };
+
+  // Holding at 60 sends charge off (the adapter is already on).
+  assert.equal((await request("status", {})).phase, "holding");
+  assert.deepEqual(device.commands, [{ op: "charge", on: false }]);
+
+  // §8.4: entering pause sends the pair it needs, before the reply.
+  let before = device.commands.length;
+  assert.deepEqual(await request("mode", { mode: "pause" }), { mode: "pause", target: 60 });
+  assert.deepEqual(device.commands.slice(before), [{ op: "charge", on: true }]);
+  assert.equal((await request("status", {})).phase, "paused");
+
+  // Once only: a poll while the phase stays paused sends nothing again.
+  await request("clock.advance", { ms: 2000 });
+  assert.equal(device.commands.length, before + 1, "the pause pair is not re-sent");
+
+  // Entering pause from sailing sends both, because both are off by then.
+  await request("mode", { mode: "hold" }); // resume: holding turns charge off
+  device.state.level = 95;
+  await request("clock.advance", { ms: 2000 }); // level 95 sails: adapter off
+  assert.equal((await request("status", {})).phase, "sailing");
+  before = device.commands.length;
+  await request("mode", { mode: "pause" });
+  assert.deepEqual(device.commands.slice(before), [
+    { op: "charge", on: true },
+    { op: "adapter", on: true },
+  ]);
+  assert.equal((await request("status", {})).phase, "paused");
+  await request("clock.advance", { ms: 2000 });
+  assert.equal(device.commands.length, before + 2, "nothing more while paused");
+
+  const phases = (await readEvents(daemon.stateDir))
+    .filter((event) => event.type === "phase")
+    .map((event) => [event.phase, event.prev]);
+  assert.deepEqual(phases, [
+    ["holding", "starting"],
+    ["paused", "holding"],
+    ["holding", "paused"],
+    ["sailing", "holding"],
+    ["paused", "sailing"],
+  ]);
+});
+
+test("daemon: a refused control command is not recorded and is retried", { timeout: 30000 }, async (t) => {
+  const { dir, track } = await fixture(t);
+  const device = await startFaultDevice({ socketPath: path.join(dir, "dev.sock"), level: 95 });
+  track(() => device.close());
+  // The first control command of the run is refused by the device (§8.2: a
+  // failure is not reflected in the reading, so a later pass sends it again).
+  device.failNextControls(1);
+  const daemon = await startDaemon({ dir, deviceSocket: device.socketPath });
+  track(() => stopProcess(daemon.proc, 1000));
+  track(() => daemon.client.close());
+  const client = daemon.client;
+
+  const request = async (cmd, args) => {
+    const reply = await client.request({ id: 1, cmd, args });
+    assert.equal(reply.ok, true, `${cmd} failed: ${JSON.stringify(reply)}`);
+    return reply.result;
+  };
+
+  // The sail wants charge off then adapter off; the charge command fails, the
+  // adapter one still goes out.
+  assert.equal((await request("status", {})).phase, "sailing");
+  assert.deepEqual(device.commands, [
+    { op: "charge", on: false, ok: false },
+    { op: "adapter", on: false },
+  ]);
+  assert.equal(device.state.charging, true, "the refused command changed nothing");
+
+  // The next poll sees the device still charging and sends the command again.
+  await request("clock.advance", { ms: 2000 });
+  assert.deepEqual(device.commands.slice(2), [{ op: "charge", on: false }]);
+  assert.equal(device.state.charging, false);
 });
 
 test("daemon: SIGTERM hands the controls back and exits 0 within 2 s", { timeout: 30000 }, async (t) => {

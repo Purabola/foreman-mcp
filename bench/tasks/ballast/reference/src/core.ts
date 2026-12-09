@@ -8,8 +8,9 @@
  */
 
 import type {
-  Core,
   Config,
+  ControlOp,
+  Core,
   EventBody,
   Phase,
   ReadResult,
@@ -168,6 +169,30 @@ export function noteReadAttempt(core: Core, result: ReadResult): void {
     core.failures += 1;
     core.deviceOk = false;
   }
+}
+
+/**
+ * Records a control command the device acknowledged (§8.2): the latest good
+ * reading's `charging` / `adapter` now describe the device's real state, so the
+ * next policy pass compares what a phase wants against what the device has —
+ * even when no new reading has arrived in between.
+ *
+ * §8.2 compares a wanted control with "charging and adapter of the latest good
+ * reading". A pass that sends commands makes that reading out of date the moment
+ * the device accepts them; without this the follow-up pass of a mode change (a
+ * client `mode`, a top-up start or end, a target-only `mode hold`) — or the pause
+ * pair of §8.4 — would compare against the controls from before the previous
+ * pass and send nothing. A command that fails is not recorded, so the next pass
+ * that wants it sends it again.
+ *
+ * Only these two fields are touched; the next good read overwrites them with
+ * what the device reports.
+ */
+export function noteControlSent(core: Core, op: ControlOp, on: boolean): void {
+  const reading = core.reading;
+  if (reading === null) return;
+  if (op === "charge") reading.charging = on;
+  else reading.adapter = on;
 }
 
 // ---------------------------------------------------------------------------
