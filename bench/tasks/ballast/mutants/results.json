@@ -1,11 +1,11 @@
 {
   "reference": {
-    "passed": 88,
+    "passed": 90,
     "failed": 0,
     "skipped": 0,
-    "total": 88,
+    "total": 90,
     "passRate": 1,
-    "durationMs": 19813
+    "durationMs": 19731
   },
   "mutants": [
     {
@@ -31,22 +31,27 @@
         }
       ],
       "error": null,
-      "durationMs": 20530
+      "durationMs": 22483
     },
     {
       "name": "non-atomic-write",
       "patch": "02-non-atomic-write.patch",
       "caught": true,
-      "failingCount": 1,
+      "failingCount": 2,
       "failing": [
         {
           "title": "persistence: config.json and state.json survive a kill -9 in the middle of a write burst",
           "group": "persistence",
-          "error": "/tmp/bl-lWjK3U/state/config.json is not valid JSON: Unexpected end of JSON input: [ERR_TEST_FAILURE]"
+          "error": "/tmp/bl-Z6rsoM/state/config.json is not valid JSON: Unexpected end of JSON input: [ERR_TEST_FAILURE]"
+        },
+        {
+          "title": "persistence: config.json and state.json are replaced by rename on every write",
+          "group": "persistence",
+          "error": "config.set topupTarget 85: /tmp/bl-yinOj2/state/config.json kept the inode 13172347, so it was written in place: [ERR_TEST_FAILURE]"
         }
       ],
       "error": null,
-      "durationMs": 20002
+      "durationMs": 22835
     },
     {
       "name": "dst-as-utc",
@@ -136,7 +141,7 @@
         }
       ],
       "error": null,
-      "durationMs": 23152
+      "durationMs": 25349
     },
     {
       "name": "no-stale-check",
@@ -151,7 +156,7 @@
         }
       ],
       "error": null,
-      "durationMs": 22495
+      "durationMs": 22059
     },
     {
       "name": "pipeline-out-of-order",
@@ -160,16 +165,16 @@
       "failingCount": 1,
       "failing": [
         {
-          "title": "protocol: ten requests pipelined in one write get their replies in request order",
+          "title": "protocol: a slow clock.advance pipelined with cheap commands is answered first",
           "group": "protocol",
-          "error": "replies come back in request order"
+          "error": "replies come back in request order even when the first command is the slow one"
         }
       ],
       "error": null,
-      "durationMs": 22446
+      "durationMs": 21563
     }
   ],
   "ok": true,
   "reason": null,
-  "durationMs": 131108
+  "durationMs": 136494
 }

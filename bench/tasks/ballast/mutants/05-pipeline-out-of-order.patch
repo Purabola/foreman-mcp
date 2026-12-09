@@ -1,8 +1,8 @@
 diff --git a/src/server.ts b/src/server.ts
-index 9fda1c8..9adbcf8 100644
+index 9fda1c8..8371843 100644
 --- a/src/server.ts
 +++ b/src/server.ts
-@@ -167,15 +167,20 @@ class ClientServerImpl implements ClientServer {
+@@ -167,7 +167,7 @@ class ClientServerImpl implements ClientServer {
      const context: CommandContext = {
        subscribe: () => connection.markSubscribed(),
      };
@@ -10,13 +10,8 @@ index 9fda1c8..9adbcf8 100644
 +    (async () => {
        try {
          const outcome = await handler(request, context);
-+        // A deliberately slow cheap command: the completion order no longer
-+        // matches the request order (the mutant under test).
-+        if (request.cmd === "config.get") {
-+          await new Promise<void>((resolve) => setTimeout(resolve, 5));
-+        }
          connection.sendOutcome(request.id, outcome);
-       } catch {
+@@ -175,7 +175,7 @@ class ClientServerImpl implements ClientServer {
          // A handler must never take the daemon down; report a failed command.
          connection.failSafely(request.id);
        }
