@@ -5,7 +5,8 @@
 //   node bench/collect.mjs [--root <dir>] [--run <runId>] [--prices <file>]
 //
 // Without --run it collects every run under <root>/runs that has raw/run.json
-// and is not a dry run. All the arithmetic lives in lib/metrics.mjs; this file
+// and is a real benchmark run: a dry run or a smoke (launch-check) run is
+// skipped, and both are only collected when named with --run. All the arithmetic lives in lib/metrics.mjs; this file
 // only reads files, reports missing pieces as nulls plus a flag, and writes
 // runs/<id>/metrics.json.
 import fs from "node:fs";
@@ -143,7 +144,7 @@ function main() {
       if (args.run) throw new Error(`no readable raw/run.json for run ${id}`);
       continue;
     }
-    if (run.dryRun === true && !args.run) continue;
+    if ((run.dryRun === true || run.smoke === true) && !args.run) continue;
     const metrics = readRun(runDir, prices);
     if (!metrics) continue;
     process.stdout.write(summary(metrics) + "\n");

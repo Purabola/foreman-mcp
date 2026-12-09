@@ -703,6 +703,9 @@ export function buildMetrics({ run, streamText = "", limitsBefore = null, limits
     arm,
     stretch: run.stretch === true,
     pilot: run.pilot === true,
+    // Carried so report/data.mjs can exclude launch checks and dry runs.
+    smoke: run.smoke === true,
+    dryRun: run.dryRun === true,
     wall: {
       ms: wallMs,
       toFirstSmokePassMs,
