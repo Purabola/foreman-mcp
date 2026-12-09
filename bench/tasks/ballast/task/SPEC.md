@@ -249,7 +249,13 @@ A phase change is logged as `phase {phase, prev}` and pushed to subscribers.
 | `starting` | nothing |
 | `device-error` | the fail-safe of §7 |
 
-Send a command only when it would change the device's state: compare with `charging` and `adapter` of the latest good reading and send only the ones that differ, **charge first, then adapter**, each waiting for its reply. Commands are never combined into one line. A command that fails is simply not reflected in the reading, so the next pass that wants it sends it again; nothing crashes.
+**Known control state.** The daemon keeps what it knows the device's two controls to be. The known state is the `charging` and `adapter` of the latest good reading, updated by every control command the device acknowledges (`ok: true`), and replaced by the next good reading.
+
+Send a command only when the wanted value differs from the known state, **charge first, then adapter**, each waiting for its reply before the next. Commands are never combined into one line. A command that fails or times out leaves the known state unchanged, so the next pass that wants it sends it again. Two passes in a row that want different values both reach the device even when no reading came in between, and nothing crashes.
+
+The fail-safe commands of §7 and the shutdown hand-back of §4.1 are always sent, even when the known state already matches; each one still updates the known state when the device acknowledges it.
+
+Example: the latest good reading reports `charging: true`, `adapter: true` and level 70; the pass sails (70 > 60 + 2), so the daemon sends `charge off` and then `adapter off`. The device acknowledges both, so the known state is now charge off, adapter off. Before the next reading arrives, a client sends `mode full`; the follow-up policy pass (§8.5) wants charge on and adapter on, both differ from the known state, so both commands are sent, and acknowledged, before the reply.
 
 ### 8.3 The policy pass
 
@@ -268,7 +274,7 @@ Run these checks in order and stop at the first that applies.
 
 ### 8.4 Pause
 
-Entering the pause phase sends charge on and adapter on once. After that the daemon sends **no commands at all** while the phase stays `paused`, even if the device changes its controls. A failed pause command is not retried. When the phase leaves `paused` and later comes back, the commands are sent again.
+Entering the pause phase sends charge on and adapter on once, each only if it differs from the known state (§8.2). After that the daemon sends **no commands at all** while the phase stays `paused`, even if the device changes its controls. A failed pause command is not retried. When the phase leaves `paused` and later comes back, the commands are sent again.
 
 ### 8.5 Mode changes
 
