@@ -7,6 +7,14 @@
 
 import type { Core, Reading } from "./types.js";
 
+import { writeState } from "./persist.js";
+
+/** §9: samples are folded in with this weight on the newest one. */
+const ALPHA = 0.2;
+
+/** §9: `ewma` is used only from the third update on. */
+const UPDATES_BEFORE_USE = 3;
+
 /**
  * §9 poll step, run before the policy pass: when the phase of the previous pass
  * is `charging`, the device is plugged and `level` is higher than in the latest
@@ -16,7 +24,24 @@ import type { Core, Reading } from "./types.js";
  * and move the mark to `(now, level)`. Writes `state.json` when it sampled.
  */
 export function updateRate(core: Core, reading: Reading): void {
-  throw new Error("not implemented");
+  if (core.phase !== "charging") return;
+  if (!reading.plugged) return;
+  const { markTime, markLevel } = core.rate;
+  if (markTime === null || markLevel === null) return;
+  const previous = core.reading;
+  if (previous === null || reading.level <= previous.level) return;
+  const minutes = (core.now - markTime) / 60000;
+  // A sample needs elapsed clock time; a zero or negative span is not a rate.
+  if (!(minutes > 0)) return;
+  const sample = (reading.level - markLevel) / minutes;
+  core.rate.ewma =
+    core.rate.updates === 0
+      ? sample
+      : ALPHA * sample + (1 - ALPHA) * (core.rate.ewma ?? 0);
+  core.rate.updates += 1;
+  core.rate.markTime = core.now;
+  core.rate.markLevel = reading.level;
+  writeState(core);
 }
 
 /**
@@ -24,5 +49,8 @@ export function updateRate(core: Core, reading: Reading): void {
  * `config.defaultRatePctPerMin`.
  */
 export function ratePctPerMin(core: Core): number {
-  throw new Error("not implemented");
+  if (core.rate.updates >= UPDATES_BEFORE_USE && core.rate.ewma !== null) {
+    return core.rate.ewma;
+  }
+  return core.config.defaultRatePctPerMin;
 }
