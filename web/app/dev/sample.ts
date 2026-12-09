@@ -10,6 +10,7 @@ import type {
   ActionKind,
   Actor,
   Builder,
+  BuilderLive,
   Plan,
   PermissionRequest,
   Project,
@@ -489,7 +490,104 @@ export const sampleActions: Action[] = [
     kind: "reply",
     title: "Slug rule applied; plan bar shows 3/7.",
   }),
+  // Opus: a run of thoughts with nothing visible between them, then a reply
+  // with the markdown a real one carries (heading, list, table, code, link).
+  act({
+    id: "a-046",
+    at: at(49, 4),
+    actor: "opus",
+    kind: "thinking",
+    title: "thinking",
+    durationMs: 1_000,
+  }),
+  act({
+    id: "a-047",
+    at: at(49, 8),
+    actor: "opus",
+    kind: "thinking",
+    title: "thinking",
+    durationMs: 7_000,
+  }),
+  act({
+    id: "a-048",
+    at: at(49, 10),
+    actor: "opus",
+    kind: "thinking",
+    title: "thinking",
+    durationMs: 8_000,
+  }),
+  act({
+    id: "a-049",
+    at: at(49, 20),
+    actor: "opus",
+    target: "you",
+    kind: "message",
+    title: "tm2 is merged. Here is what changed.",
+    output: [
+      "## What is on the branch",
+      "",
+      "`feat/dashboard` now holds the pane and its tests:",
+      "",
+      "- **task/**: the seven builder specs",
+      "- **code/**: the builders grid and the cards",
+      "  - the grid sizes itself by count",
+      "  - a card never grows with its content",
+      "- the fixtures, copied from the recorded run",
+      "",
+      "| file | lines | state |",
+      "| --- | ---: | --- |",
+      "| markdown.tsx | 340 | merged |",
+      "| grid.ts | 63 | merged |",
+      "| builders.css | 620 | changed |",
+      "",
+      "```sh",
+      "cd web && npx tsc --noEmit && npx vitest run",
+      "```",
+      "",
+      "> The full tool output stays on the builder detail page, not in the card.",
+      "",
+      "See the [web conventions](../docs/web-conventions.md) before you touch the CSS.",
+      "",
+      "---",
+      "",
+      "Next: the usage pane reads the Go windows.",
+    ].join("\n"),
+  }),
+  act({
+    id: "a-050",
+    at: at(49, 30),
+    actor: "opus",
+    kind: "review",
+    title: "review tm4",
+    output: "TaskDetail for tm4: 143 rows.",
+  }),
 ];
+
+/** A tool result long enough to prove a card clips it instead of growing. */
+const sampleLongOutput: string = [
+  "> web@0.1.0 test",
+  "> vitest run",
+  ...Array.from(
+    { length: 24 },
+    (_, index) =>
+      ` ✓ app/panes/builders/grid.test.tsx (12 tests) ${120 + index}ms  one very long line that must never widen a builder card, whatever the window does`,
+  ),
+  "Test Files  23 passed (23)",
+  "Tests  185 passed (185)",
+].join("\n");
+
+sampleActions.push(
+  act({
+    id: "a-051",
+    at: at(48, 40),
+    actor: "builder:tm1",
+    task: "tm1",
+    kind: "command",
+    title: "npx vitest run",
+    output: sampleLongOutput,
+    durationMs: 31_400,
+  }),
+);
 
 function pick(id: string): Action {
   const found = sampleActions.find((action) => action.id === id);
@@ -565,7 +663,7 @@ export const samplePlans: Plan[] = [
   },
 ];
 
-export const sampleBuilders: Builder[] = [
+const P1_BUILDERS: Builder[] = [
   {
     id: "tm1",
     project: P1,
@@ -591,7 +689,7 @@ export const sampleBuilders: Builder[] = [
     tokens: tokens(210_400, 34_800, 9_200, 1_180_000, 96_000),
     costUsd: 0.0412,
     speed: { avgTokPerSec: 52.4, recentTokPerSec: 61.8 },
-    recent: [pick("a-010"), pick("a-012"), pick("a-041")],
+    recent: [pick("a-010"), pick("a-051"), pick("a-041")],
     live: { phase: "tool", tool: "shell", title: "npm test", since: LIVE_T0 - 12_000 },
     context: {
       used: 402_600,
@@ -691,32 +789,100 @@ export const sampleBuilders: Builder[] = [
     live: null,
     artifacts: ["/Users/purabola/code/foreman-mcp/.foreman/wt/tm4/report.md"],
   },
-  {
-    id: "tm5",
-    project: P2,
-    title: "RSS parser: handle malformed feed",
-    mode: "scout",
-    state: "failed",
-    stalled: false,
-    planStep: "s2",
-    dependsOn: [],
-    files: ["src/feed/parse.ts"],
-    branch: "foreman/tm5",
-    worktree: "/Users/purabola/code/blog-engine/.foreman/wt/tm5",
-    createdAt: at(-40),
-    startedAt: at(-39),
-    endedAt: at(39, 10),
-    lastActivityAt: at(39, 10),
-    tokens: tokens(64_200, 8_300, 2_100, 240_000, 18_000),
-    costUsd: 0.0091,
-    speed: { avgTokPerSec: 39.2, recentTokPerSec: null },
-    recent: [pick("a-029"), pick("a-031"), pick("a-033")],
-    summary: "Parser still crashes on an empty <item>.",
-    risks: "Stopped before the empty-item fix landed.",
-    live: null,
-    artifacts: [],
-  },
 ];
+
+const tm5Builder: Builder = {
+  id: "tm5",
+  project: P2,
+  title: "RSS parser: handle malformed feed",
+  mode: "scout",
+  state: "failed",
+  stalled: false,
+  planStep: "s2",
+  dependsOn: [],
+  files: ["src/feed/parse.ts"],
+  branch: "foreman/tm5",
+  worktree: "/Users/purabola/code/blog-engine/.foreman/wt/tm5",
+  createdAt: at(-40),
+  startedAt: at(-39),
+  endedAt: at(39, 10),
+  lastActivityAt: at(39, 10),
+  tokens: tokens(64_200, 8_300, 2_100, 240_000, 18_000),
+  costUsd: 0.0091,
+  speed: { avgTokPerSec: 39.2, recentTokPerSec: null },
+  recent: [pick("a-029"), pick("a-031"), pick("a-033")],
+  summary: "Parser still crashes on an empty <item>.",
+  risks: "Stopped before the empty-item fix landed.",
+  live: null,
+  artifacts: [],
+};
+
+/** The default sample keeps the four hand-written builders of project 1. */
+const SAMPLE_BUILDERS = P1_BUILDERS.length;
+
+/**
+ * The builders in the sample. `?sample&builders=N` shows N of them, so the
+ * grid can be seen with 1, 2, 4, 7 or 10 cards without a server.
+ */
+export const sampleBuilders: Builder[] = buildSampleBuilders();
+
+function buildSampleBuilders(): Builder[] {
+  return [...buildersFor(builderCountFromUrl(SAMPLE_BUILDERS)), tm5Builder];
+}
+
+function builderCountFromUrl(defaultCount: number): number {
+  if (typeof window === "undefined") return defaultCount;
+  const raw = new URLSearchParams(window.location.search).get("builders");
+  if (raw === null) return defaultCount;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 40 ? parsed : defaultCount;
+}
+
+function buildersFor(count: number): Builder[] {
+  const own = P1_BUILDERS.slice(0, Math.min(count, P1_BUILDERS.length));
+  const extras: Builder[] = [];
+  for (let index = P1_BUILDERS.length + 1; index <= count; index += 1) {
+    const base = P1_BUILDERS[(index - 1) % P1_BUILDERS.length];
+    if (base !== undefined) extras.push(builderVariant(base, index));
+  }
+  return [...own, ...extras];
+}
+
+/** A copy of one sample builder with its own id, state and live line. */
+function builderVariant(base: Builder, index: number): Builder {
+  const id = `tm${index}`;
+  const live: BuilderLive | null =
+    base.state === "running"
+      ? index % 2 === 0
+        ? {
+            phase: "writing",
+            tool: "foreman.delegate_batch",
+            bytes: (index * 7 + 11) * 1024,
+            since: LIVE_T0 - index * 9000,
+          }
+        : {
+            phase: "tool",
+            tool: "shell",
+            title: `npm test -- --run ${index}`,
+            since: LIVE_T0 - index * 7000,
+          }
+      : null;
+  return {
+    ...base,
+    id,
+    title: `${base.title.split(":")[0] ?? base.title}: variant ${index}`,
+    branch: `foreman/${id}`,
+    worktree: `/Users/purabola/code/foreman-mcp/.foreman/wt/${id}`,
+    openQuestion: undefined,
+    live,
+    recent: base.recent.map((action) => ({
+      ...action,
+      id: `${action.id}-${id}`,
+      task: id,
+      actor: `builder:${id}`,
+    })),
+  };
+}
 
 export const samplePermission: PermissionRequest = {
   id: "perm-1",
@@ -794,9 +960,9 @@ export const sampleSnapshot: Snapshot = {
     {
       project: P1,
       sessionId: "opus-session-1",
-      phase: "reviewing",
-      activity: "foreman.diff tm2",
-      since: at(43),
+      phase: "thinking",
+      activity: "foreman.delegate_batch",
+      since: LIVE_T0 - 130_000,
       model: "claude-opus-5-5",
       tokens: tokens(12_400, 1_180, 0, 86_000, 9_200),
       apiEquivCostUsd: 0.38,
@@ -809,7 +975,12 @@ export const sampleSnapshot: Snapshot = {
       processAlive: true,
       effort: "high",
       permissionMode: "auto",
-      live: { phase: "tool", tool: "foreman.diff", title: "tm2", since: LIVE_T0 - 12_000 },
+      live: {
+        phase: "writing",
+        tool: "foreman.delegate_batch",
+        bytes: 41 * 1024,
+        since: LIVE_T0 - 130_000,
+      },
       context: {
         used: 96_400,
         limit: 1_000_000,

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { Action, Builder, PermissionRequest, Plan, Question } from "../../shared/types.ts";
 import { PlanBar } from "./PlanBar.tsx";
-import { BuilderCard } from "./BuilderCard.tsx";
+import { BuilderCard, isAtBottom } from "./BuilderCard.tsx";
 import { QuestionCard } from "./QuestionCard.tsx";
 import { PermissionCard } from "./PermissionCard.tsx";
 
@@ -151,9 +151,56 @@ describe("BuilderCard", () => {
     expect(ctx.className).toContain("is-warn");
   });
 
+  it("follows new lines only while the activity list sits at its bottom", () => {
+    const box = { scrollHeight: 400, clientHeight: 100 };
+    expect(isAtBottom({ ...box, scrollTop: 300 })).toBe(true);
+    expect(isAtBottom({ ...box, scrollTop: 295 })).toBe(true);
+    // The reader scrolled up: following stops.
+    expect(isAtBottom({ ...box, scrollTop: 120 })).toBe(false);
+    // Back at the bottom: following resumes.
+    expect(isAtBottom({ ...box, scrollTop: 300 })).toBe(true);
+    // Nothing to scroll counts as the bottom.
+    expect(isAtBottom({ scrollHeight: 80, scrollTop: 0, clientHeight: 100 })).toBe(true);
+  });
+
   it("leaves the footer without a context figure when nothing is measured", () => {
     render(<BuilderCard builder={makeBuilder()} onOpen={() => {}} />);
     expect(screen.queryByText(/^ctx /)).toBeNull();
+  });
+
+  it("clips a long tool output to a few lines instead of growing the card", () => {
+    const huge = Array.from({ length: 50 }, (_, index) => `line ${index} ${"x".repeat(400)}`).join(
+      "\n",
+    );
+    const { container } = render(
+      <BuilderCard
+        builder={makeBuilder({ recent: [makeAction("a-huge", "npm test"), { ...makeAction("a-2", "npx vitest run"), output: huge }] })}
+        height={346}
+        onOpen={() => {}}
+      />,
+    );
+
+    const output = container.querySelector(".action-output-text");
+    const text = output?.textContent ?? "";
+    expect(text.split("\n").length).toBeLessThanOrEqual(3);
+    expect(text.endsWith("…")).toBe(true);
+    expect(container.querySelector<HTMLElement>(".builder-card")?.style.height).toBe("346px");
+  });
+
+  it("shows a single output line in a compact cell", () => {
+    const huge = Array.from({ length: 50 }, (_, index) => `line ${index}`).join("\n");
+    const { container } = render(
+      <BuilderCard
+        builder={makeBuilder({ recent: [{ ...makeAction("a-2", "npm test"), output: huge }] })}
+        height={150}
+        onOpen={() => {}}
+      />,
+    );
+
+    const card = container.querySelector(".builder-card");
+    expect(card?.className).toContain("is-compact");
+    // Too short for a whole row: the list is hidden by the tight class.
+    expect(card?.className).toContain("is-tight");
   });
 });
 

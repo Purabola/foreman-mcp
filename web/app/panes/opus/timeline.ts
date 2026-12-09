@@ -6,6 +6,7 @@ export type TimelineBlock =
   | { kind: "you"; action: Action }
   | { kind: "opus"; action: Action }
   | { kind: "thought"; action: Action }
+  | { kind: "thoughts"; actions: Action[] }
   | { kind: "tools"; actions: Action[] };
 
 const RUNNING_PHASES: ReadonlySet<OpusPhase> = new Set([
@@ -60,7 +61,19 @@ export function groupTimeline(actions: Action[]): TimelineBlock[] {
   for (const action of actions) {
     // A finished thought stands on its own: inside a collapsed tool group the
     // reasoning would stay invisible, which is the complaint this fixes.
+    // Consecutive thoughts, with nothing visible between them, fold into one
+    // row that expands to the individual rows: a long run of "Thought for 1s"
+    // would otherwise bury the message around it.
     if (action.kind === "thinking") {
+      const previous = blocks[blocks.length - 1];
+      if (previous !== undefined && previous.kind === "thought") {
+        blocks[blocks.length - 1] = { kind: "thoughts", actions: [previous.action, action] };
+        continue;
+      }
+      if (previous !== undefined && previous.kind === "thoughts") {
+        blocks[blocks.length - 1] = { kind: "thoughts", actions: [...previous.actions, action] };
+        continue;
+      }
       blocks.push({ kind: "thought", action });
       continue;
     }

@@ -56,6 +56,40 @@ describe("groupTimeline", () => {
     const thought = blocks[1];
     expect(thought?.kind === "thought" ? thought.action.id : "").toBe("th");
   });
+
+  it("folds consecutive thoughts into one run that keeps their order", () => {
+    const blocks = groupTimeline([
+      action("th1", { kind: "thinking", title: "One", durationMs: 1000 }),
+      action("th2", { kind: "thinking", title: "Two", durationMs: 7000 }),
+      action("th3", { kind: "thinking", title: "Three", durationMs: 1000 }),
+    ]);
+
+    expect(blocks.map((block) => block.kind)).toEqual(["thoughts"]);
+    const run = blocks[0];
+    expect(run?.kind === "thoughts" ? run.actions.map((item) => item.id) : []).toEqual([
+      "th1",
+      "th2",
+      "th3",
+    ]);
+  });
+
+  it("keeps thoughts apart while a visible tool row or message sits between them", () => {
+    const blocks = groupTimeline([
+      action("th1", { kind: "thinking", durationMs: 1000 }),
+      action("tool", { kind: "command" }),
+      action("th2", { kind: "thinking", durationMs: 1000 }),
+      action("msg", { kind: "message", title: "Text" }),
+      action("th3", { kind: "thinking", durationMs: 1000 }),
+    ]);
+
+    expect(blocks.map((block) => block.kind)).toEqual([
+      "thought",
+      "tools",
+      "thought",
+      "opus",
+      "thought",
+    ]);
+  });
 });
 
 describe("mergeActions", () => {

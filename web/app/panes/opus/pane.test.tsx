@@ -112,6 +112,19 @@ function thoughtAction(): Action {
   };
 }
 
+function thinking(id: string, durationMs: number): Action {
+  return {
+    id: `opus:opus-session-1:${id}:0`,
+    at: Date.now() - 5000,
+    project: KEY,
+    actor: "opus",
+    kind: "thinking",
+    title: "thinking",
+    status: "ok",
+    durationMs,
+  };
+}
+
 beforeEach(() => {
   state.snapshot = snapshot(opusState());
   state.actions = { [KEY]: [thoughtAction()] };
@@ -157,5 +170,116 @@ describe("OpusPane thinking", () => {
     const select = screen.getByLabelText("Permissions") as HTMLSelectElement;
     expect(select.value).toBe("auto");
     expect(select.title).toMatch(/^Auto: Claude Code's auto mode/);
+  });
+});
+
+describe("OpusPane thoughts", () => {
+  it("folds a run of thoughts into one row that expands to the single rows", () => {
+    state.actions = { [KEY]: [thinking("m1", 1000), thinking("m2", 7000), thinking("m3", 1000)] };
+    render(<OpusPane />);
+
+    const head = screen.getByRole("button", { name: /3 thoughts · 9s/ });
+    expect(head.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("3 thoughts · 9s")).toBeTruthy();
+
+    fireEvent.click(head);
+    expect(head.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("Thought for 7s")).toBeTruthy();
+    expect(screen.getAllByText(/^Thought for \d+s$/)).toHaveLength(3);
+  });
+
+  it("keeps a single thought as its own row", () => {
+    state.actions = { [KEY]: [thinking("m1", 7000)] };
+    render(<OpusPane />);
+
+    expect(screen.queryByText(/thoughts ·/)).toBeNull();
+    expect(screen.getByText("Thought for 7s")).toBeTruthy();
+  });
+});
+
+describe("OpusPane messages", () => {
+  it("renders the whole message text from the action, as markdown", () => {
+    state.actions = {
+      [KEY]: [
+        {
+          id: "opus:opus-session-1:msg_x:1",
+          at: Date.now() - 1000,
+          project: KEY,
+          actor: "opus",
+          kind: "message",
+          // The server keeps a short label in `title` and the whole block in `output`.
+          title: "Branch feat/benchmark is created. I fixed the shot numbers",
+          output: [
+            "## What is on the branch",
+            "",
+            "- **task/**: the specs",
+            "- the code",
+            "",
+            "| file | lines |",
+            "| --- | --- |",
+            "| markdown.tsx | 340 |",
+            "",
+            "```sh",
+            "npm test",
+            "```",
+          ].join("\n"),
+          status: "ok",
+        },
+      ],
+    };
+    const { container } = render(<OpusPane />);
+
+    expect(container.querySelector(".msg-heading")?.textContent).toBe("What is on the branch");
+    expect(container.querySelectorAll("li")).toHaveLength(2);
+    expect(container.querySelector("table.msg-table")).toBeTruthy();
+    expect(container.querySelector(".msg-code")?.textContent).toBe("npm test");
+    expect(container.textContent).not.toContain("##");
+    expect(container.textContent).not.toContain("| ---");
+  });
+
+  it("still shows the first line of a message from an older session file", () => {
+    // Before the server sent the whole block in `output`, a message row carried
+    // only the text after its first line there.
+    state.actions = {
+      [KEY]: [
+        {
+          id: "opus:opus-session-1:msg_old:1",
+          at: Date.now() - 1000,
+          project: KEY,
+          actor: "opus",
+          kind: "message",
+          title: "Branch feat/benchmark is created.",
+          output: "I fixed the shot numbers and handed the work to builders.",
+          status: "ok",
+        },
+      ],
+    };
+    render(<OpusPane />);
+
+    expect(
+      screen.getByText(/Branch feat\/benchmark is created\./),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/I fixed the shot numbers and handed the work to builders\./),
+    ).toBeTruthy();
+  });
+
+  it("shows the writing live line while the tool call's input streams", () => {
+    state.snapshot = snapshot(
+      opusState({
+        phase: "thinking",
+        live: {
+          phase: "writing",
+          tool: "foreman.delegate_batch",
+          bytes: 41 * 1024,
+          since: Date.now() - 130_000,
+        },
+      }),
+    );
+    render(<OpusPane />);
+
+    expect(
+      screen.getByText(/^Writing foreman\.delegate_batch · 41 KB · \d+m \d+s$/),
+    ).toBeTruthy();
   });
 });
