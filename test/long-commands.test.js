@@ -31,11 +31,12 @@ test("a command over the limit in a running build worktree is killed and the bui
   C.setMeta(id, { state: "running", cwd: wt, session: null });
 
   const young = spawn("sleep", ["30"], { cwd: project, stdio: "ignore" }); // outside the worktree
-  const old = spawn("sleep", ["30"], { cwd: wt, stdio: "ignore" });
+  const old = spawn("sh", ["-c", "sleep 30; true"], { cwd: wt, stdio: "ignore" }); // a builder's shell command
   try {
     await sleep(2500);
     const killed = C.killLongCommands(C.allTasks(), { force: true });
-    assert.deepEqual(killed.map((k) => k.pid), [old.pid]);
+    assert.ok(killed.map((k) => k.pid).includes(old.pid), "the shell command is killed");
+    assert.ok(!killed.map((k) => k.pid).includes(young.pid));
     await sleep(200);
     assert.ok(!alive(old.pid), "the old command in the worktree is gone");
     assert.ok(alive(young.pid), "a process outside the worktree is left alone");
@@ -44,4 +45,19 @@ test("a command over the limit in a running build worktree is killed and the bui
   } finally {
     for (const p of [young, old]) { try { process.kill(p.pid, "SIGKILL"); } catch {} }
   }
+});
+
+test("only processes a shell started count as commands; MCP servers OpenCode starts do not", () => {
+  const tree = new Map([
+    [10, { ppid: 1, comm: "/Users/x/Library/Application Support/ai.opencode.desktop/cli/2.4.6-arm64/opencode-cli" }],
+    [20, { ppid: 10, comm: "/Users/x/.local/bin/filmcraft-cli" }],   // MCP server: opencode -> server
+    [30, { ppid: 10, comm: "/bin/zsh" }],                              // the shell tool
+    [31, { ppid: 30, comm: "node" }],                                  // a test run under it
+    [32, { ppid: 31, comm: "node" }],                                  // a worker of that run
+  ]);
+  assert.equal(C.startedByShell(20, tree), false);
+  assert.equal(C.startedByShell(30, tree), true);
+  assert.equal(C.startedByShell(31, tree), true);
+  assert.equal(C.startedByShell(32, tree), true);
+  assert.equal(C.startedByShell(99, tree), false, "unknown pid");
 });

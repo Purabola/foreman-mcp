@@ -517,6 +517,34 @@ function processesIn(rows, dir) {
   return out;
 }
 
+// pid -> {ppid, comm} for every process, from one ps call.
+function processTree() {
+  const tree = new Map();
+  let out = "";
+  try { out = execFileSync("ps", ["-A", "-o", "pid=,ppid=,comm="], { encoding: "utf8", timeout: 15000 }); } catch (e) { out = e.stdout || ""; }
+  for (const line of out.split("\n")) {
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
+    if (m) tree.set(Number(m[1]), { ppid: Number(m[2]), comm: m[3] });
+  }
+  return tree;
+}
+
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "fish", "ksh"]);
+// True when the process or one of its ancestors below the OpenCode process is
+// a shell: a builder's command. A process OpenCode started directly (an MCP
+// server) has no shell between them.
+export function startedByShell(pid, tree) {
+  for (let p = pid, hops = 0; p > 1 && hops < 32; hops += 1) {
+    const row = tree.get(p);
+    if (!row) return false;
+    const name = path.basename(row.comm).replace(/^-/, "");
+    if (/opencode/i.test(name)) return false;
+    if (SHELLS.has(name)) return true;
+    p = row.ppid;
+  }
+  return false;
+}
+
 // ps etime is [[dd-]hh:]mm:ss.
 export function etimeSeconds(text) {
   const [days, rest] = String(text).includes("-") ? String(text).split("-") : ["0", String(text)];
@@ -542,9 +570,13 @@ export function killLongCommands(tasks, { force = false } = {}) {
   if (!builds.length) return [];
   lastLongCheck = Date.now();
   const rows = cwdTable();
+  const tree = processTree();
   const killed = [];
   for (const m of builds) {
-    const old = processesIn(rows, m.cwd).filter((p) => p.seconds > SHELL_MAX_S);
+    // Only commands a shell started: OpenCode also starts long-lived MCP
+    // servers in the worktree (seen: filmcraft-cli mcp), which must live as
+    // long as the session.
+    const old = processesIn(rows, m.cwd).filter((p) => p.seconds > SHELL_MAX_S && startedByShell(p.pid, tree));
     if (!old.length) continue;
     for (const p of old) { try { process.kill(p.pid, "SIGKILL"); killed.push({ task: m.id, ...p }); } catch {} }
     const list = old.map((p) => `${p.pid} (${Math.round(p.seconds)} s): ${p.args.slice(0, 160)}`).join("; ");
