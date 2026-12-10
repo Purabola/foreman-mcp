@@ -145,7 +145,7 @@ test("wait_any recommends 120-180 s and defaults to 150; tasks take effort and m
 
   const delegate = tools.find((t) => t.name === "delegate");
   assert.deepEqual(delegate.inputSchema.properties.effort.enum, ["low", "high", "max"]);
-  assert.match(delegate.inputSchema.properties.effort.description, /low for wiring, glue and small fixes; high for most work; max only for hard algorithmic work/);
+  assert.match(delegate.inputSchema.properties.effort.description, /low for wiring, glue and small fixes; high for everything else\. max runs as high \(FOREMAN_EFFORT_CAP\)/);
   assert.ok(delegate.inputSchema.properties.max_minutes);
   const batch = tools.find((t) => t.name === "delegate_batch");
   assert.ok(batch.inputSchema.properties.tasks.items.properties.effort);

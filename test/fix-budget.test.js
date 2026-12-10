@@ -83,7 +83,12 @@ test("API-equivalent cost uses BUILDER_PRICES and bills reasoning as output", ()
 });
 
 test("a task's effort picks the model variant; without one the default pin applies", async () => {
-  assert.equal(C.builderModel(Date.UTC(2026, 11, 9, 12), "max"), `${C.ROUTES.deepseek}#max`);
+  assert.equal(C.builderModel(Date.UTC(2026, 11, 9, 12), "max"), `${C.ROUTES.deepseek}#high`, "max runs as high (EFFORT_CAP)");
+  assert.equal(C.EFFORT_CAP, "high");
+  assert.equal(C.cappedEffort("max", "max"), "max", "FOREMAN_EFFORT_CAP=max lets max through");
+  assert.equal(C.cappedEffort("low"), "low");
+  assert.equal(C.cappedEffort(null), null);
+  assert.equal(C.builderModel(Date.now(), null, "meta/muse-ember-1.1#max"), "meta/muse-ember-1.1#max", "a pinned variant is kept when the task has no effort");
   assert.throws(() => task({ effort: "extreme" }), /effort must be one of low, high, max/);
 
   const run = async (id) => {
@@ -104,7 +109,7 @@ test("a task's effort picks the model variant; without one the default pin appli
   process.env.FOREMAN_MODEL = "opencode-go/deepseek-v4.1-flash";
   try {
     const max = task({ effort: "max", mode: "scout" });
-    assert.match(await run(max), /-m opencode-go\/deepseek-v4\.1-flash#max /, "FOREMAN_MODEL keeps its model, the task its effort");
+    assert.match(await run(max), /-m opencode-go\/deepseek-v4\.1-flash#high /, "FOREMAN_MODEL keeps its model; the task's max runs as high");
   } finally { delete process.env.FOREMAN_MODEL; }
 });
 

@@ -303,7 +303,7 @@ function criticFailed(id, c, why) {
     return startCritic(id, review);
   }
   setReview(id, review);
-  surface(id, `VISUAL REVIEW (critic failed in round ${review.round}: ${why})`, "The Flash critic did not give a verdict twice, so nobody reviewed the screenshots. Check them yourself.");
+  surface(id, `VISUAL REVIEW (critic failed in round ${review.round}: ${why})`, "The critic did not give a verdict twice, so nobody reviewed the screenshots. Check them yourself.");
 }
 
 // Give the planner ONE done event for the builder task and finish the loop.

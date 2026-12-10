@@ -82,6 +82,21 @@ export const baseModel = (model) => model.split("#")[0];
 // Per-task effort the planner may pick (delegate's `effort`). A task without
 // one gets BUILDER_VARIANT.
 export const BUILDER_EFFORTS = ["low", "high", "max"];
+// The highest per-task effort a builder actually runs at. Tested on Muse Ember
+// 1.1 (2026-12-09, bench/builders, 2 logic tasks x 2 reps, blind Opus judge):
+// max beat high in all 4 pairs, by 1-4 of 40 points (exact integer time maths,
+// stricter input checks, broader tests), with the same hidden-test score and
+// about 1.7x the time and 2.5x the reasoning on the larger task. xhigh scored
+// the same as high. In all three Ballast runs the planner gave max to the core
+// engine, the longest task of the run; in two of them the next wave waited for
+// it. So max runs as high unless FOREMAN_EFFORT_CAP=max. A variant pinned in
+// FOREMAN_MODEL or a task's model is kept when the task has no effort of its own.
+export const EFFORT_CAP = BUILDER_EFFORTS.includes(process.env.FOREMAN_EFFORT_CAP) ? process.env.FOREMAN_EFFORT_CAP : "high";
+export function cappedEffort(effort, cap = EFFORT_CAP) {
+  if (!effort) return effort;
+  const rank = (e) => BUILDER_EFFORTS.indexOf(e);
+  return rank(effort) > rank(cap) ? cap : effort;
+}
 // DeepSeek's peak hours, from api-docs.deepseek.com/quick_start/pricing
 // (read 2026-12-08): 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday. All
 // other hours are off-peak, weekends included. Chinese public holidays are
@@ -150,7 +165,8 @@ export function routeOfModel(model) {
 // replaces any variant; without one the default pin (or none) applies.
 export function builderModel(at = Date.now(), effort = null, pinned = null) {
   const model = pinned || process.env.FOREMAN_MODEL || ROUTES[routeFor(routerSettings().mode, at)];
-  return effort ? `${baseModel(model)}#${effort}` : withVariant(model);
+  const e = cappedEffort(effort);
+  return e ? `${baseModel(model)}#${e}` : withVariant(model);
 }
 
 // ── what a builder would cost on the DeepSeek API ──
