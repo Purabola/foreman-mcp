@@ -19,6 +19,12 @@ describe("router", () => {
     });
   });
 
+  it("parses a task link by id alone", () => {
+    expect(parseHash("#/task/tm12")).toEqual({ kind: "task", taskId: "tm12" });
+    expect(parseHash("#/task/")).toEqual(DEFAULT_ROUTE);
+    expect(buildHash({ kind: "task", taskId: "tm12" })).toBe("#/task/tm12");
+  });
+
   it("parses the gallery route", () => {
     expect(parseHash("#/gallery")).toEqual({ kind: "gallery" });
   });
@@ -32,6 +38,15 @@ describe("router", () => {
       kind: "pane",
       project: "a1b2c3d4e5f6",
       pane: "builders",
+    });
+  });
+
+  it("sends the hidden Opus pane to the same project's dashboard", () => {
+    expect(PANES).not.toContain("opus");
+    expect(parseHash("#/p/a1b2c3d4e5f6/opus")).toEqual({
+      kind: "pane",
+      project: "a1b2c3d4e5f6",
+      pane: "dashboard",
     });
   });
 

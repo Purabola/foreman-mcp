@@ -902,3 +902,89 @@ test("an empty store has a zero API-equivalent cost, not a missing one", () => {
     fs.rmSync(other, { recursive: true, force: true });
   }
 });
+
+test("bench-run projects never reach the client, but their running builders still keep the service up", () => {
+  const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-bench-")));
+  const realRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-bench-real-")));
+  const benchRoot = path.join(other, "foreman-bench", "runs", "20261209-162110-F-apzx", "ws");
+  const benchKey = C.projectKey(benchRoot);
+  fs.mkdirSync(benchRoot, { recursive: true });
+
+  writeJson(path.join(other, "projects.json"), [
+    { root: realRoot, addedAt: 1 },
+    { root: benchRoot, addedAt: 2 },
+  ]);
+  writeJson(path.join(other, "plans", `${benchKey}.json`), {
+    project: benchRoot,
+    goal: "bench goal",
+    steps: [{ id: "s1", title: "step", status: "doing" }],
+  });
+  function task(id: string, project: string, state: string, session?: string): void {
+    const dir = path.join(other, "tasks", id);
+    fs.mkdirSync(dir, { recursive: true });
+    writeJson(path.join(dir, "meta.json"), {
+      id,
+      title: `Task ${id}`,
+      mode: "build",
+      files: [],
+      project,
+      depends_on: [],
+      created: new Date().toISOString(),
+      state,
+      cwd: project,
+      branch: null,
+      base: null,
+      ...(session ? { session } : {}),
+    });
+  }
+  task("treal", realRoot, "done");
+  task("tbench", benchRoot, "running", "ses_bench");
+  writeJson(path.join(other, "tasks", "tbench", "questions", "q1.json"), { question: "bench?", t: new Date().toISOString() });
+
+  const notified: ServiceBuilderLike[][] = [];
+  type ServiceBuilderLike = { session?: string; state: string };
+  const services = {
+    state: () => ({
+      opencode: { state: "running" as const, startedByForeman: true, idleSince: null, stopsAt: null },
+      idleMinutes: 60,
+    }),
+    usage: () => null,
+    context: () => undefined,
+    live: () => null,
+    notifyBuilders: (list: ServiceBuilderLike[]) => notified.push(list),
+    subscribe: () => () => {},
+    start: async () => {},
+    close: () => {},
+  };
+
+  const benchStore = createStore({ home: other, services, watch: false });
+  try {
+    const snapshot = benchStore.snapshot();
+    assert.deepEqual(
+      snapshot.projects.map((project) => project.root),
+      [realRoot],
+      "only the real project is listed",
+    );
+    assert.equal(snapshot.plans.length, 0, "the bench plan is hidden");
+    assert.deepEqual(
+      snapshot.builders.map((builder) => builder.id),
+      ["treal"],
+      "the bench builder is hidden",
+    );
+    assert.equal(snapshot.questions.length, 0, "the bench question is hidden");
+    assert.equal(snapshot.usage.builders.byProject[benchKey], undefined);
+    assert.equal(benchStore.actions().some((action) => action.project === benchKey), false);
+    assert.equal(benchStore.detail("tbench"), null);
+
+    benchStore.refresh();
+    const last = notified.at(-1) ?? [];
+    assert.ok(
+      last.some((entry) => entry.session === "ses_bench" && entry.state === "running"),
+      "a running bench builder still counts for the service idle timer",
+    );
+  } finally {
+    benchStore.close();
+    fs.rmSync(other, { recursive: true, force: true });
+    fs.rmSync(realRoot, { recursive: true, force: true });
+  }
+});

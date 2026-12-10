@@ -176,6 +176,20 @@ function writeEntries(file: string, entries: ProjectEntry[]): void {
   fs.renameSync(`${file}.tmp`, file);
 }
 
+// Bench runs (the builder bench and the foreman bench) make throwaway projects
+// under ~/foreman-bench or ~/.foreman-bench. They share FOREMAN_HOME with the
+// real projects, so the store would list dozens of them; the dashboard hides
+// every project whose root is a bench path. `homeDir` is for tests.
+export function isBenchRoot(root: string, homeDir: string = os.homedir()): boolean {
+  if (!root) return false;
+  const resolved = path.resolve(root);
+  for (const dir of [path.join(homeDir, "foreman-bench"), path.join(homeDir, ".foreman-bench")]) {
+    if (resolved === dir || resolved.startsWith(dir + path.sep)) return true;
+  }
+  const withSlash = `${resolved.split(path.sep).join("/")}/`;
+  return withSlash.includes("/foreman-bench/") || withSlash.includes("/.foreman-bench/");
+}
+
 // Read the registry without throwing: a missing or broken file simply means no
 // registered projects. The store calls this on every build, so it stays cheap.
 export function readProjects(home: string): ProjectEntry[] {

@@ -35,7 +35,7 @@ import type { OpencodeParse } from "./parse/opencode.ts";
 import { GIT_TIMEOUT_MS, gitAsync } from "./git.ts";
 import { createOpusStub, zeroOpusUsage, zeroTokens, zeroUsageBucket } from "./opus-stub.ts";
 import type { OpusProvider } from "./opus-stub.ts";
-import { readProjects } from "./projects.ts";
+import { isBenchRoot, readProjects } from "./projects.ts";
 import { createServiceStub } from "./services.ts";
 import type { ServiceBuilder, ServiceProvider } from "./services.ts";
 
@@ -575,6 +575,16 @@ export function createStore(options: StoreOptions = {}): Store {
     }
     builders.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 
+    // Bench runs are hidden from every project list, builder list, plan,
+    // question and action the client sees. They stay in serviceBuilders (a
+    // running bench builder must keep the OpenCode service up) and in the
+    // today/month spend totals (that money was really spent).
+    const benchKeys = new Set<ProjectKey>();
+    for (const meta of metas.values()) {
+      if (meta.project && isBenchRoot(meta.project)) benchKeys.add(C.projectKey(meta.project));
+    }
+    const shownBuilders = builders.filter((builder) => !benchKeys.has(builder.project));
+
     // Plans, then the projects they and the tasks point at.
     const plans: Plan[] = [];
     const planRoots: string[] = [];
@@ -590,7 +600,7 @@ export function createStore(options: StoreOptions = {}): Store {
       if (!isRec(raw)) continue;
       const plan = raw as PlanFile;
       const root = str(plan.project);
-      if (!root) continue;
+      if (!root || isBenchRoot(root)) continue;
       planRoots.push(root);
       plans.push({
         project: C.projectKey(root),
@@ -601,16 +611,16 @@ export function createStore(options: StoreOptions = {}): Store {
     }
     plans.sort((a, b) => a.project.localeCompare(b.project));
 
-    const registered = readProjects(home);
+    const registered = readProjects(home).filter((entry) => !isBenchRoot(entry.root));
     const registeredKeys = new Set(registered.map((entry) => C.projectKey(entry.root)));
     const roots = new Set<string>(planRoots);
-    for (const meta of metas.values()) if (meta.project) roots.add(meta.project);
+    for (const meta of metas.values()) if (meta.project && !isBenchRoot(meta.project)) roots.add(meta.project);
     for (const entry of registered) roots.add(entry.root);
 
     const projects: Project[] = [];
     for (const root of [...roots].sort()) {
       const key = C.projectKey(root);
-      const own = builders.filter((b) => b.project === key);
+      const own = shownBuilders.filter((b) => b.project === key);
       let lastActivityAt: number | null = null;
       for (const builder of own) {
         if (builder.lastActivityAt !== undefined && (lastActivityAt === null || builder.lastActivityAt > lastActivityAt)) {
@@ -643,7 +653,9 @@ export function createStore(options: StoreOptions = {}): Store {
     }
 
     const openQuestions: Question[] = [];
-    for (const list of questions.values()) for (const question of list) if (!question.answer) openQuestions.push(question);
+    for (const list of questions.values()) {
+      for (const question of list) if (!question.answer && !benchKeys.has(question.project)) openQuestions.push(question);
+    }
     openQuestions.sort((a, b) => a.askedAt - b.askedAt || a.id.localeCompare(b.id));
 
     // Usage. "Today" and "month" count each step on the day it finished, not
@@ -663,7 +675,7 @@ export function createStore(options: StoreOptions = {}): Store {
     for (const [id] of metas) {
       const parsed = parses.get(id) ?? emptyParse();
       const key = projectOf.get(id) ?? "";
-      if (key) {
+      if (key && !benchKeys.has(key)) {
         byProject[key] ??= zeroBuilderBucket();
         addBucket(byProject[key], parsed.tokens, parsed.costUsd);
       }
@@ -680,7 +692,7 @@ export function createStore(options: StoreOptions = {}): Store {
       }
     }
     let aggregateTokPerSec = 0;
-    for (const builder of builders) {
+    for (const builder of shownBuilders) {
       if (builder.state === "running" && builder.speed.recentTokPerSec) aggregateTokPerSec += builder.speed.recentTokPerSec;
     }
 
@@ -716,14 +728,16 @@ export function createStore(options: StoreOptions = {}): Store {
       opus: opusUsage,
     };
 
-    const actions = [...logActions, ...[...parses.values()].flatMap((p) => p.actions)].sort((a, b) => a.at - b.at);
+    const actions = [...logActions, ...[...parses.values()].flatMap((p) => p.actions)]
+      .filter((action) => !benchKeys.has(action.project))
+      .sort((a, b) => a.at - b.at);
 
     const snap: Snapshot = {
       at: now,
       services: serviceStateNow(),
       projects,
       plans,
-      builders,
+      builders: shownBuilders,
       questions: openQuestions,
       permissions,
       opus: opusStates,
@@ -733,7 +747,7 @@ export function createStore(options: StoreOptions = {}): Store {
     return {
       snap,
       actions,
-      builders: new Map(builders.map((b) => [b.id, b])),
+      builders: new Map(shownBuilders.map((b) => [b.id, b])),
       questions,
       actionIds: new Set(actions.map((a) => a.id)),
       serviceBuilders,

@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import type { Project } from "../../shared/types.ts";
+import type { Builder, Project } from "../../shared/types.ts";
 import type { Route } from "../router.ts";
+import { sampleBuilders } from "../dev/sample.ts";
 import { Sidebar } from "./Sidebar.tsx";
+import type { SidebarProps } from "./Sidebar.tsx";
 import { ORDER_STORAGE_KEY } from "./sidebarOrder.ts";
 
 // Node's own localStorage global (undefined without --localstorage-file)
@@ -45,160 +47,318 @@ function makeProject(key: string, name: string, overrides: Partial<Project> = {}
   };
 }
 
-function renderSidebar(projects: Project[], route: Route) {
-  return render(
-    <Sidebar projects={projects} builders={[]} questions={[]} permissions={[]} route={route} />,
-  );
+function makeBuilder(id: string, project: string, overrides: Partial<Builder> = {}): Builder {
+  const base = sampleBuilders[0];
+  return {
+    ...base,
+    id,
+    project,
+    title: `Task ${id}`,
+    state: "running",
+    stalled: false,
+    costUsd: 0,
+    openQuestion: undefined,
+    ...overrides,
+  };
 }
 
-describe("Sidebar", () => {
-  it("shows a full section with six links for each of two active projects", () => {
-    const p1 = makeProject("a1b2c3d4e5f6", "foreman-mcp", { active: true, lastActivityAt: AT });
-    const p2 = makeProject("0f9e8d7c6b5a", "blog-engine", {
-      active: true,
-      lastActivityAt: AT - 60_000,
-      branch: "feat/rss-feed",
-    });
-    renderSidebar([p2, p1], { kind: "pane", project: p1.key, pane: "dashboard" });
+const BATTERY = makeProject("aaaaaaaaaaaa", "Battery Monitor", { lastActivityAt: AT + 4 });
+const SAIL = makeProject("bbbbbbbbbbbb", "Sail", { lastActivityAt: AT + 3 });
+const FOREMAN = makeProject("cccccccccccc", "foreman-mcp", { lastActivityAt: AT + 2, branch: "feat/bench-ballast" });
+const SAMPLE = makeProject("dddddddddddd", "foreman-sample", { lastActivityAt: AT + 1 });
+const BLOG = makeProject("eeeeeeeeeeee", "blog-engine", { lastActivityAt: AT });
+const ALL = [BATTERY, SAIL, FOREMAN, SAMPLE, BLOG];
 
-    const navs = screen.getAllByRole("navigation");
-    expect(navs).toHaveLength(2);
-    for (const nav of navs) {
-      expect(within(nav).getAllByRole("link")).toHaveLength(6);
-    }
-    expect(screen.queryByText("Other projects")).toBeNull();
+const BUILDERS: Builder[] = [
+  makeBuilder("t1", BATTERY.key, { costUsd: 0.2 }),
+  makeBuilder("t2", BATTERY.key, { costUsd: 0.06 }),
+  makeBuilder("t3", BATTERY.key, { state: "done", costUsd: 0.05 }),
+  makeBuilder("t4", FOREMAN.key),
+];
 
-    // The current route's project comes first.
-    expect(screen.getAllByRole("navigation")[0].getAttribute("aria-label")).toBe(
-      "foreman-mcp panes",
-    );
-    expect(screen.getByText("feat/rss-feed")).toBeTruthy();
-  });
+function route(project: string, pane: "dashboard" | "builders" = "dashboard"): Route {
+  return { kind: "pane", project, pane };
+}
 
-  it("collapses projects that are not active into Other projects", () => {
-    const active = makeProject("a1b2c3d4e5f6", "foreman-mcp", { active: true });
-    const idle = makeProject("0f9e8d7c6b5a", "blog-engine", {
-      registered: true,
-      branch: "feat/rss-feed",
-    });
-    renderSidebar([active, idle], { kind: "pane", project: active.key, pane: "dashboard" });
+function renderSidebar(overrides: Partial<SidebarProps> = {}) {
+  const props: SidebarProps = {
+    projects: ALL,
+    builders: BUILDERS,
+    questions: [],
+    permissions: [],
+    route: route(BATTERY.key),
+    onScreen: [BATTERY.key],
+    onSwitch: vi.fn(),
+    onToggle: vi.fn(),
+    onRemove: vi.fn(),
+    ...overrides,
+  };
+  render(<Sidebar {...props} />);
+  return props;
+}
 
+function pickerButton(): HTMLElement {
+  return screen.getByRole("button", { name: /^Project:/ });
+}
+
+function openPicker(): HTMLElement {
+  fireEvent.click(pickerButton());
+  return screen.getByRole("listbox", { name: "Projects" });
+}
+
+function optionNames(listbox: HTMLElement): string[] {
+  return within(listbox)
+    .getAllByRole("option")
+    .map((option) => option.querySelector(".picker-item-name")?.textContent ?? "");
+}
+
+function option(listbox: HTMLElement, name: string): HTMLElement {
+  const found = within(listbox)
+    .getAllByRole("option")
+    .find((item) => item.querySelector(".picker-item-name")?.textContent === name);
+  if (found === undefined) throw new Error(`no option ${name}`);
+  return found;
+}
+
+describe("Sidebar panes", () => {
+  it("shows one set of five pane links for the focused project, with no Opus link", () => {
+    renderSidebar({ route: route(BATTERY.key, "builders") });
+
+    const nav = screen.getByRole("navigation", { name: "Panes" });
+    const links = within(nav).getAllByRole("link");
+    expect(links.map((link) => link.querySelector(".nav-label")?.textContent)).toEqual([
+      "Dashboard",
+      "Builders",
+      "Talk",
+      "Diffs",
+      "Usage",
+    ]);
+    expect(within(nav).queryByRole("link", { name: /Opus/ })).toBeNull();
+    expect(links[1].getAttribute("href")).toBe(`#/p/${BATTERY.key}/builders`);
+    expect(links[1].getAttribute("aria-current")).toBe("page");
     expect(screen.getAllByRole("navigation")).toHaveLength(1);
-    const heading = screen.getByRole("heading", { name: "Other projects" });
-    const otherSection = heading.closest("section");
-    expect(otherSection).not.toBeNull();
-
-    const otherLink = within(otherSection as HTMLElement).getByRole("link", {
-      name: /blog-engine/,
-    });
-    expect(otherLink.getAttribute("href")).toBe(`#/p/${idle.key}/dashboard`);
-    expect(within(otherSection as HTMLElement).getByText("feat/rss-feed")).toBeTruthy();
-
-    // Registered with no builders: offer Forget.
-    expect(
-      screen.getByRole("button", { name: "Forget blog-engine" }),
-    ).toBeTruthy();
-  });
-
-  it("gives the current route's project a full section in its own place, not at the top", () => {
-    const busy = makeProject("a1b2c3d4e5f6", "foreman-mcp", { active: true, lastActivityAt: AT + 1 });
-    const idle = makeProject("0f9e8d7c6b5a", "blog-engine", { active: false });
-    renderSidebar([busy, idle], { kind: "pane", project: idle.key, pane: "opus" });
-
-    const navs = screen.getAllByRole("navigation");
-    expect(navs).toHaveLength(2);
-    expect(navs.map((nav) => nav.getAttribute("aria-label"))).toEqual([
-      "foreman-mcp panes",
-      "blog-engine panes",
-    ]);
     expect(screen.queryByText("Other projects")).toBeNull();
-
-    const current = within(navs[1]).getByRole("link", { name: "Opus" });
-    expect(current.getAttribute("aria-current")).toBe("page");
-    const other = within(navs[0]).getByRole("link", { name: "Opus" });
-    expect(other.getAttribute("aria-current")).toBeNull();
   });
 
-  it("keeps the order and the section of a project you leave when you switch", () => {
-    const a = makeProject("aaaaaaaaaaaa", "alpha", { lastActivityAt: AT + 2 });
-    const b = makeProject("bbbbbbbbbbbb", "bravo", { lastActivityAt: AT + 1 });
-    const c = makeProject("cccccccccccc", "charlie", { lastActivityAt: AT });
-    const projects = [a, b, c];
-    const view = renderSidebar(projects, { kind: "pane", project: c.key, pane: "dashboard" });
+  it("points the pane links at the focused project when the focus moves", () => {
+    const view = render(
+      <Sidebar projects={ALL} builders={BUILDERS} questions={[]} permissions={[]} route={route(BATTERY.key)} />,
+    );
     view.rerender(
-      <Sidebar
-        projects={projects}
-        builders={[]}
-        questions={[]}
-        permissions={[]}
-        route={{ kind: "pane", project: a.key, pane: "dashboard" }}
-      />,
+      <Sidebar projects={ALL} builders={BUILDERS} questions={[]} permissions={[]} route={route(SAIL.key)} />,
     );
-
-    // charlie was opened first and stays a section below alpha; bravo was
-    // never opened and sits in Other projects.
-    const navs = screen.getAllByRole("navigation");
-    expect(navs.map((nav) => nav.getAttribute("aria-label"))).toEqual(["alpha panes", "charlie panes"]);
-    expect(screen.getByRole("link", { name: /bravo/ })).toBeTruthy();
+    const nav = screen.getByRole("navigation", { name: "Panes" });
+    expect(within(nav).getByRole("link", { name: "Diffs" }).getAttribute("href")).toBe(`#/p/${SAIL.key}/diffs`);
+    expect(pickerButton().textContent).toContain("Sail");
   });
 
-  it("follows the saved order, with unseen projects at the end", () => {
-    const a = makeProject("aaaaaaaaaaaa", "alpha", { active: true, lastActivityAt: AT + 2 });
-    const b = makeProject("bbbbbbbbbbbb", "bravo", { active: true, lastActivityAt: AT + 1 });
-    const c = makeProject("cccccccccccc", "charlie", { active: true, lastActivityAt: AT + 3 });
-    localStorage.setItem(ORDER_STORAGE_KEY, JSON.stringify([b.key, a.key]));
-    renderSidebar([a, b, c], { kind: "pane", project: a.key, pane: "dashboard" });
-
-    const navs = screen.getAllByRole("navigation");
-    expect(navs.map((nav) => nav.getAttribute("aria-label"))).toEqual([
-      "bravo panes",
-      "alpha panes",
-      "charlie panes",
-    ]);
-  });
-
-  it("moves a project with Option+Up and saves the order", () => {
-    const a = makeProject("aaaaaaaaaaaa", "alpha", { active: true, lastActivityAt: AT + 2 });
-    const b = makeProject("bbbbbbbbbbbb", "bravo", { active: true, lastActivityAt: AT + 1 });
-    renderSidebar([a, b], { kind: "pane", project: a.key, pane: "dashboard" });
-
-    fireEvent.keyDown(screen.getByRole("link", { name: "bravo" }), { key: "ArrowUp", altKey: true });
-
-    const navs = screen.getAllByRole("navigation");
-    expect(navs.map((nav) => nav.getAttribute("aria-label"))).toEqual(["bravo panes", "alpha panes"]);
-    expect(JSON.parse(localStorage.getItem(ORDER_STORAGE_KEY) ?? "[]")).toEqual([b.key, a.key]);
-    expect(document.activeElement?.textContent).toBe("bravo");
-  });
-
-  it("counts open questions and permissions in the section badge", () => {
-    const project = makeProject("a1b2c3d4e5f6", "foreman-mcp", { active: true });
-    render(
-      <Sidebar
-        projects={[project]}
-        builders={[]}
-        questions={[
-          {
-            id: "q1",
-            task: "tm1",
-            project: project.key,
-            text: "Keep UTF-8 slugs?",
-            options: [],
-            askedAt: AT,
-          },
-        ]}
-        permissions={[
-          {
-            id: "perm1",
-            project: project.key,
-            tool: "Bash",
-            input: { command: "npm test" },
-            askedAt: AT,
-          },
-        ]}
-        route={{ kind: "pane", project: project.key, pane: "dashboard" }}
-      />,
-    );
-
+  it("counts open questions and permissions in the Dashboard badge", () => {
+    renderSidebar({
+      questions: [
+        { id: "q1", task: "t1", project: BATTERY.key, text: "Keep UTF-8 slugs?", options: [], askedAt: AT },
+      ],
+      permissions: [{ id: "perm1", project: BATTERY.key, tool: "Bash", input: { command: "npm test" }, askedAt: AT }],
+    });
     expect(screen.getByLabelText("2 need you").textContent).toBe("2");
+  });
+
+  it("shows an asking builder on the Builders link in words", () => {
+    renderSidebar({
+      route: route(FOREMAN.key),
+      onScreen: [FOREMAN.key],
+      builders: [
+        makeBuilder("t4", FOREMAN.key),
+        makeBuilder("t5", FOREMAN.key, {
+          openQuestion: { id: "q", task: "t5", project: FOREMAN.key, text: "Fold bench runs?", options: [], askedAt: AT },
+        }),
+      ],
+    });
+    const builders = screen.getByRole("link", { name: /Builders/ });
+    expect(builders.textContent).toContain("1 asking");
+  });
+});
+
+describe("Project picker", () => {
+  it("shows the picked project with its branch and a live line", () => {
+    renderSidebar();
+    const button = pickerButton();
+    expect(button.getAttribute("aria-haspopup")).toBe("listbox");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(button.querySelector(".picker-name")?.textContent).toBe("Battery Monitor");
+    expect(button.querySelector(".picker-branch")?.textContent).toBe("main");
+    expect(button.querySelector(".picker-live")?.textContent).toBe("2 building · 1 to review · $0.31");
+  });
+
+  it("says idle when nothing runs", () => {
+    renderSidebar({ route: route(SAIL.key), onScreen: [SAIL.key] });
+    expect(pickerButton().querySelector(".picker-live")?.textContent).toBe("idle");
+  });
+
+  it("opens a listbox with every project, the current one selected, and focus in the search", () => {
+    renderSidebar({ onScreen: [BATTERY.key, SAIL.key] });
+    const listbox = openPicker();
+
+    expect(pickerButton().getAttribute("aria-expanded")).toBe("true");
+    expect(pickerButton().getAttribute("aria-controls")).toBe(listbox.id);
+    expect(optionNames(listbox)).toEqual(["Battery Monitor", "Sail", "foreman-mcp", "foreman-sample", "blog-engine"]);
+
+    const search = screen.getByRole("combobox", { name: "Find a project" });
+    expect(document.activeElement).toBe(search);
+    expect(search.getAttribute("aria-activedescendant")).toBe(option(listbox, "Battery Monitor").id);
+
+    expect(option(listbox, "Battery Monitor").getAttribute("aria-selected")).toBe("true");
+    expect(option(listbox, "Sail").getAttribute("aria-selected")).toBe("false");
+    expect(option(listbox, "Battery Monitor").getAttribute("aria-checked")).toBe("true");
+    expect(option(listbox, "Sail").getAttribute("aria-checked")).toBe("true");
+    expect(option(listbox, "foreman-mcp").getAttribute("aria-checked")).toBe("false");
+
+    expect(option(listbox, "Battery Monitor").textContent).toContain("2 building");
+    expect(option(listbox, "foreman-mcp").textContent).toContain("1 building");
+    expect(option(listbox, "Sail").textContent).toContain("idle");
+  });
+
+  it("closes on Escape and gives focus back to the button", () => {
+    renderSidebar();
+    openPicker();
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(pickerButton().getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(pickerButton());
+  });
+
+  it("closes on a second click and on a click outside", () => {
+    renderSidebar();
+    openPicker();
+    fireEvent.click(pickerButton());
+    expect(screen.queryByRole("listbox")).toBeNull();
+
+    openPicker();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("filters the list as you type", () => {
+    renderSidebar();
+    const listbox = openPicker();
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "FOREMAN" } });
+    expect(optionNames(listbox)).toEqual(["foreman-mcp", "foreman-sample"]);
+
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "zzz" } });
+    expect(within(listbox).queryAllByRole("option")).toHaveLength(0);
+    expect(screen.getByText(/No project matches/)).toBeTruthy();
+  });
+
+  it("moves with the arrow keys and switches with Enter", () => {
+    const props = renderSidebar();
+    const listbox = openPicker();
+    const search = screen.getByRole("combobox");
+
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(search.getAttribute("aria-activedescendant")).toBe(option(listbox, "foreman-mcp").id);
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    expect(search.getAttribute("aria-activedescendant")).toBe(option(listbox, "Sail").id);
+
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(props.onSwitch).toHaveBeenCalledWith(SAIL.key);
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("switches to the first match after a search", () => {
+    const props = renderSidebar();
+    openPicker();
+    const search = screen.getByRole("combobox");
+    fireEvent.change(search, { target: { value: "blog" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(props.onSwitch).toHaveBeenCalledWith(BLOG.key);
+  });
+
+  it("switches when a name is clicked", () => {
+    const props = renderSidebar();
+    const listbox = openPicker();
+    fireEvent.click(within(option(listbox, "foreman-sample")).getByText("foreman-sample"));
+    expect(props.onSwitch).toHaveBeenCalledWith(SAMPLE.key);
+    expect(props.onToggle).not.toHaveBeenCalled();
+  });
+
+  it("types to search from the list and uses Space to tick, Home and End to move", () => {
+    const props = renderSidebar();
+    const listbox = openPicker();
+
+    fireEvent.keyDown(listbox, { key: "End" });
+    expect(listbox.getAttribute("aria-activedescendant")).toBe(option(listbox, "blog-engine").id);
+    fireEvent.keyDown(listbox, { key: " " });
+    expect(props.onToggle).toHaveBeenCalledWith(BLOG.key);
+    fireEvent.keyDown(listbox, { key: "Home" });
+    expect(listbox.getAttribute("aria-activedescendant")).toBe(option(listbox, "Battery Monitor").id);
+
+    fireEvent.keyDown(listbox, { key: "s" });
+    const search = screen.getByRole("combobox") as HTMLInputElement;
+    expect(search.value).toBe("s");
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("ticks a project when its box is clicked, without switching", () => {
+    const props = renderSidebar();
+    const listbox = openPicker();
+    const box = option(listbox, "Sail").querySelector("[data-box]") as HTMLElement;
+    fireEvent.click(box);
+    expect(props.onToggle).toHaveBeenCalledWith(SAIL.key);
+    expect(props.onSwitch).not.toHaveBeenCalled();
+    expect(screen.getByRole("listbox")).toBeTruthy();
+  });
+
+  it("will not untick the only project on screen", () => {
+    const props = renderSidebar();
+    const listbox = openPicker();
+    fireEvent.click(option(listbox, "Battery Monitor").querySelector("[data-box]") as HTMLElement);
+    expect(props.onToggle).not.toHaveBeenCalled();
+  });
+
+  it("stops at four on screen and says why", () => {
+    const props = renderSidebar({ onScreen: [BATTERY.key, SAIL.key, FOREMAN.key, SAMPLE.key] });
+    const listbox = openPicker();
+    const fifth = option(listbox, "blog-engine");
+
+    fireEvent.click(fifth.querySelector("[data-box]") as HTMLElement);
+    expect(props.onToggle).not.toHaveBeenCalled();
+    const hint = screen.getByText(/4 on screen/);
+    expect(fifth.getAttribute("aria-describedby")).toBe(hint.id);
+
+    // Unticking one of the four still works.
+    fireEvent.click(option(listbox, "Sail").querySelector("[data-box]") as HTMLElement);
+    expect(props.onToggle).toHaveBeenCalledWith(SAIL.key);
+  });
+
+  it("follows the saved sidebar order", () => {
+    localStorage.setItem(ORDER_STORAGE_KEY, JSON.stringify([BLOG.key, SAIL.key]));
+    renderSidebar();
+    const listbox = openPicker();
+    expect(optionNames(listbox)).toEqual(["blog-engine", "Sail", "Battery Monitor", "foreman-mcp", "foreman-sample"]);
+  });
+});
+
+describe("On screen list", () => {
+  it("is hidden with one project on screen", () => {
+    renderSidebar();
+    expect(screen.queryByRole("heading", { name: "On screen" })).toBeNull();
+  });
+
+  it("lists the projects on screen, marks the focused one, and removes or focuses on click", () => {
+    const props = renderSidebar({ route: route(FOREMAN.key), onScreen: [BATTERY.key, FOREMAN.key, SAIL.key] });
+    const section = screen.getByRole("heading", { name: "On screen" }).closest("section") as HTMLElement;
+
+    const names = within(section)
+      .getAllByRole("button")
+      .filter((button) => button.classList.contains("onscreen-name"));
+    expect(names.map((button) => button.textContent)).toEqual(["Battery Monitor", "foreman-mcp", "Sail"]);
+    expect(names[1].getAttribute("aria-current")).toBe("true");
+    expect(names[0].getAttribute("aria-current")).toBeNull();
+
+    fireEvent.click(names[2]);
+    expect(props.onSwitch).toHaveBeenCalledWith(SAIL.key);
+
+    fireEvent.click(within(section).getByRole("button", { name: "Remove Battery Monitor from the screen" }));
+    expect(props.onRemove).toHaveBeenCalledWith(BATTERY.key);
   });
 });

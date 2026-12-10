@@ -5,7 +5,6 @@ import { useStore } from "../../store.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { Panel } from "../../ui/Panel.tsx";
 import { BuilderCard } from "../../ui/BuilderCard.tsx";
-import { OpusStrip } from "../../ui/OpusStrip.tsx";
 import { PermissionCard } from "../../ui/PermissionCard.tsx";
 import { PlanBar } from "../../ui/PlanBar.tsx";
 import { QuestionCard } from "../../ui/QuestionCard.tsx";
@@ -81,7 +80,6 @@ export function DashboardPane() {
 
   const key = activeProject.key;
   const plan = snapshot?.plans.find((item) => item.project === key);
-  const opus = snapshot?.opus.find((item) => item.project === key);
   const builders = (snapshot?.builders ?? []).filter((builder) => builder.project === key);
   const questions = (snapshot?.questions ?? []).filter(
     (question) => question.project === key && question.answer === undefined,
@@ -114,13 +112,7 @@ export function DashboardPane() {
 
   return (
     <div className="dash">
-      <OpusStrip
-        opus={opus}
-        onOpen={() => {
-          window.location.hash = buildHash({ kind: "pane", project: key, pane: "opus" });
-        }}
-      />
-
+      {/* The Opus strip (ui/OpusStrip.tsx) is hidden with the Opus pane. */}
       {needs.length > 0 && (
         <Panel title="Needs you" count={needs.length}>
           <div className="needs-list">

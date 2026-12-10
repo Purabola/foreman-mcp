@@ -63,7 +63,7 @@ describe("AddProjectDialog", () => {
     expect(secondBody).toEqual({ mode: "existing", path: "~/code/my-app", init: true });
 
     await waitFor(() => expect(onClose).toHaveBeenCalled());
-    expect(window.location.hash).toBe(`#/p/${CREATED.key}/opus`);
+    expect(window.location.hash).toBe(`#/p/${CREATED.key}/dashboard`);
   });
 
   it("shows other errors inline without the Initialize button", async () => {

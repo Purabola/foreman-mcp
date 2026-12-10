@@ -86,4 +86,9 @@
   --sidebar-w: 216px;
   --statusbar-h: 28px;
   --motion: 120ms;
+
+  /* elevation: the one floating surface, the sidebar's project picker menu
+     (from the approved mock-up). Black at 45%: a lift on the dark surfaces,
+     not a colour. */
+  --shadow-pop: 0 12px 30px rgba(0, 0, 0, 0.45);
 }

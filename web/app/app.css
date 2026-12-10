@@ -1314,6 +1314,31 @@ textarea {
   color: var(--accent);
 }
 
+/* ── a note above the pane: a #/task/<id> link that matched no task ── */
+
+.route-note {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0 0 var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  background: var(--warn-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-panel);
+}
+
+.route-note > span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.route-note code {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+
 /* ── motion ── */
 
 @media (prefers-reduced-motion: reduce) {

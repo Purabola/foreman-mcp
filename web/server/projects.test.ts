@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as C from "../../src/core.js";
-import { createProjects, ProjectsError, readProjects } from "./projects.ts";
+import { createProjects, isBenchRoot, ProjectsError, readProjects } from "./projects.ts";
 
 // A git identity the tests control, so a machine without user.name still
 // commits. The failure test below points HOME somewhere empty instead.
@@ -239,4 +239,17 @@ test("a broken projects.json reads as empty instead of throwing", () => {
   const home = tmp("foreman-projects-home-");
   fs.writeFileSync(path.join(home, "projects.json"), "{not json");
   assert.deepEqual(readProjects(home), []);
+});
+
+test("isBenchRoot matches the bench folders and any /foreman-bench/ path, nothing else", () => {
+  const homeDir = "/Users/someone";
+  assert.equal(isBenchRoot("/Users/someone/foreman-bench/runs/20261209-F-apzx/ws", homeDir), true);
+  assert.equal(isBenchRoot("/Users/someone/foreman-bench/builders/runs/x/project", homeDir), true);
+  assert.equal(isBenchRoot("/Users/someone/.foreman-bench/runs/x/ws", homeDir), true);
+  assert.equal(isBenchRoot("/Users/someone/foreman-bench", homeDir), true);
+  assert.equal(isBenchRoot("/private/tmp/elsewhere/foreman-bench/ws", homeDir), true);
+  assert.equal(isBenchRoot("/Users/someone/code/foreman-mcp", homeDir), false);
+  assert.equal(isBenchRoot("/Users/someone/code/foreman-bench-notes", homeDir), false);
+  assert.equal(isBenchRoot("/Users/someone/foreman-benchmarks/app", homeDir), false);
+  assert.equal(isBenchRoot("", homeDir), false);
 });

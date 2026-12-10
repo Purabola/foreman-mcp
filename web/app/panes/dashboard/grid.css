@@ -1,0 +1,266 @@
+/* Several projects on screen: the main area splits into compact dashboards.
+   Two side by side, three or four in a 2 x 2 grid (three leave the fourth
+   cell empty). Colours, radii, fonts and sizes come from tokens.css only. */
+
+.main.is-grid {
+  display: flex;
+  flex-direction: column;
+  padding: var(--sp-3);
+  overflow: hidden;
+}
+
+.screen-grid {
+  display: grid;
+  flex: 1 1 auto;
+  gap: var(--sp-3);
+  min-height: 0;
+}
+
+.screen-grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.screen-grid-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+
+/* Too narrow for two columns: one column that scrolls. */
+@media (max-width: 900px) {
+  .main.is-grid {
+    overflow: auto;
+  }
+
+  .screen-grid {
+    flex: none;
+  }
+
+  .screen-grid-2,
+  .screen-grid-4 {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    grid-auto-rows: minmax(240px, auto);
+  }
+}
+
+/* ── one cell ── */
+
+.screen-cell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  min-height: 0;
+  padding: var(--sp-3);
+  overflow: hidden;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+  cursor: pointer;
+  transition:
+    border-color var(--motion),
+    box-shadow var(--motion);
+}
+
+.screen-cell:hover {
+  border-color: var(--border-strong);
+}
+
+/* Focused: the accent outline, two pixels wide so it is not colour alone. */
+.screen-cell.is-focus {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.cell-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.cell-title {
+  min-width: 0;
+  margin: 0;
+  font-family: var(--font-title);
+  font-size: var(--fs-lg);
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.cell-focus {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  font: inherit;
+  color: var(--text);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: transparent;
+  border: none;
+  border-radius: var(--r-tag);
+  cursor: pointer;
+  transition: color var(--motion);
+}
+
+.cell-focus:hover {
+  color: var(--accent);
+}
+
+.cell-status {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.cell-plan-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+/* Square segments like the Plan panel's meter: the radius scale has no
+   value for a 6px bar. */
+.cell-plan {
+  display: flex;
+  flex: 1 1 auto;
+  gap: 2px;
+}
+
+.cell-step {
+  flex: 1 1 0;
+  height: 6px;
+  background: var(--border-strong);
+}
+
+.cell-step.is-done {
+  background: var(--ok);
+}
+
+.cell-step.is-doing {
+  background: var(--accent);
+}
+
+.cell-step.is-blocked {
+  background: var(--warn);
+}
+
+.cell-plan-count {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.cell-rows {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.cell-row {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  align-items: baseline;
+  column-gap: var(--sp-2);
+  padding: var(--sp-1) 0;
+  border-top: 1px solid var(--border);
+}
+
+.cell-row:first-child {
+  border-top: none;
+}
+
+.cell-mark {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  text-align: center;
+}
+
+.cell-row-title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: var(--r-tag);
+}
+
+.cell-row-title:hover {
+  text-decoration: underline;
+}
+
+.cell-row-state {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.cell-ask {
+  grid-column: 2 / 4;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* State marks: glyph and word together, so colour is never the only signal. */
+.cell-row.is-asking .cell-mark,
+.cell-row.is-asking .cell-word {
+  color: var(--warn);
+}
+
+.cell-row.is-building .cell-mark,
+.cell-row.is-building .cell-word {
+  color: var(--accent);
+}
+
+.cell-row.is-review .cell-mark,
+.cell-row.is-review .cell-word {
+  color: var(--info);
+}
+
+.cell-row.is-merged .cell-mark,
+.cell-row.is-merged .cell-word {
+  color: var(--ok);
+}
+
+.cell-row.is-queued .cell-mark {
+  color: var(--muted);
+}
+
+.cell-row.is-failed .cell-mark,
+.cell-row.is-failed .cell-word {
+  color: var(--err);
+}
+
+.cell-idle {
+  margin: auto 0;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+  text-align: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .screen-cell,
+  .cell-focus {
+    transition: none;
+  }
+}
+
+.main.is-grid > .route-note {
+  flex: none;
+}

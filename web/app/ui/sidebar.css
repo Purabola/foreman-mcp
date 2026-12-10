@@ -1,4 +1,5 @@
-/* Sidebar, Add project dialog and the status bar's Go item.
+/* Sidebar (project picker, panes, on-screen list), Add project dialog and the
+   status bar's Go item.
    Colours, radii, fonts and sizes come from tokens.css only. The old sidebar
    blocks in app.css (brand, switcher, nav) still apply; this file lays the new
    structure over them. */
@@ -19,7 +20,9 @@
 }
 
 .sidebar-add {
-  padding: 0 var(--sp-2) var(--sp-2);
+  flex: none;
+  padding: var(--sp-2);
+  border-top: 1px solid var(--border);
 }
 
 .sidebar-add-btn {
@@ -44,102 +47,12 @@
   overflow-y: auto;
 }
 
-/* ── one full section per shown project ── */
+/* ── project picker ──
+   One button for the focused project, opening a search field and a listbox.
+   The menu stays inside the sidebar's width, so the sidebar can keep
+   overflow: hidden. */
 
-.project-section {
-  padding: var(--sp-2);
-  border-bottom: 1px solid var(--border);
-}
-
-.project-head {
-  display: flex;
-  align-items: baseline;
-  gap: var(--sp-2);
-  min-width: 0;
-  padding: 0 var(--sp-2);
-}
-
-.project-name {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  font-size: var(--fs-md);
-  font-weight: 500;
-  color: var(--text);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.project-name:hover {
-  color: var(--accent);
-}
-
-.project-branch {
-  flex: 0 1 auto;
-  max-width: 50%;
-  min-width: 0;
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.project-badge {
-  flex: none;
-  margin-left: auto;
-  padding: 0 var(--sp-1);
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  line-height: 16px;
-  color: var(--warn);
-  background: var(--warn-bg);
-  border-radius: var(--r-tag);
-}
-
-.project-section .nav {
-  gap: 2px;
-  padding: var(--sp-1) 0 0;
-}
-
-/* ── reorder and leave ──
-   One order for both lists, changed only by the user. The accent line shows
-   where a dragged project will land. A section that leaves fades in place,
-   then the rest glide up (listMotion.ts), so no project jumps. */
-
-.project-head[draggable="true"] {
-  cursor: grab;
-}
-
-.project-section.is-dragging,
-.other-row.is-dragging {
-  opacity: 0.45;
-}
-
-.project-section.is-drop-before,
-.other-row.is-drop-before {
-  box-shadow: inset 0 2px 0 var(--accent);
-}
-
-.project-section.is-drop-after,
-.other-row.is-drop-after {
-  box-shadow: inset 0 -2px 0 var(--accent);
-}
-
-.project-section.is-leaving {
-  pointer-events: none;
-  animation: sidebar-leave 180ms ease-in forwards;
-}
-
-@keyframes sidebar-leave {
-  to {
-    opacity: 0;
-  }
-}
-
-.sidebar-live {
+.sr-only {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -151,15 +64,236 @@
   border: 0;
 }
 
-/* ── other projects ── */
+.picker {
+  position: relative;
+  padding: 0 var(--sp-2) var(--sp-2);
+}
 
-.other-section {
+.picker-btn {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: var(--sp-2) var(--sp-3);
+  text-align: left;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-panel);
+  cursor: pointer;
+  transition: border-color var(--motion);
+}
+
+.picker-btn:hover,
+.picker-btn[aria-expanded="true"] {
+  border-color: var(--muted);
+}
+
+.picker-text {
+  min-width: 0;
+}
+
+.picker-name {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.picker-branch {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.picker-live {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.picker-live b {
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.picker-chev {
+  color: var(--muted);
+  transform: rotate(90deg);
+  transition: transform var(--motion);
+}
+
+.picker-chev.is-open {
+  transform: rotate(-90deg);
+}
+
+.picker-menu {
+  position: absolute;
+  top: 100%;
+  right: var(--sp-2);
+  left: var(--sp-2);
+  z-index: 5;
   padding: var(--sp-2);
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-panel);
+  box-shadow: var(--shadow-pop);
+}
+
+.picker-search {
+  width: 100%;
+  height: 30px;
+  padding: 0 var(--sp-2);
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-btn);
+}
+
+.picker-search::placeholder {
+  color: var(--muted);
+}
+
+.picker-grp {
+  display: flex;
+  justify-content: space-between;
+  margin: var(--sp-2) var(--sp-2) var(--sp-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.picker-list {
+  max-height: min(50vh, 360px);
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  border-radius: var(--r-btn);
+}
+
+.picker-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 30px;
+  padding: var(--sp-1) var(--sp-2);
+  color: var(--muted);
+  border-radius: var(--r-btn);
+  cursor: pointer;
+}
+
+.picker-item.is-active {
+  color: var(--text);
+  background: var(--panel-2);
+}
+
+/* The list has focus: ring the active option too. */
+.picker-list:focus-visible .picker-item.is-active {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* The current project: text colour, weight and the accent bar, never colour
+   alone. */
+.picker-item.is-current {
+  font-weight: 500;
+  color: var(--text);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.picker-list:focus-visible .picker-item.is-current.is-active {
+  box-shadow:
+    inset 2px 0 0 var(--accent),
+    inset 0 0 0 1px var(--accent);
+}
+
+.picker-item-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.picker-item-meta {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.picker-item-meta.is-run {
+  color: var(--accent);
+}
+
+.picker-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--accent-fg);
+  border: 1px solid var(--muted);
+  border-radius: var(--r-tag);
+}
+
+/* A larger hit area than the 16px box. */
+.picker-box::after {
+  position: absolute;
+  inset: -6px;
+  content: "";
+}
+
+.picker-box.is-on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.picker-box.is-blocked {
+  cursor: not-allowed;
+}
+
+.picker-box.is-blocked:not(.is-on) {
+  opacity: 0.45;
+}
+
+.picker-empty {
+  margin: 0;
+  padding: var(--sp-2);
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+
+.picker-hint {
+  margin: var(--sp-1) 0 0;
+  padding: var(--sp-2) var(--sp-2) 2px;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  border-top: 1px solid var(--border);
+}
+
+.nav-count.is-warn {
+  color: var(--warn);
+}
+
+/* ── on screen: the projects in the grid ── */
+
+.onscreen {
+  flex: none;
+  padding: var(--sp-2);
+  border-top: 1px solid var(--border);
 }
 
 .sidebar-heading {
   margin: 0;
   padding: 0 var(--sp-2) var(--sp-1);
+  font-family: var(--font-mono);
   font-size: var(--fs-xs);
   font-weight: 500;
   color: var(--muted);
@@ -167,49 +301,57 @@
   letter-spacing: 0.08em;
 }
 
-.other-list {
+.onscreen-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.other-row {
+.onscreen-chip {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-1);
   min-width: 0;
+  padding-right: var(--sp-1);
   border-radius: var(--r-btn);
 }
 
-.other-row:hover {
+.onscreen-chip.is-focus {
   background: var(--panel-2);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
-.other-link {
-  display: flex;
+.onscreen-name {
   flex: 1 1 auto;
-  align-items: baseline;
-  gap: var(--sp-2);
   min-width: 0;
   padding: var(--sp-1) var(--sp-2);
+  overflow: hidden;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: transparent;
+  border: none;
   border-radius: var(--r-btn);
+  cursor: pointer;
+  transition: color var(--motion);
 }
 
-.other-name {
-  flex: none;
-  font-size: var(--fs-sm);
+.onscreen-name:hover,
+.onscreen-chip.is-focus .onscreen-name {
   color: var(--text);
 }
 
-.other-branch {
-  min-width: 0;
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+@media (prefers-reduced-motion: reduce) {
+  .picker-btn,
+  .picker-chev,
+  .onscreen-name {
+    transition: none;
+  }
 }
 
 .icon-btn {
@@ -235,38 +377,6 @@
 .icon-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
-}
-
-.other-forget {
-  margin-right: var(--sp-1);
-}
-
-.other-forget:hover:not(:disabled) {
-  color: var(--err);
-}
-
-.forget-confirm {
-  display: flex;
-  flex: 1 1 auto;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-1);
-  min-width: 0;
-  padding: var(--sp-1) var(--sp-2);
-}
-
-.forget-question {
-  margin-right: auto;
-  font-size: var(--fs-sm);
-  color: var(--muted);
-}
-
-.forget-error {
-  flex: 1 1 100%;
-  margin: 0;
-  padding: 0 var(--sp-2) var(--sp-1);
-  font-size: var(--fs-xs);
-  color: var(--err);
 }
 
 .sidebar-empty {

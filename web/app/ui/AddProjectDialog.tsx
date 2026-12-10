@@ -80,7 +80,7 @@ export function AddProjectDialog({ open, onClose }: AddProjectDialogProps) {
     try {
       const project = await addProject(body);
       close();
-      window.location.hash = buildHash({ kind: "pane", project: project.key, pane: "opus" });
+      window.location.hash = buildHash({ kind: "pane", project: project.key, pane: "dashboard" });
     } catch (caught) {
       if (mode === "existing" && caught instanceof ApiError && caught.status === 409) {
         setError(caught.message);
