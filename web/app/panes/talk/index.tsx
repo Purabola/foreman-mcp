@@ -66,15 +66,31 @@ function dayLabel(day: string): string {
 
 // ── one conversation message ──
 
-function TalkMessage({ action }: { action: Action }) {
+export interface TalkMessageProps {
+  action: Action;
+  /**
+   * A short, read-only form for snapshots (the Dashboard): the first lines of
+   * the body only, clamped by CSS, and no "show more".
+   */
+  compact?: boolean;
+}
+
+/** Lines of body a compact message keeps before the CSS clamp. */
+const COMPACT_LINES = 3;
+
+export function TalkMessage({ action, compact = false }: TalkMessageProps) {
   const [expanded, setExpanded] = useState(false);
   const body =
     action.output !== undefined && action.output.length > 0
       ? `${action.title}\n${action.output}`
       : action.title;
   const lines = body.split("\n");
-  const collapsible = action.kind === "spec" && lines.length > SPEC_LINES;
-  const visible = collapsible && !expanded ? lines.slice(0, SPEC_LINES).join("\n") : body;
+  const collapsible = !compact && action.kind === "spec" && lines.length > SPEC_LINES;
+  const visible = compact
+    ? lines.slice(0, COMPACT_LINES).join("\n")
+    : collapsible && !expanded
+      ? lines.slice(0, SPEC_LINES).join("\n")
+      : body;
 
   // " -> tm3" comes from the target; a spec that carries only a task id still
   // reads as a task-level message.
@@ -83,7 +99,7 @@ function TalkMessage({ action }: { action: Action }) {
   const destination = action.target ?? (fromTask === action.actor ? undefined : fromTask);
 
   return (
-    <article className="talk-msg">
+    <article className={compact ? "talk-msg talk-msg-compact" : "talk-msg"}>
       <header className="talk-msg-head">
         {action.status !== "ok" && <StatusDot status={action.status} />}
         <span className="talk-msg-from">{actorName(action.actor)}</span>

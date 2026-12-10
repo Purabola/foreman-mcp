@@ -8,7 +8,10 @@ import { BuilderCard } from "../../ui/BuilderCard.tsx";
 import { PermissionCard } from "../../ui/PermissionCard.tsx";
 import { PlanBar } from "../../ui/PlanBar.tsx";
 import { QuestionCard } from "../../ui/QuestionCard.tsx";
+import { DiffsSnapshot } from "./DiffsSnapshot.tsx";
 import { RulesPanel } from "./RulesPanel.tsx";
+import { TalkSnapshot } from "./TalkSnapshot.tsx";
+import "./dash-row.css";
 
 /** The project with the most recent activity, for when the URL names none. */
 function newestProject(projects: Project[]): Project | undefined {
@@ -189,7 +192,12 @@ export function DashboardPane() {
         </a>
       </Panel>
 
-      <RulesPanel key={key} project={key} />
+      {/* Rules, the latest talk and the diffs, side by side (stacked on narrow windows). */}
+      <div className="dash-row">
+        <RulesPanel key={key} project={key} />
+        <TalkSnapshot key={`talk-${key}`} project={key} />
+        <DiffsSnapshot project={key} />
+      </div>
     </div>
   );
 }

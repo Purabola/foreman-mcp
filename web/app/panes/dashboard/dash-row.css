@@ -1,0 +1,138 @@
+/* The Dashboard's bottom row: Project rules, the Talk snapshot and the Diffs
+   snapshot side by side, stacked below 1100px. Each panel keeps its header
+   and scrolls its own body, so long content never grows the row.
+   Tokens only (web/app/tokens.css). */
+
+/* The Dashboard fills the main area, so the bottom row can take every pixel
+   the plan and builders leave: no empty band under it. */
+.pane:has(> .dash) {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+
+.pane > .dash {
+  flex: 1 1 auto;
+}
+
+.dash-row {
+  display: grid;
+  /* Grow into the space left under plan and builders (basis 0, so long
+     content never grows it), but never below about a third of the window. */
+  flex: 1 1 0;
+  /* Rules hold prose; the two snapshots hold rows that want the width. */
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--sp-3);
+  min-height: clamp(260px, calc((100vh - var(--statusbar-h)) / 3), 440px);
+}
+
+.dash-row > .panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.dash-row > .panel > .panel-head {
+  flex: none;
+}
+
+.dash-row > .panel > .panel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* Rules scroll with the panel body here, not in their own 320px box. */
+.dash-row .rules-text {
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+}
+
+/* ── snapshot panels ── */
+
+.dash-snap > .panel-body {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+.dash-snap-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: var(--sp-2) var(--sp-3);
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.dash-talk .talk-msg {
+  padding: var(--sp-1) 0;
+}
+
+.dash-talk .talk-msg + .talk-msg {
+  margin-top: 0;
+  border-top: 1px solid var(--border);
+}
+
+.dash-diffs .diffs-task-list {
+  margin: 0 calc(var(--sp-2) * -1);
+}
+
+.dash-snap-meta {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.dash-snap-empty {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+
+.dash-snap-error {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--err);
+  overflow-wrap: anywhere;
+}
+
+/* ── header link ── */
+
+.panel-title-link {
+  border-radius: var(--r-tag);
+  transition: color var(--motion);
+}
+
+.panel-title-link::after {
+  margin-left: var(--sp-1);
+  color: var(--faint);
+  content: "→" / "";
+  transition: color var(--motion);
+}
+
+.panel-title-link:hover,
+.panel-title-link:hover::after {
+  color: var(--accent);
+}
+
+/* ── narrow windows: one panel per row ── */
+
+@media (max-width: 1099px) {
+  .dash-row {
+    grid-template-columns: minmax(0, 1fr);
+    grid-auto-rows: clamp(220px, 40vh, 360px);
+    flex: none;
+    min-height: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panel-title-link,
+  .panel-title-link::after {
+    transition: none;
+  }
+}

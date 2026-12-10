@@ -209,7 +209,7 @@ export function RulesPanel({ project }: RulesPanelProps) {
   }
 
   return (
-    <Panel title="Project rules" right={right} className="rules-panel">
+    <Panel title="Project rules" right={right} className="rules-panel" region>
       {body}
     </Panel>
   );

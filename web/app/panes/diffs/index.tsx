@@ -11,12 +11,13 @@ import type { TagTone } from "../../ui/Tag.tsx";
 import { Button } from "../../ui/Button.tsx";
 import { DiffFile } from "../../ui/DiffFile.tsx";
 import { sampleTaskDiffs } from "./sampleDiffs.ts";
+import type { Totals } from "./totals.ts";
 import "./diffs.css";
 
 const REFRESH_MS = 10_000;
 
 /** The task states this pane lists, in the order the dot maps them. */
-const LISTED_STATES: readonly TaskState[] = ["running", "done", "stopped", "merged"];
+export const LISTED_STATES: readonly TaskState[] = ["running", "done", "stopped", "merged"];
 
 const DOT_STATUS: Record<string, ActionStatus> = {
   running: "running",
@@ -44,17 +45,12 @@ interface DiffEntry {
   fetchedAt?: number;
 }
 
-interface Totals {
-  added: number;
-  deleted: number;
-}
-
 /** How many list-total requests may run at once. */
 const TOTALS_CONCURRENCY = 2;
 /** How often the totals of running tasks in the list are fetched again. */
 const TOTALS_REFRESH_MS = 30_000;
 
-function isSampleMode(): boolean {
+export function isSampleMode(): boolean {
   if (typeof window === "undefined") return false;
   return new URLSearchParams(window.location.search).has("sample");
 }
@@ -116,7 +112,7 @@ function formatTime(at: number): string {
   return `${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
 }
 
-function sampleTotals(ids: string[]): Record<string, Totals> {
+export function sampleTotals(ids: readonly string[]): Record<string, Totals> {
   const totals: Record<string, Totals> = {};
   for (const id of ids) {
     const diff = sampleTaskDiffs[id];
@@ -292,40 +288,59 @@ function useTaskDiffs(
   return { entry: entry?.id === selectedId ? entry : undefined, totals };
 }
 
-function TaskRow({
-  builder,
-  selected,
-  totals,
-  onSelect,
-}: {
+/** Running, done, stopped and merged tasks of a project, newest first. */
+export function listedTasks(builders: readonly Builder[] | undefined, project: string | null): Builder[] {
+  if (builders === undefined) return [];
+  return builders
+    .filter((builder) => builder.project === project && LISTED_STATES.includes(builder.state))
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export type TaskRowProps = {
   builder: Builder;
-  selected: boolean;
   totals: Totals | null;
-  onSelect: (id: string) => void;
-}) {
+} & (
+  | { selected: boolean; onSelect: (id: string) => void; href?: undefined }
+  /** A link instead of a button: the row opens another view (the Dashboard's snapshot). */
+  | { href: string; selected?: undefined; onSelect?: undefined }
+);
+
+export function TaskRow(props: TaskRowProps) {
+  const { builder, totals } = props;
   const dot = DOT_STATUS[builder.state] ?? "ok";
+  const content = (
+    <>
+      <span className="diffs-task-top">
+        <StatusDot status={dot} label={builder.state} />
+        <Tag tone={STATE_TAG[builder.state] ?? "neutral"}>{builder.state}</Tag>
+        <span className="diffs-task-id">{builder.id}</span>
+        {totals !== null && (
+          <span className="diffs-task-counts">
+            <span className="diff-add-count">+{totals.added}</span>
+            <span className="diff-del-count">-{totals.deleted}</span>
+          </span>
+        )}
+      </span>
+      <span className="diffs-task-title">{builder.title}</span>
+    </>
+  );
   return (
     <li>
-      <button
-        type="button"
-        className="diffs-task"
-        aria-current={selected ? "true" : undefined}
-        title={builder.title}
-        onClick={() => onSelect(builder.id)}
-      >
-        <span className="diffs-task-top">
-          <StatusDot status={dot} label={builder.state} />
-          <Tag tone={STATE_TAG[builder.state] ?? "neutral"}>{builder.state}</Tag>
-          <span className="diffs-task-id">{builder.id}</span>
-          {totals !== null && (
-            <span className="diffs-task-counts">
-              <span className="diff-add-count">+{totals.added}</span>
-              <span className="diff-del-count">-{totals.deleted}</span>
-            </span>
-          )}
-        </span>
-        <span className="diffs-task-title">{builder.title}</span>
-      </button>
+      {props.href !== undefined ? (
+        <a className="diffs-task" href={props.href} title={builder.title}>
+          {content}
+        </a>
+      ) : (
+        <button
+          type="button"
+          className="diffs-task"
+          aria-current={props.selected ? "true" : undefined}
+          title={builder.title}
+          onClick={() => props.onSelect(builder.id)}
+        >
+          {content}
+        </button>
+      )}
     </li>
   );
 }
@@ -352,12 +367,7 @@ export function DiffsPane() {
   }, [projects, routedKey]);
 
   // Running, done, stopped and merged tasks of this project, newest first.
-  const tasks = useMemo(() => {
-    if (builders === undefined) return [];
-    return builders
-      .filter((builder) => builder.project === activeKey && LISTED_STATES.includes(builder.state))
-      .sort((a, b) => b.createdAt - a.createdAt);
-  }, [builders, activeKey]);
+  const tasks = useMemo(() => listedTasks(builders, activeKey), [builders, activeKey]);
 
   // A picked id only counts when it is a task of this project (in any state).
   // An id from another project, or one the snapshot does not know, is ignored.
