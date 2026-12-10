@@ -83,7 +83,7 @@ test("API-equivalent cost uses BUILDER_PRICES and bills reasoning as output", ()
 });
 
 test("a task's effort picks the model variant; without one the default pin applies", async () => {
-  assert.equal(C.builderModel(Date.UTC(2026, 11, 9, 12), "max"), `${C.ROUTES.deepseek}#high`, "max runs as high (EFFORT_CAP)");
+  assert.equal(C.builderModel(Date.UTC(2026, 11, 9, 12), "max"), `${C.ROUTES.ember}#high`, "max runs as high (EFFORT_CAP) on the default route");
   assert.equal(C.EFFORT_CAP, "high");
   assert.equal(C.cappedEffort("max", "max"), "max", "FOREMAN_EFFORT_CAP=max lets max through");
   assert.equal(C.cappedEffort("low"), "low");
@@ -179,4 +179,58 @@ test("a build task over its budget is not killed; the planner gets one event", (
     try { process.kill(-pid, "SIGKILL"); } catch {}
     C.setMeta(id, { state: "stopped", exitReported: true });
   }
+});
+
+test("cost labels and API prices follow the run's route", () => {
+  const tokens = { input: 100_000, output: 20_000, reasoning: 10_000, cacheRead: 1_000_000, cacheWrite: 5_000 };
+  const ev = { cost: 0, tokens };
+  // The old one-argument call keeps its value; deepseek and go use BUILDER_PRICES.
+  assert.equal(C.apiCost(tokens), C.apiCost(tokens, "deepseek"));
+  assert.equal(C.apiCost(tokens, "go").toFixed(4), "0.0360");
+  assert.equal(C.costText(ev, "go"), "$0.0000 (Go plan; ≈$0.0360 at API prices)");
+  assert.equal(C.costText(ev, "deepseek"), "$0.0000 (reported $0; ≈$0.0360 at API prices)");
+  // Muse Ember has no known price: no estimate, and no "Go plan" label.
+  assert.equal(C.apiCost(tokens, "ember"), 0);
+  assert.equal(C.costText(ev, "ember"), "$0.0000 (ember; no API price known)");
+  assert.equal(C.apiCost(tokens, null), 0, "an unknown route is 0, never a DeepSeek guess");
+  assert.equal(C.costText(ev, null), "$0.0000 (custom model; no API price known)");
+  // DeepSeek charges 2x in its peak hours (Wednesday 02:00 UTC is peak).
+  const peak = Date.UTC(2026, 11, 9, 2), offPeak = Date.UTC(2026, 11, 9, 12);
+  assert.equal(C.apiCost(tokens, "deepseek", peak).toFixed(4), "0.0720");
+  assert.equal(C.apiCost(tokens, "deepseek", new Date(offPeak).toISOString()).toFixed(4), "0.0360");
+  assert.equal(C.costText(ev, "deepseek", peak), "$0.0000 (reported $0; ≈$0.0720 at API prices)");
+});
+
+test("a build task's budget counts from the current run, not the first start", () => {
+  const id = task({ mode: "build", max_minutes: 30 });
+  const pid = fakeBuilder();
+  try {
+    // Started 40 min ago, but a reply restarted it 2 min ago.
+    C.setMeta(id, { state: "running", cwd: base, pid, started: minutesAgo(40), runStarted: minutesAgo(2),
+      progressAt: new Date().toISOString(), exitReported: false });
+    C.sweepExits();
+    assert.equal(inboxFor(id).filter((e) => /budget/.test(e.text || "")).length, 0, "no budget event for a fresh run");
+    assert.equal(C.meta(id).budgetReported, undefined);
+  } finally {
+    try { process.kill(-pid, "SIGKILL"); } catch {}
+    C.setMeta(id, { state: "stopped", exitReported: true });
+  }
+});
+
+test("questions from an earlier run, or auto-answered ones, do not stop a scout's clock", () => {
+  const id = task({ mode: "scout" });
+  const pid = fakeBuilder();
+  const dir = C.taskDir(id);
+  fs.mkdirSync(path.join(dir, "questions"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "answers"), { recursive: true });
+  // Asked in an earlier run, never answered.
+  C.writeJSON(path.join(dir, "questions", "q1.json"), { question: "old?", t: minutesAgo(30) });
+  // Asked in this run, auto-answered when the server gave up waiting.
+  C.writeJSON(path.join(dir, "questions", "q2.json"), { question: "new?", t: minutesAgo(5) });
+  C.writeJSON(path.join(dir, "answers", "q2.json"), { text: "use your default", auto: true });
+  C.setMeta(id, { state: "running", cwd: base, pid, runStarted: minutesAgo(11), exitReported: false });
+  try {
+    C.sweepExits();
+    assert.equal(C.meta(id).state, "done", "the time limit applies: no question of this run is open");
+  } finally { try { process.kill(-pid, "SIGKILL"); } catch {} }
 });
