@@ -1,0 +1,187 @@
+// Plugin actions: snapshot.js own/disown/answer/note, and the planner tool
+// ask_user (through a real MCP client). An answer the user sends reaches the
+// builder's wait_answer like any answer. No builder runs.
+import test, { after, before } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src");
+const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-actions-")));
+const home = path.join(base, "home");
+process.env.FOREMAN_HOME = home;
+process.env.FOREMAN_OPENCODE = "/bin/true";
+const env = { ...process.env, FOREMAN_HOME: home, FOREMAN_OPENCODE: "/bin/true" };
+
+const C = await import("../src/core.js");
+const O = await import("../src/owner.js");
+
+function repo(name) {
+  const dir = path.join(base, name);
+  fs.mkdirSync(dir, { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+  fs.writeFileSync(path.join(dir, "a.txt"), "a\n");
+  execFileSync("git", ["add", "-A"], { cwd: dir });
+  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one"], { cwd: dir });
+  return fs.realpathSync(dir);
+}
+function task(id, meta, questions = {}) {
+  const dir = path.join(home, "tasks", id);
+  fs.mkdirSync(path.join(dir, "questions"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "answers"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify({ id, title: `task ${id}`, mode: "build", files: [],
+    created: "2026-12-09T10:00:00.000Z", session: `ses_${id}`, ...meta }));
+  for (const [qid, q] of Object.entries(questions)) {
+    fs.writeFileSync(path.join(dir, "questions", `${qid}.json`), JSON.stringify({ options: ["a", "b"], my_default: "a", t: C.now(), ...q }));
+  }
+}
+const q = (id, qid) => JSON.parse(fs.readFileSync(path.join(home, "tasks", id, "questions", `${qid}.json`), "utf8"));
+const logLines = () => fs.readFileSync(C.LOG, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+const inboxEvents = () => fs.readdirSync(C.INBOX).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(C.INBOX, f), "utf8")));
+
+function snap(...args) {
+  const r = spawnSync(process.execPath, [path.join(SRC, "snapshot.js"), ...args], { env, encoding: "utf8" });
+  return { code: r.status, out: JSON.parse(r.stdout) };
+}
+
+const a = repo("a");
+const b = repo("b");
+task("tu", { project: a, state: "running", cwd: a }, { q1: { question: "Which name for the app?" }, q2: { question: "Tabs or spaces?" } });
+task("tn", { project: a, state: "running", cwd: a });
+task("tdone", { project: a, state: "done", cwd: a });
+task("tother", { project: b, state: "running", cwd: b }, { qb: { question: "b?" } });
+
+let planner, builder;
+const connect = async (role) => {
+  const c = new Client({ name: "test", version: "0" });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(SRC, "server.js"), role], cwd: a, stderr: "ignore", env }));
+  return c;
+};
+before(async () => { planner = await connect("planner"); builder = await connect("builder"); });
+after(async () => { await planner?.close(); await builder?.close(); fs.rmSync(base, { recursive: true, force: true }); });
+const call = async (client, name, args) => {
+  const r = await client.callTool({ name, arguments: args });
+  return { text: r.content.map((c) => c.text).join("\n"), isError: Boolean(r.isError) };
+};
+
+test("own and disown: the newest claim wins, only the holder can drop it", () => {
+  let r = snap("own", path.join(a), "ses_1");
+  assert.equal(r.code, 0);
+  assert.equal(r.out.ok, true);
+  assert.equal(r.out.project, a);
+  assert.equal(r.out.owner.session, "ses_1");
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(O.ownerFile(a), "utf8"))).sort(), ["at", "session"]);
+
+  r = snap("own", a, "ses_2");
+  assert.equal(O.readOwner(a).session, "ses_2");
+
+  r = snap("disown", a, "ses_1");
+  assert.equal(r.out.ok, true);
+  assert.equal(r.out.dropped, false);
+  assert.equal(O.readOwner(a).session, "ses_2");
+
+  r = snap("disown", a, "ses_2");
+  assert.equal(r.out.dropped, true);
+  assert.equal(O.readOwner(a), null);
+
+  r = snap("own", path.join(base, "not-a-repo"), "ses_1");
+  assert.equal(r.code, 0);
+  assert.equal(r.out.ok, false);
+  assert.match(r.out.error, /Not a git repository/);
+
+  r = snap("own", a);
+  assert.equal(r.code, 1, "missing argument");
+  assert.equal(r.out.ok, false);
+});
+
+test("ask_user refuses without a fresh owner and tells Opus to ask itself", async () => {
+  let r = await call(planner, "ask_user", { task_id: "tu", question_id: "q1", context: "The name shows on the home screen." });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /question dialog/);
+  assert.match(r.text, /answer\(task_id="tu", question_id="q1"/);
+  assert.equal(q("tu", "q1").forUser, undefined);
+
+  // A stale owner (3 minutes old) counts as no owner.
+  fs.mkdirSync(O.OWNERS, { recursive: true });
+  C.writeJSON(O.ownerFile(a), { session: "ses_old", at: new Date(Date.now() - 3 * 60_000).toISOString() });
+  r = await call(planner, "ask_user", { task_id: "tu", question_id: "q1", context: "x" });
+  assert.equal(r.isError, true);
+  assert.equal(q("tu", "q1").forUser, undefined);
+});
+
+test("ask_user marks the question for the user while a session owns the project", async () => {
+  O.claim(a, "ses_owner");
+  const r = await call(planner, "ask_user", { task_id: "tu", question_id: "q1", context: "The name shows on the home screen.", choices: ["Ballast", "Keel"] });
+  assert.equal(r.isError, false, r.text);
+  const saved = q("tu", "q1");
+  assert.equal(saved.forUser, true);
+  assert.equal(saved.context, "The name shows on the home screen.");
+  assert.deepEqual(saved.choices, ["Ballast", "Keel"]);
+  assert.equal(saved.question, "Which name for the app?", "the builder's question is kept");
+  assert.ok(logLines().some((l) => l.kind === "ask_user" && l.to === "tu" && l.qid === "q1"));
+
+  // Without choices, no choices field.
+  const r2 = await call(planner, "ask_user", { task_id: "tu", question_id: "q2", context: "Style." });
+  assert.equal(r2.isError, false);
+  assert.equal("choices" in q("tu", "q2"), false);
+});
+
+test("ask_user refuses unknown, answered and other-project questions", async () => {
+  O.claim(a, "ses_owner");
+  let r = await call(planner, "ask_user", { task_id: "tu", question_id: "qnope", context: "x" });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /No question qnope/);
+  r = await call(planner, "ask_user", { task_id: "tother", question_id: "qb", context: "x" });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /belongs to project/);
+  assert.equal(q("tother", "qb").forUser, undefined);
+});
+
+test("answer as the user: logged, Opus told, and the builder gets it like any answer", async () => {
+  const r = snap("answer", "tu", "q1", "Ballast");
+  assert.equal(r.code, 0);
+  assert.equal(r.out.ok, true, JSON.stringify(r.out));
+  const ans = JSON.parse(fs.readFileSync(path.join(home, "tasks", "tu", "answers", "q1.json"), "utf8"));
+  assert.equal(ans.text, "Ballast");
+  assert.equal(ans.by, "USER");
+  assert.ok(logLines().some((l) => l.from === "USER" && l.to === "tu" && l.kind === "answer" && l.text === "Ballast" && l.qid === "q1"));
+  assert.ok(inboxEvents().some((e) => e.task === "tu" && e.kind === "user_action" && /USER answered q1: Ballast/.test(e.text)));
+
+  const got = await call(builder, "wait_answer", { task_id: "tu", question_id: "q1" });
+  assert.match(got.text, /^ARCHITECT ANSWER: Ballast/);
+
+  // A second answer is refused, exit code still 0.
+  const again = snap("answer", "tu", "q1", "Keel");
+  assert.equal(again.code, 0);
+  assert.equal(again.out.ok, false);
+  assert.match(again.out.error, /already answered/);
+  const none = snap("answer", "tu", "qnope", "x");
+  assert.equal(none.out.ok, false);
+  assert.equal(snap("answer", "tu", "q2").code, 1, "missing text");
+});
+
+test("note as the user goes to a running builder; refused for a finished one", () => {
+  const r = snap("note", "tn", "Use the blue logo");
+  assert.equal(r.code, 0);
+  assert.equal(r.out.ok, true, JSON.stringify(r.out));
+  assert.ok(logLines().some((l) => l.from === "USER" && l.to === "tn" && l.kind === "note" && l.text === "Use the blue logo"));
+  assert.ok(inboxEvents().some((e) => e.task === "tn" && e.kind === "user_action" && /USER sent a note: Use the blue logo/.test(e.text)));
+
+  const done = snap("note", "tdone", "too late");
+  assert.equal(done.code, 0);
+  assert.equal(done.out.ok, false);
+  assert.match(done.out.error, /not running/);
+  assert.equal(snap("note", "nosuch", "x").out.ok, false);
+  assert.equal(snap("note", "tn").code, 1, "missing text");
+});
+
+test("stop prints ok:false for an unknown task, exit code 0", () => {
+  const r = snap("stop", "nosuch");
+  assert.equal(r.code, 0);
+  assert.equal(r.out.ok, false);
+});

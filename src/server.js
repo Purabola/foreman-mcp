@@ -14,6 +14,8 @@ import * as ops from "./ops.js";
 import { need } from "./ops.js";
 import * as R from "./rules.js";
 import * as RV from "./review.js";
+import * as O from "./owner.js";
+import { reviewingLabel, openQuestions, openQuestionsText, waitingLine, eventsText } from "./events.js";
 
 const role = process.argv[2] || "planner";
 const server = new McpServer({ name: `foreman-${role}`, version: "0.1.0" });
@@ -32,60 +34,8 @@ if (isEntry) {
   await server.connect(new StdioServerTransport());
 }
 
-// ─────────────────────── wait_any output helpers ───────────────────────
-function fmtEvent(e) {
-  const m = C.meta(e.task) || {};
-  if (e.kind === "user_action") return `USER ACTION on ${e.task} (${m.title}): ${e.text}`;
-  if (e.kind === "question") return `QUESTION from ${e.task} (${m.title}) — question_id ${e.qid}\n${e.question}\nOptions: ${(e.options || []).join(" | ") || "-"}\nBuilder's default: ${e.my_default}\n→ answer(task_id="${e.task}", question_id="${e.qid}", text=...)`;
-  if (e.kind === "done") return `DONE ${e.task} (${m.title})\nSummary: ${e.summary}\nRisks: ${e.risks || "-"}\nDefaults taken without your answer: ${(e.defaults || []).join("; ") || "none"}${m.branch ? `\nWorktree: ${m.cwd}` : ""}${e.artifacts?.length ? `\nArtifacts: ${e.artifacts.map((a) => path.resolve(m.cwd, a)).join(", ")}` : ""}\n→ call result("${e.task}") to review.`;
-  return `${e.kind.toUpperCase()} ${e.task} (${m.title}): ${e.text}`;
-}
-
-// "reviewing (round N/3)" for a task in the visual review loop.
-export function reviewingLabel(t) { return `reviewing (round ${t.review?.round || 1}/${RV.MAX_ROUNDS})`; }
-
-const runningTasks = () => C.allTasks().filter((t) => t.state === "running");
-
-// Questions with no answer yet, across the tasks that are running, oldest first.
-// A question file tasks/<id>/questions/<qid>.json with no matching
-// tasks/<id>/answers/<qid>.json is still waiting for the planner.
-export function openQuestions(tasks = runningTasks()) {
-  const out = [];
-  for (const m of tasks) {
-    const qd = path.join(C.taskDir(m.id), "questions");
-    let files = [];
-    try { files = fs.readdirSync(qd).filter((f) => f.endsWith(".json")); } catch { continue; }
-    for (const f of files) {
-      if (fs.existsSync(path.join(C.taskDir(m.id), "answers", f))) continue;
-      const q = C.readJSON(path.join(qd, f), {});
-      out.push({ kind: "question", task: m.id, qid: f.replace(/\.json$/, ""),
-        question: q.question || "", options: q.options || [], my_default: q.my_default || "", t: q.t || "" });
-    }
-  }
-  return out.sort((a, b) => String(a.t).localeCompare(String(b.t)));
-}
-
-// The OPEN QUESTIONS block for a wait_any result, or "". Questions already in the
-// same result as inbox events are not listed twice.
-export function openQuestionsText(events = [], open = openQuestions()) {
-  const shown = new Set(events.filter((e) => e.kind === "question").map((e) => `${e.task}/${e.qid}`));
-  const rest = open.filter((q) => !shown.has(`${q.task}/${q.qid}`));
-  return rest.length ? `OPEN QUESTIONS (not answered yet):\n\n${rest.map(fmtEvent).join("\n\n---\n\n")}` : "";
-}
-
-// wait_any's timeout line: a builder sitting on an unanswered question says so
-// instead of showing stale progress text.
-export function waitingLine(running, open = []) {
-  const newest = new Map();
-  for (const q of open) newest.set(q.task, q); // oldest first, so the newest wins
-  const parts = running.map((t) => {
-    const q = newest.get(t.id);
-    const what = q ? `waiting for your answer to ${q.qid}`
-      : t.state === "queued" ? "queued: " + t.waiting : t.state === "reviewing" ? reviewingLabel(t) : t.progress || "no progress note";
-    return `${t.id} (${t.title}, ${what})`;
-  });
-  return `No events yet. Still running: ${parts.join("; ")}. Call wait_any again.`;
-}
+// wait_any's text helpers live in src/events.js, shared with src/watch.js.
+export { reviewingLabel, openQuestions, openQuestionsText, waitingLine } from "./events.js";
 
 // ─────────────────────── placeholder warnings ───────────────────────
 // A spec may legitimately contain a marker like ${YYYYMMDD} (a run-id format),
@@ -293,9 +243,7 @@ function planner() {
         const open = openQuestions(running.filter((t) => t.state === "running"));
         if (files.length) {
           const evs = files.map((f) => { const e = C.readJSON(path.join(C.INBOX, f), null); fs.rmSync(path.join(C.INBOX, f), { force: true }); return e; }).filter(Boolean);
-          const text = evs.map(fmtEvent).join("\n\n---\n\n");
-          const block = openQuestionsText(evs, open);
-          return ok(block ? `${text}\n\n${block}` : text);
+          return ok(eventsText(evs, open));
         }
         if (!running.length) return ok("No builders running and no events.");
         if (Date.now() > end) {
@@ -310,6 +258,26 @@ function planner() {
   server.tool("answer", "Answer a builder's question. Unblocks it at once.",
     { task_id: z.string(), question_id: z.string(), text: z.string() },
     wrap(async ({ task_id, question_id, text }) => { ownOnly(task_id); return ok(await ops.answer({ task: task_id, questionId: question_id, text, by: "OPUS" })); }));
+
+  server.tool("ask_user",
+    "Pass an open builder question to the user as a product question: the foreman plugin shows them an answer card, their answer goes straight to the builder, and you get a [foreman] message with it. Use it for product decisions (what the user wants), not technical ones. Works only while the foreman plugin watches this project; otherwise it tells you to ask the user yourself.",
+    { task_id: z.string(), question_id: z.string(),
+      context: z.string().describe("One or two plain sentences for the user: what the builder is doing and why this choice matters"),
+      choices: z.array(z.string()).optional().describe("Answers the user can pick; default: the builder's options") },
+    wrap(async ({ task_id, question_id, context, choices }) => {
+      const m = need(task_id); ownOnly(task_id);
+      if (!/^[\w-]+$/.test(question_id)) return fail(`No question ${question_id} on task ${task_id}.`);
+      const qFile = path.join(C.taskDir(task_id), "questions", `${question_id}.json`);
+      const q = C.readJSON(qFile, null);
+      if (!q) return fail(`No question ${question_id} on task ${task_id}.`);
+      if (fs.existsSync(path.join(C.taskDir(task_id), "answers", `${question_id}.json`))) return fail(`Question ${question_id} on ${task_id} is already answered.`);
+      if (!O.ownerFresh(m.project)) {
+        return fail(`Not passed on: no foreman plugin is watching this project, so the user would not see a card. Ask the user yourself with your own question dialog, then send their reply with answer(task_id="${task_id}", question_id="${question_id}", text=...).`);
+      }
+      C.writeJSON(qFile, { ...q, forUser: true, context, ...(choices?.length ? { choices } : {}), forUserAt: C.now() });
+      C.log("OPUS", task_id, "ask_user", `${q.question}\ncontext: ${context}${choices?.length ? `\nchoices: ${choices.join(" | ")}` : ""}`, { qid: question_id });
+      return ok(`Passed ${question_id} to the user as an answer card. Their answer goes straight to the builder and you get a [foreman] message with it. Carry on with other work; do not answer it yourself.`);
+    }));
 
   server.tool("status", "List this project's open tasks, or show one task's recent steps and cost.",
     { task_id: z.string().optional() },

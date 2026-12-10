@@ -4,12 +4,33 @@
 //   snapshot.js detail <id>     one task: spec, steps, questions, result
 //   snapshot.js diff <id>       the task's unified diff
 //   snapshot.js stop <id>       stop a running builder (keeps its work)
+// Actions for the Claude Code plugin (docs/plugin-design.md, "Interfaces").
+// Each prints { ok: true, ... } or { ok: false, error }:
+//   snapshot.js own <dir> <sessionId>       this session owns the project
+//   snapshot.js disown <dir> <sessionId>    drop the claim if it is this session's
+//   snapshot.js answer <taskId> <qid> <text>  answer a builder question as the user
+//   snapshot.js note <taskId> <text>        a note from the user to a running builder
 import fs from "node:fs";
 import path from "node:path";
 import * as C from "./core.js";
+import * as ops from "./ops.js";
+import * as O from "./owner.js";
 
-const [cmd, arg] = process.argv.slice(2);
+const [cmd, arg, ...rest] = process.argv.slice(2);
 const print = (v) => process.stdout.write(JSON.stringify(v));
+// Missing arguments are the caller's bug: say so, exit code 1, return false.
+function hasArgs(n, usage) {
+  const given = [arg, ...rest].slice(0, n);
+  if (given.length === n && given.every((v) => v !== undefined && v !== "")) return true;
+  print({ ok: false, error: `usage: snapshot.js ${usage}` });
+  process.exitCode = 1;
+  return false;
+}
+// Run one plugin action: { ok: true, ...result } or { ok: false, error }, exit 0 either way.
+async function action(fn) {
+  try { print({ ok: true, ...(await fn()) }); }
+  catch (e) { print({ ok: false, error: String(e?.message || e) }); }
+}
 
 function repoOf(dir) { try { return C.repoRoot(dir); } catch { try { return C.git(dir, "rev-parse", "--show-toplevel"); } catch { return null; } } }
 function questions(id) {
@@ -65,9 +86,35 @@ if (cmd === "board") {
   }
   print({ diff: diff.slice(0, 90000), cut: diff.length > 90000 });
 } else if (cmd === "stop") {
-  const msg = await C.stopTask(arg, "stopped from dashboard");
-  C.sweepExits();
-  print({ ok: true, msg });
+  if (hasArgs(1, "stop <taskId>")) await action(async () => {
+    ops.need(arg);
+    const msg = await C.stopTask(arg, "stopped from dashboard");
+    C.sweepExits();
+    return { msg };
+  });
+} else if (cmd === "own") {
+  if (hasArgs(2, "own <dir> <sessionId>")) await action(async () => {
+    const project = C.repoRoot(path.resolve(arg));
+    return { project, owner: O.claim(project, rest[0]) };
+  });
+} else if (cmd === "disown") {
+  if (hasArgs(2, "disown <dir> <sessionId>")) await action(async () => {
+    const project = C.repoRoot(path.resolve(arg));
+    const dropped = O.drop(project, rest[0]);
+    return { project, dropped, owner: O.readOwner(project) };
+  });
+} else if (cmd === "answer") {
+  if (hasArgs(3, "answer <taskId> <qid> <text>")) await action(async () => {
+    const [qid, ...words] = rest;
+    if (!/^[\w-]+$/.test(qid)) throw new Error(`bad question id ${qid}`);
+    ops.need(arg);
+    const q = path.join(C.taskDir(arg), "questions", `${qid}.json`);
+    if (!fs.existsSync(q)) throw new Error(`no question ${qid} on task ${arg}`);
+    if (fs.existsSync(path.join(C.taskDir(arg), "answers", `${qid}.json`))) throw new Error(`question ${qid} is already answered`);
+    return { msg: await ops.answer({ task: arg, questionId: qid, text: words.join(" "), by: "USER" }) };
+  });
+} else if (cmd === "note") {
+  if (hasArgs(2, "note <taskId> <text>")) await action(async () => ({ msg: await ops.note({ task: arg, text: rest.join(" "), by: "USER" }) }));
 } else {
   print({ error: `unknown command ${cmd}` });
 }

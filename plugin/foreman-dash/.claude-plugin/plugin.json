@@ -1,1 +1,0 @@
-{ "name": "foreman-dash", "version": "0.1.0", "description": "Foreman dashboard: running DeepSeek builders, plan checklist, diffs, talk and token usage. Blocks edits while foreman mode is on.", "types": "./types/index.d.ts" }
