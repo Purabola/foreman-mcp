@@ -169,7 +169,7 @@ test("answer as the user: logged, no second wake for Opus, and the builder gets 
   assert.equal(snap("answer", "tu", "q2").code, 1, "missing text");
 });
 
-test("note as the user goes to a running builder; refused for a finished one", () => {
+test("note as the user goes to a running builder; a finished one saves it for reply", () => {
   const r = snap("note", "tn", "Use the blue logo");
   assert.equal(r.code, 0);
   assert.equal(r.out.ok, true, JSON.stringify(r.out));
@@ -178,8 +178,9 @@ test("note as the user goes to a running builder; refused for a finished one", (
 
   const done = snap("note", "tdone", "too late");
   assert.equal(done.code, 0);
-  assert.equal(done.out.ok, false);
-  assert.match(done.out.error, /not running/);
+  assert.equal(done.out.ok, true, JSON.stringify(done.out));
+  assert.match(done.out.msg, /tdone finished before the note arrived \(state done\)\. The note is saved/);
+  assert.ok(C.peekNotes("tdone").some((x) => x.text === "too late"), "the note is queued for the next reply");
   assert.equal(snap("note", "nosuch", "x").out.ok, false);
   assert.equal(snap("note", "tn").code, 1, "missing text");
 });

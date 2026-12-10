@@ -127,21 +127,50 @@ export async function reply({ task, text, by }) {
 
 export async function note({ task, text, by }) {
   const m = need(task);
-  if (m.state !== "running") throw new Error(`${task} is ${m.state}, not running. Use reply().`);
+  // Merged, discarded and failed tasks never run again (reply() handles
+  // failed ones by re-queuing): a note there would only be lost.
+  if (["merged", "discarded", "failed"].includes(m.state) || (m.state !== "running" && !["done", "stopped", "queued", "starting"].includes(m.state))) {
+    throw new Error(`${task} is ${m.state}, not running. Use reply().`);
+  }
   adopt(task, by);
   C.log(by, task, "note", text);
   userDid(task, by, `USER sent a note: ${text}`);
+  const savedFinished = (state) => `${task} finished before the note arrived (state ${state}). The note is saved and goes to the builder with your next reply("${task}", ...). Reply now if it changes the work.`;
+  const savedNotStarted = `${task} has not started yet; the note is saved and goes into its first prompt.`;
+  // A finished builder keeps the note for its next reply run instead of
+  // losing it (reply drains the same queue): the planner sent the note
+  // just as the builder finished.
+  if (["done", "stopped"].includes(m.state)) {
+    C.addNote(task, text, "note");
+    return savedFinished(m.state);
+  }
+  // Not started yet: launch() puts queued notes into the first prompt.
+  if (["queued", "starting"].includes(m.state)) {
+    C.addNote(task, text, "note");
+    return savedNotStarted;
+  }
   const msg = `ARCHITECT NOTE for task ${task} (read it, adjust your work, then carry on): ${text}`;
   if (C.steer(m.session, msg)) return "Note delivered; the builder sees it before its next step.";
   // Queue it under the settle lock, as reply does: a run that settled
   // meanwhile would never read it.
-  const queued = await underSettleLock(task, () => {
-    if (need(task).state !== "running") return false;
+  const settledState = await underSettleLock(task, () => {
+    const cur = need(task);
+    if (cur.state !== "running") return cur.state;
     C.addNote(task, text, "note");
-    return true;
+    return "running";
   });
-  if (!queued) throw new Error(`${task} is ${need(task).state} now: its run ended before the note could be queued. Use reply().`);
-  return "Could not reach the session directly, so the note is queued: the builder gets it with its next foreman tool call, or when this run ends.";
+  if (settledState === "running") return "Could not reach the session directly, so the note is queued: the builder gets it with its next foreman tool call, or when this run ends.";
+  // The run ended while the note was on its way: save it the same way.
+  const state = settledState;
+  if (["done", "stopped"].includes(state)) {
+    C.addNote(task, text, "note");
+    return savedFinished(state);
+  }
+  if (["queued", "starting"].includes(state)) {
+    C.addNote(task, text, "note");
+    return savedNotStarted;
+  }
+  throw new Error(`${task} is ${state} now: its run ended before the note could be queued. Use reply().`);
 }
 
 // Run fn under the task's settle lock (core.settleExit holds it while it takes
@@ -272,22 +301,36 @@ async function mergeOne(task_id, squash, by) {
   cleanup(m);
   C.setMeta(task_id, { state: "merged", ...(mergeCommit ? { mergeCommit } : {}) });
   C.log(by, task_id, "merged", m.title);
-  const planNote = C.advancePlan(m.project, m.plan_step, "merged");
+  // No plan advance here: merge() calls it after this task's tests pass
+  // (or right away when it runs no test_cmd), so a step never closes
+  // while main is red.
   const partial = m.state === "stopped" ? `\nnote: ${task_id} was stopped without done; merged its partial work` : "";
   const hooks = C.hookFailureNote(C.meta(task_id));
-  return `${task_id} merged (${m.title})${planNote ? ` — ${planNote}` : ""}${partial}${hooks ? `\nnote: ${hooks}` : ""}`;
+  return `${task_id} merged (${m.title})${partial}${hooks ? `\nnote: ${hooks}` : ""}`;
 }
 
 export async function merge({ taskIds, squash = false, testCmd, by }) {
   const out = [];
   const merged = [];
   for (const id of taskIds) {
-    try { out.push(await mergeOne(id, squash, by)); merged.push(id); }
+    let line;
+    try { line = await mergeOne(id, squash, by); merged.push(id); }
     catch (e) { out.push(`STOPPED: ${e.message}`); break; }
+    const m = need(id);
     if (testCmd) {
-      const m = need(id);
-      try { execSync(testCmd, { cwd: m.project, stdio: "pipe", timeout: 600000 }); out.push(`  tests pass after ${id}`); }
-      catch (e) { out.push(`  TESTS FAIL after ${id} (exit ${e.status}). Stopped merging.\n${C.clip(`${e.stdout || ""}${e.stderr || ""}`, 2500)}`); break; }
+      try { execSync(testCmd, { cwd: m.project, stdio: "pipe", timeout: 600000 }); }
+      catch (e) {
+        out.push(line);
+        out.push(`  TESTS FAIL after ${id} (exit ${e.status}). Stopped merging.\n${C.clip(`${e.stdout || ""}${e.stderr || ""}`, 2500)}`);
+        if (m.plan_step) out.push(`  plan step ${m.plan_step} stays open: tests failed after ${id}`);
+        break;
+      }
+      const planNote = C.advancePlan(m.project, m.plan_step, "merged");
+      out.push(`${line}${planNote ? ` — ${planNote}` : ""}`);
+      out.push(`  tests pass after ${id}`);
+    } else {
+      const planNote = C.advancePlan(m.project, m.plan_step, "merged");
+      out.push(`${line}${planNote ? ` — ${planNote}` : ""}`);
     }
   }
   const started = C.scheduleQueue();
