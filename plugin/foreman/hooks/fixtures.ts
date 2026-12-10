@@ -82,6 +82,17 @@ export type Record = {
   runs: string[][]
   watchers: string[][]
   ended: number
+  toasts: string[]
+  cancelled: string[]
+}
+
+/** What a test can change while it runs: the session id, snapshot.js and prompt.submit answers. */
+export type Control = {
+  sessionId: string
+  /** snapshot.js's answer for one argv; ok by default. */
+  snap: (argv: string[]) => unknown
+  /** prompt.submit's answer: the entered prompt by default, or { drop }. */
+  submit: (text: string) => { text: string } | { drop: string }
 }
 
 /**
@@ -89,19 +100,22 @@ export type Record = {
  * and a watcher whose output the test feeds line by line.
  */
 export function engine(on: On) {
-  const rec: Record = { status: [], placed: [], opened: [], closed: [], notified: [], submitted: [], runs: [], watchers: [], ended: 0 }
+  const rec: Record = { status: [], placed: [], opened: [], closed: [], notified: [], submitted: [], runs: [], watchers: [], ended: 0, toasts: [], cancelled: [] }
+  const ctl: Control = { sessionId: 'ses-1', snap: () => ({ ok: true, msg: 'ok' }), submit: text => ({ text }) }
   const clock = mock.clock(on, { now: Date.parse('2026-12-09T12:00:00.000Z') })
   let queue: string[] = []
   let ended = false
   let wake: (() => void) | null = null
 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('session.cwd', () => ({ value: '/repo' }))
-  on('session.id', () => ({ value: 'ses-1' }))
+  on('session.id', () => ({ value: ctl.sessionId }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
-  on('process.run', (_, e) => {
+  on('process.run', async (_, e) => {
     rec.runs.push([...e.argv])
-    return { value: { exitCode: 0, stdout: JSON.stringify({ ok: true, msg: 'ok' }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    const out = await ctl.snap([...e.argv])
+    return { value: { exitCode: 0, stdout: JSON.stringify(out), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('process.open', (_, e) => {
     rec.watchers.push([...e.argv])
@@ -120,11 +134,15 @@ export function engine(on: On) {
   on('ui.place', (_, e) => { rec.placed.push(e.id); return { value: { isPlaced: true as const, requestId: `row-${e.id}` } } })
   on('ui.open', (_, e) => { rec.opened.push(e.id); return { value: { isPlaced: true as const } } })
   on('ui.close', (_, e) => { rec.closed.push(e.id); return { value: undefined } })
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_, e) => { rec.toasts.push(e.text); return { value: undefined } })
   on('ui.log', () => ({ value: undefined }))
   on('ui.notify', (_, e) => { rec.notified.push({ text: e.text, title: e.title }); return { value: { isSent: true as const, channel: 'client' } } })
-  on('ui.cancelNotify', () => ({ value: { isSent: true } }))
-  on('prompt.submit', (_, e) => { rec.submitted.push({ text: e.text, wait: e.wait }); return { text: e.text } })
+  on('ui.cancelNotify', (_, e) => { rec.cancelled.push(e.key); return { value: { isSent: true } } })
+  on('prompt.submit', (_, e) => {
+    const r = ctl.submit(e.text)
+    if (!('drop' in r)) rec.submitted.push({ text: e.text, wait: e.wait })
+    return r
+  })
   on('skill.prompt', (_, e) => ({ text: e.text }))
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude Code.', scope: 'shared' as const }] }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
@@ -135,7 +153,13 @@ export function engine(on: On) {
     wake?.()
     await clock.settle()
   }
-  return { rec, clock, push }
+  /** The watcher process ends by itself (a crash, say). */
+  const exit = async () => {
+    ended = true
+    wake?.()
+    await clock.settle()
+  }
+  return { rec, clock, push, exit, ctl }
 }
 
 export const COMMAND = (command: string) => ({

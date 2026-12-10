@@ -83,18 +83,25 @@ function taskRow(ui: Ui, t: Task, isLast: boolean): RenderElement {
   )
 }
 
-/** The card once its tasks are merged: one line. */
+/** The card once its tasks are finished: one line. A check only when every task merged. */
 export function summaryLine(ui: Ui, name: string, tasks: Task[]): RenderElement {
   const { Box, Text } = ui
   const text = summaryText(name, tasks)
+  const allMerged = tasks.every(t => t.ui === 'merged')
   return (
     <Box borderStyle="round" borderColor="subtle" paddingX={1} flexDirection="row" gap="sm">
-      <Text color="success" bold>{MARK.merged}</Text>
+      <Text color={allMerged ? HUE.merged : HUE.failed} bold>{allMerged ? MARK.merged : MARK.failed}</Text>
       <Box flexShrink={1} minWidth={0}>
         <Text dimColor wrap="truncate-end"><Text bold color="text">{name}</Text>{text.slice(name.length)}</Text>
       </Box>
     </Box>
   )
+}
+
+/** A card whose tasks never came to this project's board (a scout, another repo). */
+export function notHereLine(ui: Ui): RenderElement {
+  const { Text } = ui
+  return <Text dimColor size="footnote">Not a build task in this project: no card here.</Text>
 }
 
 /** The phone's card: name, tasks, cost, then a mark and count per state. */
@@ -121,6 +128,8 @@ export function questionCard(ui: Ui, q: QuestionCard, acts: AskActs, canType: bo
   const body: RenderElement[] = []
   if (q.answer !== null) {
     body.push(<Text color="success">{MARK.merged} Sent to the builder: {q.answer}</Text>)
+  } else if (q.sending) {
+    body.push(<Text dimColor>Sending your answer to the builder…</Text>)
   } else if (q.isClosed) {
     body.push(<Text dimColor>Closed: the question was answered without you, or the builder stopped.</Text>)
   } else {

@@ -10,6 +10,14 @@ export const WEB = 'http://127.0.0.1:4319/'
 export const PANE = 'foreman'
 /** Events that arrive within this time go to Opus in one message. */
 export const WAKE_MS = 2000
+/** Waits before each new try to wake Opus after a failed one. */
+export const WAKE_RETRY_MS = [5000, 15000, 60000]
+/** An owner file older than this means no plugin watches the project (src/owner.js FRESH_MS). */
+export const FRESH_MS = 2 * 60_000
+/** A card whose tasks are still not on the board after this is not a build task of this project. */
+export const ORPHAN_MS = 20_000
+/** Without a plan, the run counts as finished only this long after the last delegate. */
+export const FINISH_QUIET_MS = 30_000
 
 /** The marks and theme keys of each state: colour is never the only signal. */
 export const MARK: Record<UiState, string> = {
@@ -184,9 +192,28 @@ export function countBy(tasks: Task[]): Record<UiState, number> {
   return c
 }
 
-/** A batch is finished when all its tasks are merged, or the plan finished and none of its tasks is still at work. */
-export const batchDone = (tasks: Task[], planFinished: boolean) =>
-  tasks.length > 0 && tasks.every(t => t.ui === 'merged' || (planFinished && t.ui === 'failed'))
+/**
+ * A batch is finished when all its tasks are merged, or the plan finished and none of its tasks is still at work.
+ * A card whose tasks never came to the board (orphan) counts as finished too.
+ */
+export const batchDone = (tasks: Task[], planFinished: boolean, orphan = false) =>
+  orphan || (tasks.length > 0 && tasks.every(t => t.ui === 'merged' || (planFinished && t.ui === 'failed')))
+
+/** A card that names task ids, none of them on the board ORPHAN_MS after it was placed (a scout, another repo). */
+export function batchOrphan(batch: { taskIds: string[]; at: number }, board: Task[] | null, now: number) {
+  if (!board || !batch.taskIds.length || now - batch.at < ORPHAN_MS) return false
+  return !batch.taskIds.some(id => board.some(t => t.id === id))
+}
+
+/** True when the owner file the board shows was refreshed in the last FRESH_MS. */
+export function ownerFresh(owner: { at: string } | null, now: number) {
+  if (!owner) return false
+  const t = Date.parse(owner.at)
+  return Number.isFinite(t) && now - t < FRESH_MS
+}
+
+/** A task that still runs or waits: the run is not finished while one is left. */
+const isActive = (t: Task) => t.ui === 'queued' || t.ui === 'building' || t.ui === 'review' || t.ui === 'asking'
 
 /** The collapsed card: "Ballast · 6 tasks merged · builders $0.28 · 19 min". */
 export function summaryText(name: string, tasks: Task[]) {
@@ -200,12 +227,19 @@ export function planCounts(plan: Plan | null) {
   return { done: steps.filter(s => s.status === 'done').length, total: steps.length }
 }
 
-/** Finished: every plan step done (or dropped, one done at least), or every task of the run merged after one. */
+/**
+ * Finished: every plan step done (or dropped, one done at least) and no task left at work;
+ * without a plan, one task of the run merged at least and none left at work.
+ */
 export function isFinished(b: Board, run: Task[]) {
+  if (run.some(isActive)) return false
   const { done, total } = planCounts(b.plan)
   if (b.plan && b.plan.steps.length) return total > 0 && done === total
-  return run.length > 0 && run.every(t => t.ui === 'merged')
+  return run.some(t => t.ui === 'merged')
 }
+
+/** Without plan steps, the finish waits FINISH_QUIET_MS after the last delegate. */
+export const hasPlan = (b: Board) => Boolean(b.plan && b.plan.steps.length)
 
 /** The wake message: the events text wait_any would have returned, behind one instruction line. */
 export function wakeText(chunks: string[]) {
@@ -226,6 +260,7 @@ const PHRASE: Record<string, string> = {
   STALLED: 'has stalled.',
   FAILED: 'failed.',
   STOPPED: 'stopped.',
+  USER: 'you acted on it.',
 }
 
 /** The chat's event lines for a [foreman] message: who, and what happened. */
@@ -234,7 +269,8 @@ export function eventLines(text: string): { title: string; phrase: string }[] {
   const answered = /^\[foreman\] The user answered product question \S+ from \S+ \((.*?)\): "([\s\S]*)"\. The answer/.exec(text)
   if (answered) return [{ title: answered[1] ?? '', phrase: `got your answer: ${answered[2] ?? ''}` }]
   const out: { title: string; phrase: string }[] = []
-  for (const m of text.matchAll(/^(DONE|QUESTION from|USER ACTION on|[A-Z_]+) (t[a-z0-9]+) \((.*?)\)/gm)) {
+  // The title ends at the ')' before ':', the line end or ' —': a title may hold ')' itself.
+  for (const m of text.matchAll(/^(DONE|QUESTION from|USER ACTION on|[A-Z_]+) (t[a-z0-9]+) \((.*?)\)(?::|$| —)/gm)) {
     const kind = (m[1] ?? '').split(' ')[0] ?? ''
     if (out.some(o => o.title === m[3] && o.phrase === (PHRASE[kind] ?? ''))) continue
     out.push({ title: m[3] || m[2] || '', phrase: PHRASE[kind] ?? `${kind.toLowerCase().replace(/_/g, ' ')}.` })

@@ -76,6 +76,12 @@ export type QuestionCard = {
   /** The question closed without the user (Opus answered, or the builder stopped). */
   isClosed: boolean
   error: string | null
+  /** True while the answer goes out: a second press is ignored. */
+  sending?: boolean
+  /** When the card's own notification went out (clock ms). */
+  notifiedAt?: number
+  /** When the 'Opus stopped' notification went out for it, once per question. */
+  stoppedAt?: number | null
 }
 
 export type EditWarning = { id: string; path: string }
@@ -97,6 +103,8 @@ declare module 'claude-code' {
       pending: Shaped<string[]>
       finish: Shaped<Finish>
       noteFor: string | null
+      /** Typed answers not sent yet, by card id. */
+      drafts: Shaped<Record<string, string>>
       flash: string | null
       error: string | null
     }

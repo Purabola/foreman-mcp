@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
-import { BATCH_RESULT, BOARD, BOARD_LINE, FINISHED_LINE, SKILL, engine } from './fixtures'
+import type { Task } from '../types'
+import { BATCH_RESULT, BATCH_TASKS, BOARD, BOARD_LINE, FINISHED_LINE, SKILL, boardOf, engine, line } from './fixtures'
 import { statusText } from './model'
 
 const placedRow = (id: string) => ({ plugin: 'foreman', component: 'Placed' as const, requestId: `row-${id}`, props: { id, plugin: 'foreman' } })
@@ -102,4 +103,129 @@ test('the status line counts this run only: old merged tasks are left out', asyn
   expect(BOARD.totals.merged).toBe(5)
   expect(statusText(BOARD.totals, 'peer')).toContain('read-only')
   expect(statusText({ asking: 0, building: 3, review: 2, merged: 0, queued: 0, failed: 0, cost: 0.14 })).toBe('3 building · 2 to review · $0.14')
+})
+
+// ── review fixes ──
+
+const NO_PLAN = (tasks: Task[]) => line({ ...boardOf(tasks), plan: null })
+
+test('a scout delegate or a delegate for another repo places no card', async ($, on) => {
+  const { rec } = engine(on)
+  on('tool.call', () => ({ result: {}, text: 'tscout001  started  Map the auth flow\nCall wait_any.' }))
+  await $.tool.call({ tool: 'mcp__foreman__delegate', title: 'x', spec: 'y', mode: 'scout' } as never)
+  await $.tool.call({ tool: 'mcp__foreman__delegate_batch', tasks: [{ key: 'a', title: 'x', spec: 'y', mode: 'scout' }] } as never)
+  const other = await $.tool.call({ tool: 'mcp__foreman__delegate', title: 'x', spec: 'y', project: '/other/repo' } as never)
+  expect(rec.placed.filter(id => id.startsWith('b-')).length).toBe(0)
+  expect(other.context?.some(c => c.includes('Do not call wait_any'))).toBe(true)
+  await $.tool.call({ tool: 'mcp__foreman__delegate', title: 'x', spec: 'y', project: '/repo/' } as never)
+  expect(rec.placed.filter(id => id.startsWith('b-')).length).toBe(1)
+})
+
+test('a card whose tasks never come to the board draws one line after 20 s, not "starting" forever', async ($, on) => {
+  const { rec, clock, push } = engine(on)
+  on('tool.call', () => ({ result: {}, text: 'tgone0001  started  Somewhere else\nCall wait_any.' }))
+  await $.tool.call({ tool: 'mcp__foreman__delegate', title: 'x', spec: 'y' } as never)
+  await push(BOARD_LINE)
+  const card = rec.placed.find(id => id.startsWith('b-'))!
+  const early = await $.ui.mount({ ...placedRow(card), surface: 'desktop' })
+  expect(await early.find({ type: 'Text', text: /Builders are starting/ })).toBeDefined()
+  await early.unmount()
+  await clock.advance(21_000)
+  const late = await $.ui.mount({ ...placedRow(card), surface: 'desktop' })
+  expect(await late.find({ type: 'Text', text: /Builders are starting/ })).toBeUndefined()
+  expect(await late.find({ type: 'Text', text: /Not a build task in this project/ })).toBeDefined()
+  await late.unmount()
+})
+
+test('without a plan, the finish waits 30 s after the last delegate and running tasks hold it; a failed task gets no check', async ($, on) => {
+  const { rec, clock, push } = engine(on)
+  on('tool.call', () => ({ result: {}, text: 'tdone0001  started  Done one\ntfail0001  started  Failed one' }))
+  const done = BATCH_TASKS[2]!
+  const a = { ...done, id: 'tdone0001', title: 'Done one' }
+  const b = { ...done, id: 'tfail0001', title: 'Failed one' }
+  await $.tool.call({ tool: 'mcp__foreman__delegate_batch', tasks: [] } as never)
+  await push(NO_PLAN([a, b]))
+  const finished = () => rec.notified.filter(n => n.text.includes('finished.')).length
+  // One merged, one still in review: not finished.
+  await push(NO_PLAN([{ ...a, ui: 'merged', state: 'merged' }, { ...b, ui: 'review', state: 'done' }]))
+  await clock.advance(31_000)
+  expect(finished()).toBe(0)
+  // One merged, one failed: finished, but only after the quiet time.
+  await $.tool.call({ tool: 'mcp__foreman__delegate_batch', tasks: [] } as never)
+  await push(NO_PLAN([{ ...a, ui: 'merged', state: 'merged' }, { ...b, ui: 'failed', state: 'failed' }]))
+  expect(finished()).toBe(0)
+  await clock.advance(31_000)
+  expect(finished()).toBe(1)
+  await push(NO_PLAN([{ ...a, ui: 'merged', state: 'merged', minutes: 3 }, { ...b, ui: 'failed', state: 'failed' }]))
+  expect(finished()).toBe(1)
+  const card = rec.placed.find(id => id.startsWith('b-'))!
+  const ui = await $.ui.mount({ ...placedRow(card), surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: '✕' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '✓' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('with a plan, every step done is not finished while a task still runs', async ($, on) => {
+  const { rec, push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  await push(line(boardOf([...BATCH_TASKS], ['done', 'done'])))
+  expect(rec.notified.some(n => n.text.startsWith('Plan finished.'))).toBe(false)
+  await push(FINISHED_LINE)
+  expect(rec.notified.some(n => n.text.startsWith('Plan finished.'))).toBe(true)
+})
+
+test('a closed question card opens again when its question returns; closing and answering cancel both notices', async ($, on) => {
+  const { rec, push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  const asked = () => rec.notified.filter(n => n.text.includes('Should `ballast hold 101`')).length
+  expect(asked()).toBe(1)
+  const card = 'q-tcli00001-q1'
+  const quiet = BATCH_TASKS.map(t => (t.id === 'tcli00001' ? { ...t, ui: 'building' as const, openQuestion: null } : t))
+  await push(line(boardOf(quiet)))
+  expect(rec.cancelled).toContain(card)
+  expect(rec.cancelled).toContain(`stopped-${card}`)
+  const closed = await $.ui.mount({ ...placedRow(card), surface: 'desktop' })
+  expect(await closed.find({ type: 'Text', text: /^Closed:/ })).toBeDefined()
+  await closed.unmount()
+  await push(BOARD_LINE)
+  expect(asked()).toBe(2)
+  const open = await $.ui.mount({ ...placedRow(card), surface: 'desktop' })
+  expect(await open.find({ type: 'Button', key: 'choice-1' })).toBeDefined()
+  rec.cancelled.length = 0
+  await open.press({ key: 'choice-1' })
+  expect(rec.cancelled).toContain(card)
+  expect(rec.cancelled).toContain(`stopped-${card}`)
+  await open.unmount()
+})
+
+test('a second press while the answer is sending does nothing', async ($, on) => {
+  const { rec, push, ctl } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  let release: () => void = () => undefined
+  const held = new Promise<void>(r => { release = r })
+  ctl.snap = async argv => { if (argv.includes('answer')) await held; return { ok: true } }
+  const ui = await $.ui.mount({ ...placedRow('q-tcli00001-q1'), surface: 'desktop' })
+  const first = ui.press({ key: 'choice-1' })
+  const second = ui.press({ key: 'choice-0' })
+  await new Promise(r => setTimeout(r, 20))
+  release()
+  await Promise.all([first, second])
+  expect(rec.runs.filter(r => r.includes('answer')).length).toBe(1)
+  expect(await ui.find({ type: 'Text', text: /Sent to the builder: Clamp to 100/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a typed answer is kept in session state, so a reload does not lose it', async ($, on) => {
+  const { push } = engine(on)
+  const kept: unknown[] = []
+  on('state.set', (_, e, next) => { if (e.key === 'drafts') kept.push(e.value); return next(e) })
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  const ui = await $.ui.mount({ ...placedRow('q-tcli00001-q1'), surface: 'terminal' })
+  await ui.input({ key: 'answer', text: 'Refuse, and say the range', kind: 'change' })
+  expect(JSON.stringify(kept)).toContain('Refuse, and say the range')
+  await ui.unmount()
 })
