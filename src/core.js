@@ -962,6 +962,7 @@ function timeLimitScoutLocked(m, limit) {
   inbox(m.id, "done", { summary, risks, artifacts: [], defaults: m.defaults || [] });
   log(m.id, "OPUS", "done", summary.slice(0, 2000));
   releaseClaims(m.id);
+  advancePlan(m.project, m.plan_step, "merged");
 }
 
 // ── notes and queued replies ──
@@ -975,6 +976,11 @@ export function takeNotes(id, kinds = ["note", "reply"]) {
   for (const x of pending) x.delivered = true;
   writeJSON(notesFile(id), n);
   return pending.map((x) => `ARCHITECT ${x.kind === "reply" ? "FOLLOW-UP" : "NOTE"}: ${x.text}`).join("\n\n");
+}
+// Undelivered notes without marking them delivered, so result() can warn
+// that a note is queued but has not reached the builder yet.
+export function peekNotes(id, kinds = ["note", "reply"]) {
+  return readNotes(id).filter((x) => !x.delivered && kinds.includes(x.kind));
 }
 
 // Parse OpenCode's JSON event stream: short lines for Opus, structured steps
@@ -1353,6 +1359,7 @@ export function scheduleQueue() {
       if (cur?.state !== "queued") { log("FOREMAN", m.id, "start", `start error ignored, the task is now ${cur?.state}: ${String(e.message).slice(0, 200)}`); continue; }
       setMeta(m.id, { state: "failed", waiting: String(e.message).slice(0, 300) });
       inbox(m.id, "stopped", { text: `Could not start: ${String(e.message).slice(0, 300)}` });
+      if (m.mode === "scout") advancePlan(m.project, m.plan_step, "merged");
     }
   }
   return started;
@@ -1485,6 +1492,7 @@ function settleLocked(m) {
   }
   const state = done ? "done" : "stopped";
   setMeta(m.id, { state, exitReported: true, exitCode: code });
+  if (m.mode === "scout") advancePlan(m.project, m.plan_step, "merged");
   if (!done) {
     const ev = events(m.id);
     if (!m.stopReason) inbox(m.id, "stopped", { text: `Builder process ended (exit ${code}) without calling done. Last text: ${ev.lastText.slice(0, 600)}` });
@@ -1594,8 +1602,11 @@ export function releaseClaims(id) {
   writeJSON(f, map);
 }
 
-// Move a plan step: "start" sets todo → doing; "merged" sets doing → done when
-// every task of that step is merged or discarded. Returns a note or "".
+// Move a plan step: "start" sets todo → doing, and done → doing again when a
+// new task starts in a finished step (a scout may finish before its step's
+// builds are even delegated); "merged" sets doing → done when every task of
+// that step is finished: merged or discarded, or a scout (which never merges)
+// in done, stopped, failed or discarded. Returns a note or "".
 export function advancePlan(project, stepId, why) {
   if (!stepId) return "";
   const plan = readPlan(project);
@@ -1606,8 +1617,14 @@ export function advancePlan(project, stepId, why) {
     st.status = "doing"; writePlan(project, plan); log("OPUS", "PLAN", "plan_step", `${stepId} → doing (first task started)`, { project });
     return `plan step ${stepId} → doing`;
   }
+  if (why === "start" && st.status === "done") {
+    st.status = "doing"; writePlan(project, plan); log("OPUS", "PLAN", "plan_step", `${stepId} → doing (new task started in a done step)`, { project });
+    return `plan step ${stepId} → doing`;
+  }
   if (why === "merged" && ["todo", "doing"].includes(st.status)) {
-    const left = allTasks().filter((t) => t.project === project && t.plan_step === stepId && !["merged", "discarded"].includes(t.state));
+    const finished = (t) => ["merged", "discarded"].includes(t.state)
+      || (t.mode === "scout" && ["done", "stopped", "failed", "discarded"].includes(t.state));
+    const left = allTasks().filter((t) => t.project === project && t.plan_step === stepId && !finished(t));
     if (left.length) return "";
     st.status = "done"; writePlan(project, plan); log("OPUS", "PLAN", "plan_step", `${stepId} → done (all its tasks merged)`, { project });
     return `plan step ${stepId} → done (all its tasks merged; set it back with plan_step if more is needed)`;

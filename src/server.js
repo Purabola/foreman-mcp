@@ -406,6 +406,8 @@ function planner() {
       const done = C.readJSON(path.join(C.taskDir(task_id), "done.json"), {});
       const ev = C.events(task_id);
       let out = `${otherLabel(task_id)}${m.id} ${m.title} [${m.state}] cost ${cost(m, ev)}\nSummary: ${done.summary || ev.lastText.slice(0, 1500) || "-"}\nRisks: ${done.risks || "-"}\n`;
+      const queuedNotes = C.peekNotes(task_id);
+      if (queuedNotes.length) out += `Queued note(s) not yet sent to the builder: ${queuedNotes.map((x) => x.text).join("\n\n").slice(0, 200)}. They go out with reply().\n`;
       if (m.mode === "scout") return ok(out + `\nFull answer:\n${C.clip(done.summary || ev.lastText, 8000)}`);
       const range = diffRange(m);
       if (range.note) return ok(out + `\n${range.note}`);

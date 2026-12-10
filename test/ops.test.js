@@ -99,12 +99,11 @@ test("answer() refuses a question the task does not have", async () => {
   await assert.rejects(() => ops.answer({ task: t, questionId: "q404", text: "x", by: "USER" }), { message: `No question q404 on ${t}` });
 });
 
-test("note() on a queued task throws the not-running message", async () => {
+test("note() on a queued task saves the note for its first prompt", async () => {
   const t = makeTask();
-  await assert.rejects(
-    () => ops.note({ task: t, text: "heads up", by: "USER" }),
-    { message: `${t} is queued, not running. Use reply().` },
-  );
+  const result = await ops.note({ task: t, text: "heads up", by: "USER" });
+  assert.equal(result, `${t} has not started yet; the note is saved and goes into its first prompt.`);
+  assert.match(C.takeNotes(t), /heads up/);
 });
 
 test("message() on a queued task goes the reply() path", async () => {
