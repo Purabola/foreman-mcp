@@ -12,7 +12,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { MODELS, MODEL_KEYS, CORE_PATH, BUILDERS_DIR, parseArgs, listTasks, loadTask, benchRoot, latestResults, writeJson, stamp } from "./lib/common.mjs";
+import { MODELS, MODEL_KEYS, DEFAULT_MODELS, CORE_PATH, BUILDERS_DIR, parseArgs, listTasks, loadTask, benchRoot, latestResults, writeJson, stamp } from "./lib/common.mjs";
 import { buildPlan, runMatrix } from "./lib/matrix.mjs";
 
 const USAGE = "usage: node bench/builders/matrix.mjs [--tasks a,b] [--models deepseek,ember] [--reps 2] [--parallel 4] [--root dir] [--dry-run] [--allow-peak]";
@@ -23,7 +23,9 @@ async function main(argv) {
   const tasks = args.tasks || listTasks();
   if (!tasks.length) throw new Error("no tasks found");
   for (const t of tasks) loadTask(t); // fail early on a missing task
-  const models = args.models || MODEL_KEYS;
+  const models = args.models || DEFAULT_MODELS;
+  const unknown = models.filter((m) => !MODELS[m]);
+  if (unknown.length) throw new Error(`unknown model key(s) ${unknown.join(", ")}; known: ${MODEL_KEYS.join(", ")}`);
   for (const m of models) if (!MODELS[m]) throw new Error(`unknown model ${m} (models: ${MODEL_KEYS.join(", ")})`);
   const reps = args.reps ?? 2;
   const parallel = args.parallel ?? 4;

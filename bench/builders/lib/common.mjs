@@ -17,8 +17,14 @@ export const REVIEW_PATH = path.join(REPO_DIR, "src", "review.js");
 export const MODELS = {
   deepseek: "deepseek/deepseek-flash",
   ember: "meta/muse-ember-1.1",
+  // Effort variants of Ember, for effort tests. foreman keeps a pinned
+  // variant (it adds #high only to a model without one).
+  "ember-xhigh": "meta/muse-ember-1.1#xhigh",
+  "ember-max": "meta/muse-ember-1.1#max",
 };
 export const MODEL_KEYS = Object.keys(MODELS);
+// What a plain matrix runs and what the judge pairs by default.
+export const DEFAULT_MODELS = ["deepseek", "ember"];
 
 // What the harness tells a builder that asks the architect a question.
 export const NO_ARCHITECT = "No architect is available in this run: use your default and say so in risks.";

@@ -84,7 +84,7 @@ function printDryRun({ task, args, rep, root, runId, runDir, capMin, deps, forem
       .map(([k, v]) => `  ${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`),
     "",
     "env:",
-    `  FOREMAN_MODEL=${foremanModel} (builder runs as ${variant ? `${foremanModel}#${variant}` : foremanModel})`,
+    `  FOREMAN_MODEL=${foremanModel} (builder runs as ${variant && !foremanModel.includes("#") ? `${foremanModel}#${variant}` : foremanModel})`,
     `  FOREMAN_HOME=${process.env.FOREMAN_HOME || `${path.join(os.homedir(), ".foreman")} (default)`}`,
     `  FOREMAN_OPENCODE=${process.env.FOREMAN_OPENCODE || "(newest installed OpenCode CLI)"}`,
     "",

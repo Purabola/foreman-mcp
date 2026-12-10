@@ -38,10 +38,13 @@ export function mean(values) {
   return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
 }
 
+// W/T/L for the default pair only (<task>-r<i>.json); other pairs such as
+// ember vs ember-max are listed apart, so they never mix into these counts.
+const DEFAULT_JUDGE = /^(.+)-r(\d+)\.json$/;
 function judgeCounts(root, task, model) {
   const out = { wins: 0, ties: 0, losses: 0, pairs: 0 };
   let names = [];
-  try { names = fs.readdirSync(path.join(root, "judge")).filter((n) => n.startsWith(`${task}-r`) && n.endsWith(".json")); } catch { return out; }
+  try { names = fs.readdirSync(path.join(root, "judge")).filter((n) => { const m = n.match(DEFAULT_JUDGE); return m && m[1] === task; }); } catch { return out; }
   for (const n of names) {
     const j = readJson(path.join(root, "judge", n));
     if (!j || j.task !== task || !j.runs?.[model]) continue;
@@ -51,6 +54,17 @@ function judgeCounts(root, task, model) {
     else out.losses += 1;
   }
   return out;
+}
+
+// Judge files of non-default pairs: <task>-r<i>-<a>-vs-<b>.json.
+function otherJudgePairs(root) {
+  let names = [];
+  try { names = fs.readdirSync(path.join(root, "judge")).filter((n) => n.endsWith(".json") && n.includes("-vs-")).sort(); } catch { return []; }
+  const total = (s) => (s ? ["correctness", "edgeCases", "quality", "completeness"].reduce((a, d) => a + (s[d] || 0), 0) : null);
+  return names.map((n) => readJson(path.join(root, "judge", n))).filter(Boolean).map((j) => ({
+    task: j.task, rep: j.rep, models: j.models || Object.keys(j.runs || {}), winner: j.winner, agreed: j.agreed,
+    scores: Object.fromEntries((j.models || Object.keys(j.runs || {})).map((m) => [m, total(j.scores?.[m])])),
+  }));
 }
 
 function summarize(rows) {
@@ -78,6 +92,7 @@ export function buildReport(root) {
       for (const k of ["wins", "ties", "losses", "pairs"]) perModel[model].judge[k] += out.tasks[task][model].judge[k];
     }
   }
+  out.otherPairs = otherJudgePairs(root);
   for (const model of Object.keys(perModel).sort()) {
     const { rows, judge } = perModel[model];
     const sums = Object.fromEntries(SUM_KEYS.map((k) => [k, rows.reduce((a, r) => a + (r[k] || 0), 0)]));
@@ -113,6 +128,14 @@ export function renderMarkdown(report) {
     "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
   for (const [model, t] of Object.entries(report.totals)) {
     lines.push(`| ${model} | ${t.runs} | ${fmt(t.wallMin, 1)} | ${fmt(t.meanWallMin, 1)} | ${money(t.cost)} | ${fmt(t.tokIn, 0)} | ${fmt(t.tokOut, 0)} | ${fmt(t.outTokPerMin, 0)} | ${t.toolCalls} | ${t.toolErrors} | ${t.questions} | ${t.kills} | ${t.stray} | ${pct(t.hiddenPassRate)} | ${t.testRuns ? `${t.testPasses}/${t.testRuns}` : "-"} | ${t.judge.pairs ? `${t.judge.wins}/${t.judge.ties}/${t.judge.losses}` : "-"} | ${t.capHits} |`);
+  }
+  if (report.otherPairs?.length) {
+    lines.push("", "## Other judged pairs", "", "Scores are the mean of both orders, summed over the four dimensions (out of 40).", "",
+      "| task | rep | pair | winner | orders agreed | score A | score B |", "|---|---|---|---|---|---|---|");
+    for (const p of report.otherPairs) {
+      const [a, b] = p.models;
+      lines.push(`| ${p.task} | ${p.rep} | ${a} vs ${b} | ${p.winner} | ${p.agreed ? "yes" : "no"} | ${fmt(p.scores[a], 1)} | ${fmt(p.scores[b], 1)} |`);
+    }
   }
   return `${lines.join("\n")}\n`;
 }

@@ -9,19 +9,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runJudge, extractJsonObject, unwrapResultEnvelope, JUDGE_MODEL } from "../../lib/grade/judge.mjs";
-import { MODELS, readJson, writeJson } from "./common.mjs";
+import { MODELS, DEFAULT_MODELS, readJson, writeJson } from "./common.mjs";
 
 export const DIMENSIONS = ["correctness", "edgeCases", "quality", "completeness"];
-export const PAIR_MODELS = ["deepseek", "ember"];
+export const PAIR_MODELS = DEFAULT_MODELS;
 const SIDES = ["A", "B"];
 
-// Pairs for one task: deepseek rep i with ember rep i, both finished.
-export function pairsFor(results, task) {
+// Pairs for one task: model A rep i with model B rep i, both finished
+// (deepseek and ember unless `models` names two other keys).
+export function pairsFor(results, task, models = PAIR_MODELS) {
   const pairs = [];
   const reps = new Set([...results.values()].filter((r) => r.task === task).map((r) => r.rep));
   for (const rep of [...reps].sort((a, b) => a - b)) {
-    const runs = Object.fromEntries(PAIR_MODELS.map((m) => [m, results.get(`${task}|${m}|${rep}`)]));
-    if (PAIR_MODELS.every((m) => runs[m])) pairs.push({ task, rep, runs });
+    const runs = Object.fromEntries(models.map((m) => [m, results.get(`${task}|${m}|${rep}`)]));
+    if (models.every((m) => runs[m])) pairs.push({ task, rep, runs, models: [...models] });
   }
   return pairs;
 }
@@ -126,9 +127,9 @@ export function combine(orders) {
 }
 
 // Mean score per model over both orders.
-function meanScores(orders) {
+function meanScores(orders, models) {
   const out = {};
-  for (const m of PAIR_MODELS) {
+  for (const m of models) {
     const rows = orders.map((o) => o.scores[SIDES.find((s) => o.labels[s] === m)]);
     out[m] = Object.fromEntries(DIMENSIONS.map((d) => [d, rows.reduce((s, r) => s + r[d], 0) / rows.length]));
   }
@@ -147,8 +148,9 @@ async function askOnce(prompt, tempDir, judgeFn) {
 // Judge one pair, both orders. `firstA` fixes which model is A in the first
 // order (random when not given).
 export async function judgePair({ pair, kind, spec, judgeFn = runJudge, firstA = null }) {
-  const a1 = firstA ?? PAIR_MODELS[crypto.randomInt(2)];
-  const b1 = PAIR_MODELS.find((m) => m !== a1);
+  const models = pair.models || Object.keys(pair.runs);
+  const a1 = firstA ?? models[crypto.randomInt(2)];
+  const b1 = models.find((m) => m !== a1);
   const orders = [];
   for (const labels of [{ A: a1, B: b1 }, { A: b1, B: a1 }]) {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-judge-"));
@@ -164,11 +166,15 @@ export async function judgePair({ pair, kind, spec, judgeFn = runJudge, firstA =
   const verdict = combine(orders);
   return {
     task: pair.task, rep: pair.rep, kind, judgeModel: orders.some((o) => o.stub) ? "stub" : JUDGE_MODEL,
-    runs: Object.fromEntries(PAIR_MODELS.map((m) => [m, pair.runs[m].runId])),
-    orders, ...verdict, scores: meanScores(orders), at: new Date().toISOString(),
+    models, runs: Object.fromEntries(models.map((m) => [m, pair.runs[m].runId])),
+    orders, ...verdict, scores: meanScores(orders, models), at: new Date().toISOString(),
   };
 }
 
-export const judgeFile = (root, task, rep) => path.join(root, "judge", `${task}-r${rep}.json`);
-export const readJudge = (root, task, rep) => readJson(judgeFile(root, task, rep));
-export const saveJudge = (root, record) => writeJson(judgeFile(root, record.task, record.rep), record);
+// The default pair keeps the plain name <task>-r<i>.json; any other pair gets
+// <task>-r<i>-<a>-vs-<b>.json, so it never replaces or mixes with it.
+const isDefaultPair = (models) => !models || (models.length === 2 && models[0] === PAIR_MODELS[0] && models[1] === PAIR_MODELS[1]);
+export const judgeFile = (root, task, rep, models = null) =>
+  path.join(root, "judge", isDefaultPair(models) ? `${task}-r${rep}.json` : `${task}-r${rep}-${models.join("-vs-")}.json`);
+export const readJudge = (root, task, rep, models = null) => readJson(judgeFile(root, task, rep, models));
+export const saveJudge = (root, record) => writeJson(judgeFile(root, record.task, record.rep, record.models), record);
