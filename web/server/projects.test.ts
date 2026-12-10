@@ -241,15 +241,98 @@ test("a broken projects.json reads as empty instead of throwing", () => {
   assert.deepEqual(readProjects(home), []);
 });
 
-test("isBenchRoot matches the bench folders and any /foreman-bench/ path, nothing else", () => {
+test("isBenchRoot matches only the two bench folders in the user's home", () => {
   const homeDir = "/Users/someone";
   assert.equal(isBenchRoot("/Users/someone/foreman-bench/runs/20261209-F-apzx/ws", homeDir), true);
   assert.equal(isBenchRoot("/Users/someone/foreman-bench/builders/runs/x/project", homeDir), true);
   assert.equal(isBenchRoot("/Users/someone/.foreman-bench/runs/x/ws", homeDir), true);
   assert.equal(isBenchRoot("/Users/someone/foreman-bench", homeDir), true);
-  assert.equal(isBenchRoot("/private/tmp/elsewhere/foreman-bench/ws", homeDir), true);
+  // A real project may have a foreman-bench folder somewhere in its path.
+  assert.equal(isBenchRoot("/private/tmp/elsewhere/foreman-bench/ws", homeDir), false);
+  assert.equal(isBenchRoot("/Users/someone/code/foreman-bench/app", homeDir), false);
+  assert.equal(isBenchRoot("/Users/someone/code/app/.foreman-bench/x", homeDir), false);
   assert.equal(isBenchRoot("/Users/someone/code/foreman-mcp", homeDir), false);
   assert.equal(isBenchRoot("/Users/someone/code/foreman-bench-notes", homeDir), false);
   assert.equal(isBenchRoot("/Users/someone/foreman-benchmarks/app", homeDir), false);
   assert.equal(isBenchRoot("", homeDir), false);
+});
+
+test("a bench folder is refused with a 400 before any git write; a foreman-bench folder elsewhere is a project", () => {
+  const home = tmp("foreman-projects-home-");
+  const homeDir = tmp("foreman-projects-user-");
+  const projects = createProjects({ home, homeDir });
+
+  const plain = path.join(homeDir, "foreman-bench", "runs", "x", "ws");
+  fs.mkdirSync(plain, { recursive: true });
+  const refused = gitError(() => projects.add({ mode: "existing", path: plain, init: true }));
+  assert.equal(refused.status, 400);
+  assert.match(refused.message, /Bench folders/);
+  assert.equal(fs.existsSync(path.join(plain, ".git")), false, "no git init");
+  assert.equal(fs.existsSync(path.join(plain, ".gitignore")), false, "no first commit");
+
+  const repo = path.join(homeDir, ".foreman-bench", "runs", "y", "ws");
+  initRepo(repo, false);
+  const noCommit = gitError(() => projects.add({ mode: "existing", path: repo, init: true }));
+  assert.equal(noCommit.status, 400);
+  assert.equal(hasHead(repo), false, "no first commit in a bench repo");
+
+  const created = gitError(() => projects.add({ mode: "new", parent: path.join(homeDir, "foreman-bench"), name: "App" }));
+  assert.equal(created.status, 400);
+  assert.equal(fs.existsSync(path.join(homeDir, "foreman-bench", "App")), false, "no folder made");
+  assert.deepEqual(readProjects(home), [], "nothing registered");
+
+  // The same folder name away from the home is an ordinary project.
+  const elsewhere = path.join(homeDir, "code", "foreman-bench", "app");
+  initRepo(elsewhere, true);
+  assert.equal(projects.add({ mode: "existing", path: elsewhere }).root, elsewhere);
+});
+
+test("init of a plain folder through a symlink registers the real top-level path, once", () => {
+  const home = tmp("foreman-projects-home-");
+  const real = tmp("foreman-projects-real-");
+  const links = tmp("foreman-projects-links-");
+  const link = path.join(links, "alias");
+  fs.symlinkSync(real, link);
+  const projects = createProjects({ home });
+
+  const entry = projects.add({ mode: "existing", path: link, init: true });
+  assert.equal(entry.root, real, "the real path, not the symlink");
+  assert.equal(hasHead(real), true);
+
+  // The real folder and the alias are the same project.
+  assert.equal(projects.add({ mode: "existing", path: real }).root, real);
+  assert.equal(projects.add({ mode: "existing", path: link }).root, real);
+  assert.equal(readProjects(home).length, 1);
+});
+
+test("a new project whose first commit fails leaves no folder behind", () => {
+  const home = tmp("foreman-projects-home-");
+  const parent = tmp("foreman-projects-parent-");
+  const emptyHome = tmp("foreman-projects-nouser-");
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: emptyHome,
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: "",
+    GIT_AUTHOR_EMAIL: "",
+    GIT_COMMITTER_NAME: "",
+    GIT_COMMITTER_EMAIL: "",
+  };
+  const broken = createProjects({ home, env });
+
+  const failed = gitError(() => broken.add({ mode: "new", parent, name: "Fresh" }));
+  assert.equal(failed.status, 400);
+  assert.equal(fs.existsSync(path.join(parent, "Fresh")), false, "the folder it made is gone");
+
+  // An empty folder it adopted stays, and stays empty.
+  fs.mkdirSync(path.join(parent, "Adopted"));
+  gitError(() => broken.add({ mode: "new", parent, name: "Adopted" }));
+  assert.deepEqual(fs.readdirSync(path.join(parent, "Adopted")), []);
+
+  // So the same name works once git can commit.
+  const working = createProjects({ home });
+  assert.equal(working.add({ mode: "new", parent, name: "Fresh" }).root, path.join(parent, "Fresh"));
+  assert.equal(working.add({ mode: "new", parent, name: "Adopted" }).root, path.join(parent, "Adopted"));
+  assert.equal(readProjects(home).length, 2);
 });
