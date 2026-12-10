@@ -1602,9 +1602,11 @@ export function releaseClaims(id) {
   writeJSON(f, map);
 }
 
-// Move a plan step: "start" sets todo → doing; "merged" sets doing → done when
-// every task of that step is finished: merged or discarded, or a scout (which
-// never merges) in done, stopped, failed or discarded. Returns a note or "".
+// Move a plan step: "start" sets todo → doing, and done → doing again when a
+// new task starts in a finished step (a scout may finish before its step's
+// builds are even delegated); "merged" sets doing → done when every task of
+// that step is finished: merged or discarded, or a scout (which never merges)
+// in done, stopped, failed or discarded. Returns a note or "".
 export function advancePlan(project, stepId, why) {
   if (!stepId) return "";
   const plan = readPlan(project);
@@ -1613,6 +1615,10 @@ export function advancePlan(project, stepId, why) {
   if (!st) return "";
   if (why === "start" && st.status === "todo") {
     st.status = "doing"; writePlan(project, plan); log("OPUS", "PLAN", "plan_step", `${stepId} → doing (first task started)`, { project });
+    return `plan step ${stepId} → doing`;
+  }
+  if (why === "start" && st.status === "done") {
+    st.status = "doing"; writePlan(project, plan); log("OPUS", "PLAN", "plan_step", `${stepId} → doing (new task started in a done step)`, { project });
     return `plan step ${stepId} → doing`;
   }
   if (why === "merged" && ["todo", "doing"].includes(st.status)) {

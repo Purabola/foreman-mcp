@@ -149,6 +149,37 @@ test("a scout settling as done closes its step when it is the last task", () => 
   assert.equal(planStatus(proj), "done");
 });
 
+test("a scout finishing first closes its step, a new build reopens it, and merging that build closes it again", async () => {
+  const proj = repo();
+  writeDoingPlan(proj);
+  plainTask(proj, { mode: "scout", plan_step: "s1", state: "done" });
+  assert.match(C.advancePlan(proj, "s1", "merged"), /plan step s1 → done/);
+  assert.equal(planStatus(proj), "done");
+
+  // The build task for this step is delegated afterwards; starting it (what
+  // launch() calls advancePlan with) puts the step back to doing.
+  const build = builtTask(proj, { plan_step: "s1" });
+  assert.equal(C.advancePlan(proj, "s1", "start"), "plan step s1 → doing");
+  assert.equal(planStatus(proj), "doing");
+  const log = fs.readFileSync(C.LOG, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const reopen = [...log].reverse().find((l) => l.kind === "plan_step" && /new task started in a done step/.test(l.text || ""));
+  assert.ok(reopen, "the reopen is logged");
+
+  const out = await ops.merge({ taskIds: [build], by: "OPUS" });
+  assert.match(out, /plan step s1 → done/);
+  assert.equal(planStatus(proj), "done");
+});
+
+test("a new task starting in a step set done by hand reopens it to doing", () => {
+  const proj = repo();
+  C.writePlan(proj, { goal: "g", steps: [{ id: "s1", title: "step s1", status: "done" }] });
+  assert.equal(C.advancePlan(proj, "s1", "start"), "plan step s1 → doing");
+  assert.equal(planStatus(proj), "doing");
+  // Starting another task while doing changes nothing.
+  assert.equal(C.advancePlan(proj, "s1", "start"), "");
+  assert.equal(planStatus(proj), "doing");
+});
+
 test("note() on a done task saves the note and says when it found it finished", async () => {
   const proj = repo();
   const id = plainTask(proj, { state: "done" });
