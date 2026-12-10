@@ -399,9 +399,9 @@ function planner() {
       return ok(`${otherLabel(task_id)}${m.id} ${m.state} ${m.mode}${m.effort ? ` effort ${m.effort}${C.cappedEffort(m.effort) !== m.effort ? ` (runs as ${C.cappedEffort(m.effort)})` : ""}` : ""} cost ${cost(m, ev)}\nprogress: ${m.progress || "-"}\nlast steps:\n${ev.lines.slice(-15).join("\n")}`);
     }));
 
-  server.tool("result", "Review a finished task: builder summary, diff stat, and the acceptance test output (run now in the worktree).",
-    { task_id: z.string() },
-    wrap(async ({ task_id }) => {
+  server.tool("result", "Review a finished task: builder summary, risks, diff stat and files touched. It does not run the task's test_cmd (merge runs it after merging); pass run_tests: true to run it now in the worktree. A run is saved per commit, so asking again for an unchanged worktree is instant.",
+    { task_id: z.string(), run_tests: z.boolean().default(false).describe("Run the task's test_cmd in its worktree now (or reuse the saved run for the same commit)") },
+    wrap(async ({ task_id, run_tests }) => {
       C.sweepExits(); const m = need(task_id);
       const done = C.readJSON(path.join(C.taskDir(task_id), "done.json"), {});
       const ev = C.events(task_id);
@@ -433,9 +433,20 @@ function planner() {
       if (extra.length && m.files?.length) out += `Touched files outside its list: ${extra.join(", ")}\n`;
       if (m.test_cmd && range.merged) {
         out += `\nTest \`${m.test_cmd}\`: not run, the task is merged and its worktree is gone. Run it in ${m.project} if you need it.`;
+      } else if (m.test_cmd && !run_tests) {
+        const saved = C.meta(task_id)?.testRun;
+        out += `\nTest \`${m.test_cmd}\`: not run here; merge runs it after merging.${saved ? ` Last run (${saved.at}, commit ${String(saved.commit).slice(0, 7)}): ${String(saved.output).split("\n")[0]}.` : ""} Pass run_tests: true to run it now.`;
       } else if (m.test_cmd) {
-        let t; try { t = "PASS\n" + execSync(m.test_cmd, { cwd: m.cwd, encoding: "utf8", stdio: "pipe", timeout: 300000 }); }
-        catch (e) { t = `FAIL (exit ${e.status})\n${e.stdout || ""}${e.stderr || ""}`; }
+        // One run per commit: the same worktree commit and command reuse the saved output.
+        let head = null; try { head = C.git(m.cwd, "rev-parse", "HEAD"); } catch {}
+        const saved = C.meta(task_id)?.testRun;
+        let t;
+        if (head && saved && saved.commit === head && saved.cmd === m.test_cmd) t = `${saved.output}\n(saved run from ${saved.at}, same commit ${head.slice(0, 7)}; nothing changed since)`;
+        else {
+          try { t = "PASS\n" + execSync(m.test_cmd, { cwd: m.cwd, encoding: "utf8", stdio: "pipe", timeout: 300000 }); }
+          catch (e) { t = `FAIL (exit ${e.status})\n${e.stdout || ""}${e.stderr || ""}`; }
+          if (head) C.setMeta(task_id, { testRun: { commit: head, cmd: m.test_cmd, at: C.now(), output: C.clip(t, 2500) } });
+        }
         out += `\nTest \`${m.test_cmd}\`: ${C.clip(t, 2500)}`;
       }
       return ok(out);

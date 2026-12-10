@@ -157,3 +157,28 @@ test("wait_any recommends 120-180 s and defaults to 150; tasks take effort and m
   assert.equal(meta.max_minutes, 10);
   assert.equal(meta.project, a);
 });
+
+test("result runs the test only with run_tests, once per commit", async () => {
+  const counter = path.join(base, "test-runs.txt");
+  const mf = path.join(home, "tasks", "ta", "meta.json");
+  fs.writeFileSync(mf, JSON.stringify({ ...JSON.parse(fs.readFileSync(mf, "utf8")), test_cmd: `echo ran >> ${counter}` }));
+  const runs = () => (fs.existsSync(counter) ? fs.readFileSync(counter, "utf8").trim().split("\n").length : 0);
+
+  const plain = await call("result", { task_id: "ta" });
+  assert.match(plain.text, /not run here; merge runs it after merging\..*run_tests: true/);
+  assert.equal(runs(), 0, "no test run by default");
+
+  const first = await call("result", { task_id: "ta", run_tests: true });
+  assert.match(first.text, /: PASS/);
+  assert.equal(runs(), 1);
+  const again = await call("result", { task_id: "ta", run_tests: true });
+  assert.match(again.text, /saved run from .*same commit/);
+  assert.equal(runs(), 1, "same commit: the saved run is reused");
+  assert.match((await call("result", { task_id: "ta" })).text, /Last run \(.*\): PASS\./);
+
+  fs.writeFileSync(path.join(wt, "more.txt"), "more\n");
+  git(wt, "add", "-A");
+  git(wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "more");
+  await call("result", { task_id: "ta", run_tests: true });
+  assert.equal(runs(), 2, "a new commit runs the test again");
+});
