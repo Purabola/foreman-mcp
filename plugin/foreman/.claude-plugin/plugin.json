@@ -1,0 +1,6 @@
+{
+  "name": "foreman",
+  "version": "0.1.0",
+  "description": "Shows foreman's builders in Claude Code (batch cards, answer cards, a pane, a status line) and wakes Opus when builders need it.",
+  "types": "./types/index.d.ts"
+}
