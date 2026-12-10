@@ -78,6 +78,8 @@ interface TaskMeta {
   project?: string;
   session?: string;
   route?: string;           // who billed the last builder run: "go" or "deepseek"
+  model?: string;           // the last run's model, with its effort as #variant
+  effort?: string | null;   // the effort the planner asked for (max runs capped)
   depends_on?: unknown;
   plan_step?: string | null;
   created?: string;
@@ -693,6 +695,10 @@ export function createStore(options: StoreOptions = {}): Store {
       const waiting = waitingReason(meta);
       if (waiting) builder.waitingReason = waiting;
       if (meta.route === "go" || meta.route === "deepseek" || meta.route === "ember") builder.route = meta.route;
+      // The effort the run really used is the model's #variant (foreman caps max to high);
+      // before the first run, the effort the planner asked for.
+      const effort = (str(meta.model).split("#")[1] || str(meta.effort)).trim();
+      if (/^[a-z]{2,10}$/.test(effort)) builder.effort = effort;
       if (str(meta.plan_step)) builder.planStep = str(meta.plan_step);
       const session = str(meta.session);
       const worktree = str(meta.cwd) || undefined;

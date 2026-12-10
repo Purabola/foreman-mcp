@@ -146,6 +146,7 @@ export interface Builder {
   state: TaskState;
   waitingReason?: string;          // why a queued task has not started
   route?: BuilderRoute;            // who bills the builder's current or last run
+  effort?: string;                 // reasoning effort of that run (the model's #variant), e.g. "high"
   stalled: boolean;
   planStep?: string;
   dependsOn: string[];

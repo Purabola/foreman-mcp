@@ -891,6 +891,8 @@ test("a Go-route builder reports cost 0 and an API-equivalent cost from its toke
     branch: null,
     base: null,
     route: "go",
+    model: "opencode-go/deepseek-v4.1-flash#high",
+    effort: "max",
   });
   const at = Date.now() - 1000;
   fs.writeFileSync(
@@ -911,6 +913,7 @@ test("a Go-route builder reports cost 0 and an API-equivalent cost from its toke
     const builder = snapshot.builders.find((entry) => entry.id === "tgo");
     assert.ok(builder);
     assert.equal(builder.costUsd, 0);
+    assert.equal(builder.effort, "high", "the run's #variant wins over the asked-for max (capped)");
     const expected = (4000 * 0.15 + (900 + 100) * 0.6 + 80_000 * 0.003) / 1e6;
     near(builder.apiCostUsd, expected);
     near(snapshot.usage.builders.today.apiCostUsd, expected);

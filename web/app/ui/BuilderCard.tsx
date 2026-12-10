@@ -198,9 +198,12 @@ export function BuilderCard({ builder, height, onOpen }: BuilderCardProps) {
       <div className="builder-meta">
         <Tag tone={STATE_TONE[builder.state]}>{builder.state}</Tag>
         {builder.route !== undefined && (
-          <span title={builder.route === "go" ? "Billed to the OpenCode Go plan" : builder.route === "ember" ? "Muse Ember 1.1, billed to your Meta API key" : "Billed to your DeepSeek API key"}>
-            <Tag tone="neutral">{builder.route === "go" ? "Go" : builder.route === "ember" ? "Ember" : "DeepSeek API"}</Tag>
+          <span title={`${builder.route === "go" ? "Billed to the OpenCode Go plan" : builder.route === "ember" ? "Muse Ember 1.1, billed to your Meta API key" : "Billed to your DeepSeek API key"}${builder.effort ? `; reasoning effort ${builder.effort}` : ""}`}>
+            <Tag tone="neutral">{builder.route === "go" ? "Go" : builder.route === "ember" ? "Ember" : "DeepSeek API"}{builder.effort ? ` · ${builder.effort}` : ""}</Tag>
           </span>
+        )}
+        {builder.route === undefined && builder.effort && (
+          <span title={`Reasoning effort ${builder.effort}`}><Tag tone="neutral">{builder.effort}</Tag></span>
         )}
         {builder.stalled && (
           <Tag tone="err">

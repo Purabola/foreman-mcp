@@ -123,6 +123,12 @@ describe("BuilderCard", () => {
     expect(screen.getByText(/Thinking · \d+s/)).toBeTruthy();
   });
 
+  it("shows the reasoning effort next to the model tag", () => {
+    render(<BuilderCard builder={makeBuilder({ route: "ember", effort: "high" })} onOpen={() => {}} />);
+    expect(screen.getByText("Ember · high")).toBeTruthy();
+    expect(screen.getByTitle(/reasoning effort high/)).toBeTruthy();
+  });
+
   it("links the title to the builder detail route", () => {
     render(<BuilderCard builder={makeBuilder()} onOpen={() => {}} />);
 
