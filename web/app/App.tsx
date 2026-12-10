@@ -69,10 +69,11 @@ export function GoStatus({ usage }: { usage: OpencodeGoUsage | null }) {
 // The Opus pane (panes/opus) is hidden: no route renders it. See HIDDEN_PANES
 // in router.ts for how to bring it back.
 //
-// `reconnects` keys the panes that fetch history (builder detail, Talk): a
-// stream that reopens after a drop remounts them, so they fetch again and
-// show what was missed while it was down.
-function renderRoute(route: Route, reconnects: number): ReactNode {
+// The panes that fetch history (builder detail, Talk) read the store's
+// `reconnects` count themselves and fetch again when the stream reopens after
+// a drop. They are not remounted, so typed text, scroll position and open
+// sections survive a network blip.
+function renderRoute(route: Route): ReactNode {
   if (route.kind === "gallery") {
     if (!import.meta.env.DEV) {
       return (
@@ -84,7 +85,7 @@ function renderRoute(route: Route, reconnects: number): ReactNode {
     return <Gallery />;
   }
 
-  if (route.kind === "builder") return <BuildersPane key={reconnects} taskId={route.taskId} />;
+  if (route.kind === "builder") return <BuildersPane taskId={route.taskId} />;
 
   if (route.kind === "task") {
     // App replaces this route as soon as the snapshot says where the task is.
@@ -101,7 +102,7 @@ function renderRoute(route: Route, reconnects: number): ReactNode {
     case "builders":
       return <BuildersPane />;
     case "talk":
-      return <TalkPane key={reconnects} />;
+      return <TalkPane />;
     case "diffs":
       return <DiffsPane />;
     case "usage":
@@ -112,7 +113,6 @@ function renderRoute(route: Route, reconnects: number): ReactNode {
 export function App() {
   const snapshot = useStore((state) => state.snapshot);
   const connection = useStore((state) => state.connection);
-  const reconnects = useStore((state) => state.reconnects);
   const route = useRoute();
 
   const projects = snapshot?.projects ?? [];
@@ -240,7 +240,7 @@ export function App() {
             onFocus={(key) => focusProject(key, "dashboard")}
           />
         ) : (
-          <div className="pane">{renderRoute(route, reconnects)}</div>
+          <div className="pane">{renderRoute(route)}</div>
         )}
       </main>
 

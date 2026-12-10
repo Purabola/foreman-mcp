@@ -228,6 +228,17 @@ export interface TaskDiff {
   truncated: boolean;
 }
 
+// GET /api/tasks/:id/diffstat: the task's added and deleted line counts only
+// (git diff --numstat, untracked files counted by their lines), for the Diffs
+// pane's list. Cheaper than a full TaskDiff. truncated: some untracked files
+// were left out (too many, too big, or unreadable).
+export interface TaskDiffStat {
+  task: string;
+  added: number;
+  deleted: number;
+  truncated: boolean;
+}
+
 // ── Opus (the orchestrator, run by the server through headless Claude Code) ──
 
 export type OpusPhase =
@@ -397,6 +408,7 @@ export type ServerEvent =
 // GET  /api/actions?project=&task=&actor=&kind=&before=&limit=   -> Action[] (newest last, default limit 200)
 // GET  /api/tasks/:id                             -> TaskDetail
 // GET  /api/tasks/:id/diff                        -> TaskDiff
+// GET  /api/tasks/:id/diffstat                    -> TaskDiffStat
 // POST /api/tasks/:id/stop                        -> OkResult
 // POST /api/tasks/:id/message   { text }          -> OkResult  (note if running, reply otherwise)
 // POST /api/tasks/:id/answer    { questionId, text } -> OkResult

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import type { ActionStatus, Builder, TaskDiff, TaskState } from "../../../shared/types.ts";
-import { getTaskDiff } from "../../api.ts";
+import type { ActionStatus, Builder, TaskDiff, TaskDiffStat, TaskState } from "../../../shared/types.ts";
+import { getTaskDiff, getTaskDiffStat } from "../../api.ts";
 import { useRoute } from "../../router.ts";
 import { useStore } from "../../store.ts";
 import { Panel } from "../../ui/Panel.tsx";
@@ -51,6 +51,8 @@ interface Totals {
 
 /** How many list-total requests may run at once. */
 const TOTALS_CONCURRENCY = 2;
+/** How often the totals of running tasks in the list are fetched again. */
+const TOTALS_REFRESH_MS = 30_000;
 
 function isSampleMode(): boolean {
   if (typeof window === "undefined") return false;
@@ -124,11 +126,12 @@ function sampleTotals(ids: string[]): Record<string, Totals> {
 }
 
 /**
- * Loads diffs for the pane. Only the selected task keeps its full diff, and
+ * Loads diffs for the pane. Only the selected task gets its full diff, and
  * `tick` refetches it (Refresh and the running-task timer). The other listed
- * tasks are fetched in the background, at most TOTALS_CONCURRENCY at a time,
- * after the selected one settles, and only their "+A -D" totals are kept.
- * One request per id is in flight at a time.
+ * tasks get only their "+A -D" totals (GET .../diffstat, no diff text), in
+ * the background, at most TOTALS_CONCURRENCY at a time, after the selected
+ * one settles. The totals of running tasks (`runningKey`) are fetched again
+ * every TOTALS_REFRESH_MS. One request per id and kind is in flight at a time.
  */
 function useTaskDiffs(
   listIds: string[],
@@ -136,6 +139,7 @@ function useTaskDiffs(
   selectedId: string | null,
   tick: number,
   sample: boolean,
+  runningKey = "",
 ): { entry: DiffEntry | undefined; totals: Record<string, Totals> } {
   const [entry, setEntry] = useState<DiffEntry | undefined>(undefined);
   const [totals, setTotals] = useState<Record<string, Totals>>({});
@@ -143,9 +147,12 @@ function useTaskDiffs(
   totalsRef.current = totals;
 
   const inflight = useRef(new Map<string, Promise<TaskDiff>>());
+  const statInflight = useRef(new Map<string, Promise<TaskDiffStat>>());
   const queue = useRef<string[]>([]);
   const running = useRef(0);
   const failed = useRef(new Set<string>());
+  /** Ids whose totals are due again (a running task): fetched even though known. */
+  const due = useRef(new Set<string>());
 
   const load = useCallback((id: string): Promise<TaskDiff> => {
     const existing = inflight.current.get(id);
@@ -157,8 +164,18 @@ function useTaskDiffs(
     return request;
   }, []);
 
-  const keepTotals = useCallback((id: string, diff: TaskDiff) => {
-    const next = totalsOf(diff);
+  const loadStat = useCallback((id: string): Promise<TaskDiffStat> => {
+    const existing = statInflight.current.get(id);
+    if (existing !== undefined) return existing;
+    const request = getTaskDiffStat(id).finally(() => {
+      statInflight.current.delete(id);
+    });
+    statInflight.current.set(id, request);
+    return request;
+  }, []);
+
+  const keepTotals = useCallback((id: string, diff: TaskDiff | Totals) => {
+    const next = "files" in diff ? totalsOf(diff) : { added: diff.added, deleted: diff.deleted };
     setTotals((previous) => {
       const old = previous[id];
       if (old !== undefined && old.added === next.added && old.deleted === next.deleted) return previous;
@@ -208,11 +225,16 @@ function useTaskDiffs(
   const pump = useCallback(() => {
     while (running.current < TOTALS_CONCURRENCY && queue.current.length > 0) {
       const id = queue.current.shift() as string;
-      if (totalsRef.current[id] !== undefined || inflight.current.has(id)) continue;
+      const known = totalsRef.current[id] !== undefined && !due.current.has(id);
+      if (known || inflight.current.has(id) || statInflight.current.has(id)) continue;
+      due.current.delete(id);
       running.current += 1;
-      load(id)
+      loadStat(id)
         .then(
-          (diff) => keepTotals(id, diff),
+          (stat) => {
+            failed.current.delete(id);
+            keepTotals(id, stat);
+          },
           () => {
             // No retry loop: the row shows no counts until the task is opened.
             failed.current.add(id);
@@ -223,7 +245,7 @@ function useTaskDiffs(
           pump();
         });
     }
-  }, [load, keepTotals]);
+  }, [loadStat, keepTotals]);
 
   const selectedSettled = selectedId === null || (entry?.id === selectedId && entry.state !== "loading");
 
@@ -240,6 +262,19 @@ function useTaskDiffs(
     // listKey stands for listIds.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [listKey, selectedId, selectedSettled, sample, pump]);
+
+  // A running task's counts change while it works: fetch them again now and then.
+  useEffect(() => {
+    if (sample || runningKey === "") return;
+    const ids = runningKey.split(",");
+    const timer = setInterval(() => {
+      const stale = ids.filter((id) => id !== selectedId && !failed.current.has(id));
+      for (const id of stale) due.current.add(id);
+      queue.current = [...queue.current, ...stale.filter((id) => !queue.current.includes(id))];
+      pump();
+    }, TOTALS_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [runningKey, selectedId, sample, pump]);
 
   const sampleView = useMemo(() => {
     if (!sample) return null;
@@ -344,7 +379,8 @@ export function DiffsPane() {
   const listIds = useMemo(() => tasks.map((task) => task.id), [tasks]);
   const listKey = listIds.join(",");
 
-  const { entry, totals: listTotals } = useTaskDiffs(listIds, listKey, activeId, tick, sample);
+  const runningKey = useMemo(() => tasks.filter((task) => task.state === "running").map((task) => task.id).join(","), [tasks]);
+  const { entry, totals: listTotals } = useTaskDiffs(listIds, listKey, activeId, tick, sample, runningKey);
 
   const activeBuilder = useMemo(() => {
     if (activeId === null) return undefined;

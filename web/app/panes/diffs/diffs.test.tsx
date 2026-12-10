@@ -52,41 +52,51 @@ function snapshotWith(builders: Builder[]): Snapshot {
 
 interface Pending {
   id: string;
+  kind: "diff" | "stat";
   resolve: () => void;
 }
 
-/** A fetch stub that answers /api/tasks/<id>/diff only when told to. */
+/**
+ * A fetch stub that answers /api/tasks/<id>/diff (full diffs: `calls`) and
+ * /api/tasks/<id>/diffstat (list totals: `stats`) only when told to.
+ */
 function deferredFetch() {
   const pending: Pending[] = [];
   const calls: string[] = [];
+  const stats: string[] = [];
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     const url = String(input);
-    const match = /\/api\/tasks\/([^/]+)\/diff$/.exec(url);
+    const match = /\/api\/tasks\/([^/]+)\/(diff|diffstat)$/.exec(url);
     if (match === null) return new Promise<Response>(() => {});
     const id = decodeURIComponent(match[1]);
-    calls.push(id);
+    const kind = match[2] === "diff" ? "diff" : "stat";
+    (kind === "diff" ? calls : stats).push(id);
     return new Promise<Response>((resolve) => {
       pending.push({
         id,
+        kind,
         resolve: () =>
           resolve(
-            new Response(JSON.stringify(diffFor(id, id.length + 10)), {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            }),
+            kind === "diff"
+              ? json(diffFor(id, id.length + 10))
+              : json({ task: id, added: id.length + 10, deleted: 1, truncated: false }),
           ),
       });
     });
   });
-  async function answer(id: string): Promise<void> {
-    const index = pending.findIndex((item) => item.id === id);
-    if (index === -1) throw new Error(`no pending request for ${id}`);
+  async function settle(id: string, kind: Pending["kind"]): Promise<void> {
+    const index = pending.findIndex((item) => item.id === id && item.kind === kind);
+    if (index === -1) throw new Error(`no pending ${kind} request for ${id}`);
     const [item] = pending.splice(index, 1);
     await act(async () => {
       item.resolve();
     });
   }
-  return { fetchMock, calls, pending, answer };
+  const answer = (id: string) => settle(id, "diff");
+  const answerStat = (id: string) => settle(id, "stat");
+  return { fetchMock, calls, stats, pending, answer, answerStat };
 }
 
 function setUrl(url: string): void {
@@ -175,7 +185,7 @@ describe("DiffsPane selection", () => {
 });
 
 describe("DiffsPane loading", () => {
-  it("fetches the selected diff first, then list totals two at a time", async () => {
+  it("fetches the selected diff first, then only the totals of the others, two at a time", async () => {
     const stub = deferredFetch();
     vi.stubGlobal("fetch", stub.fetchMock);
     dispatch({
@@ -194,27 +204,30 @@ describe("DiffsPane loading", () => {
 
     // Only the selected task until its diff settles.
     expect(stub.calls).toEqual(["t3"]);
+    expect(stub.stats).toEqual([]);
     await stub.answer("t3");
     expect(screen.getByText("t3.txt", { selector: ".diffs-index-path" })).toBeTruthy();
 
-    // Then the others, at most two in flight.
+    // Then the others' totals (no full diff), at most two in flight.
     await waitFor(() => expect(stub.pending).toHaveLength(2));
-    expect(stub.calls).toEqual(["t3", "t1", "t2"]);
-    await stub.answer("t1");
-    await waitFor(() => expect(stub.calls).toEqual(["t3", "t1", "t2", "t4"]));
+    expect(stub.stats).toEqual(["t1", "t2"]);
+    await stub.answerStat("t1");
+    await waitFor(() => expect(stub.stats).toEqual(["t1", "t2", "t4"]));
     expect(stub.pending).toHaveLength(2);
-    await stub.answer("t2");
-    await stub.answer("t4");
-    await waitFor(() => expect(stub.calls).toHaveLength(5));
-    await stub.answer("t5");
+    await stub.answerStat("t2");
+    await stub.answerStat("t4");
+    await waitFor(() => expect(stub.stats).toHaveLength(4));
+    await stub.answerStat("t5");
 
-    // Every row has its totals, and no task was fetched twice.
+    // Every row has its totals; only the selected task's full diff was fetched, nothing twice.
     const rows = document.querySelectorAll(".diffs-task-counts");
     expect(rows).toHaveLength(5);
-    expect(new Set(stub.calls).size).toBe(stub.calls.length);
+    expect(stub.calls).toEqual(["t3"]);
+    expect(new Set(stub.stats).size).toBe(stub.stats.length);
+    expect(screen.getByRole("button", { name: /t1/ }).textContent).toContain("+12");
   });
 
-  it("does not fetch again a task whose request is already in flight", async () => {
+  it("selecting a task whose totals are loading fetches its full diff once", async () => {
     const stub = deferredFetch();
     vi.stubGlobal("fetch", stub.fetchMock);
     dispatch({
@@ -225,12 +238,39 @@ describe("DiffsPane loading", () => {
 
     render(<DiffsPane />);
     await stub.answer("t1");
-    await waitFor(() => expect(stub.calls).toEqual(["t1", "t2"]));
+    await waitFor(() => expect(stub.stats).toEqual(["t2"]));
 
-    // t2's totals request is still out; selecting it reuses that request.
+    // t2's totals request is still out; selecting it asks for its full diff.
+    fireEvent.click(screen.getByRole("button", { name: /t2/ }));
+    expect(stub.calls).toEqual(["t1", "t2"]);
     fireEvent.click(screen.getByRole("button", { name: /t2/ }));
     expect(stub.calls).toEqual(["t1", "t2"]);
     await stub.answer("t2");
+    await stub.answerStat("t2");
     expect(screen.getByText("t2.txt", { selector: ".diffs-index-path" })).toBeTruthy();
+  });
+
+  it("fetches the totals of a running task in the list again every 30 s", async () => {
+    const stub = deferredFetch();
+    vi.stubGlobal("fetch", stub.fetchMock);
+    dispatch({
+      type: "snapshot",
+      data: snapshotWith([builder("t1", A.key, AT + 2), builder("trun", A.key, AT + 1, "running")]),
+    });
+    setUrl(`/#/p/${A.key}/diffs?task=t1`);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      render(<DiffsPane />);
+      await stub.answer("t1");
+      await waitFor(() => expect(stub.stats).toEqual(["trun"]));
+      await stub.answerStat("trun");
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(stub.stats).toEqual(["trun", "trun"]);
+      expect(stub.calls).toEqual(["t1"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

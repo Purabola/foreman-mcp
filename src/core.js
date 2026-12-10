@@ -213,6 +213,53 @@ export function costText(ev, route = "go", at = null) {
   return `${reported} (${label}; ≈$${apiCost(ev.tokens, route, at).toFixed(4)} at API prices)`;
 }
 
+// The route a task's (or critic's) runs went through: meta.route, set by every
+// run. A task from before the router has none and ran on OpenCode Go (the only
+// provider then); one with a model but no route is judged by the model. Null
+// for a custom model.
+export function taskRoute(m) {
+  if (!m) return null;
+  if (m.route !== undefined) return m.route;
+  if (m.model) return routeOfModel(m.model);
+  return "go";
+}
+
+// Runs priced each at its own route: [{ route, cost, tokens }]. Builder and
+// critic runs can go through different routes (a critic starts later, maybe
+// after the router switched). { cost: reported dollars, api: the API-price
+// estimate of the $0 runs that used tokens, unknown: such runs with no known
+// price, free: how many $0 runs used tokens }.
+export function runsCost(runs) {
+  const out = { cost: 0, api: 0, unknown: 0, free: 0 };
+  for (const r of runs || []) {
+    out.cost += r.cost || 0;
+    if (r.cost > 0 || !anyTokens(r.tokens)) continue;
+    out.free += 1;
+    if (pricesFor(r.route)) out.api += apiCost(r.tokens, r.route, r.at ?? null);
+    else out.unknown += 1;
+  }
+  return out;
+}
+
+// costText for several runs: the same text as costText when they share one
+// route, else the reported sum with the estimate of the $0 runs.
+export function runsCostText(runs) {
+  const list = runs || [];
+  const routes = [...new Set(list.map((r) => r.route ?? null))];
+  if (routes.length <= 1) {
+    const tokens = {};
+    for (const r of list) for (const [k, n] of Object.entries(r.tokens || {})) tokens[k] = (tokens[k] || 0) + (n || 0);
+    return costText({ cost: list.reduce((s, r) => s + (r.cost || 0), 0), tokens }, routes[0] ?? null);
+  }
+  const c = runsCost(list);
+  const reported = `$${c.cost.toFixed(4)}`;
+  if (!c.free) return reported;
+  const parts = [`${c.free} $0 run${c.free > 1 ? "s" : ""}`];
+  if (c.api > 0) parts.push(`≈$${c.api.toFixed(4)} at API prices`);
+  if (c.unknown) parts.push(`${c.unknown} with no API price known`);
+  return `${reported} (${parts.join("; ")})`;
+}
+
 // What the dashboard shows: the mode, the route a run started now would get,
 // and when auto mode switches next.
 export function routerState(at = Date.now()) {
@@ -275,6 +322,24 @@ export const allTasks = () => fs.readdirSync(TASKS).map(meta).filter(Boolean);
 
 export function git(cwd, ...args) {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 << 20 }).trim();
+}
+// The paths `git status --porcelain` lists in `cwd` (limited to `pathspec`
+// when given). Read with -z and not through git(), whose trim() would eat the
+// first entry's leading status space and shift its path by one character;
+// -z also leaves names unquoted. A rename or copy gives its new path. Throws
+// on a git failure.
+export function statusPaths(cwd, ...pathspec) {
+  const out = execFileSync("git", ["status", "--porcelain", "-z", ...(pathspec.length ? ["--", ...pathspec] : [])],
+    { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 << 20 });
+  const parts = out.split("\0");
+  const paths = [];
+  for (let i = 0; i < parts.length; i++) {
+    const e = parts[i];
+    if (e.length < 4) continue;
+    paths.push(e.slice(3));
+    if (e[0] === "R" || e[0] === "C") i += 1; // the old path follows as its own entry
+  }
+  return paths;
 }
 // The project root for `dir`: the top level of the checkout that holds it.
 // A linked worktree (`git worktree add`, e.g. <repo>/.claude/worktrees/x) is
@@ -541,7 +606,10 @@ export function runBuilder(id, message) {
   });
   child.unref();
   const runs = [...(m.routes ?? []), { at: now(), model, route }];
-  setMeta(id, { state: "running", pid: child.pid, exitReported: false, runStarted: now(), stallReported: null, model, route, routes: runs });
+  // Per-run flags start clean: the time budget counts from runStarted, so every
+  // run (a queued follow-up, an auto-retry, a review send-back) gets its own
+  // over-budget event.
+  setMeta(id, { state: "running", pid: child.pid, exitReported: false, runStarted: now(), stallReported: null, budgetReported: null, model, route, routes: runs });
 }
 
 // ── talking to the OpenCode service directly ──
@@ -589,14 +657,31 @@ function cwdTable() {
 }
 
 // Processes foreman must never kill: OpenCode and Claude (judged by the
-// executable's name only, so a test whose arguments name a foreman-mcp or
-// claude folder still counts), foreman's own MCP server (node
+// executable's name, so a test whose arguments merely name a foreman-mcp or
+// claude folder still counts), OpenCode run as a script by an interpreter
+// (an npm install of opencode-ai runs as `node .../opencode run ...`: the
+// script, the argument right after the interpreter, is OpenCode's or the
+// configured FOREMAN_OPENCODE), foreman's own MCP server (node
 // .../foreman-mcp/src/server.js, or the foreman-mcp bin), and the /bin/sh
 // wrapper runBuilder starts (its script names $FOREMAN_EXIT).
+const INTERPRETERS = /^(node|nodejs|bun|deno|python[\d.]*|ruby|perl)$/i;
+const OPENCODE_SCRIPT = /(^|\/)opencode(-ai|-cli)?(\.[cm]?js)?$|\/node_modules\/opencode[\w-]*\//i;
 export function protectedProcess(comm, args = "") {
   const exe = path.basename(String(comm || "").trim()).replace(/^-/, "");
   if (/opencode|claude/i.test(exe)) return true;
+  const words = String(args).trim().split(/\s+/);
+  if (INTERPRETERS.test(path.basename(words[0] || "")) || INTERPRETERS.test(exe)) {
+    const script = words.slice(1).find((w) => !w.startsWith("-")) || "";
+    if (script && (OPENCODE_SCRIPT.test(script) || isOpencodeCli(script))) return true;
+  }
   return /FOREMAN_EXIT|(^|[\s/])foreman-mcp(\/src\/server\.js)?(\s|$)/.test(String(args));
+}
+// True when `file` is the OpenCode CLI foreman runs (FOREMAN_OPENCODE), by path or real path.
+function isOpencodeCli(file) {
+  const cli = opencodePath();
+  if (!cli) return false;
+  if (file === cli) return true;
+  try { return fs.realpathSync(file) === fs.realpathSync(cli); } catch { return false; }
 }
 
 // The processes working in `dir`, with their age and command line; never the
@@ -909,10 +994,11 @@ export function kindFields({ kind = "other", skills = [], review_states = [], vi
 export const plannerSession = () => process.env.CLAUDE_CODE_SESSION_ID || null;
 // May `session` take this task's events? A task that records its planner session
 // belongs to that session alone; an older task without one is decided by the
-// caller's per-project rule (null here).
+// caller's per-project rule (null here). `session` may be a list: every id one
+// Claude Code process had (the plugin's watcher after /clear).
 export function eventSessionMatch(m, session) {
   if (!m?.plannerSession) return null;
-  return m.plannerSession === session;
+  return (Array.isArray(session) ? session : [session]).includes(m.plannerSession);
 }
 
 // New task ids: time plus 4 random bytes. `next` is replaceable so a test can
@@ -971,13 +1057,21 @@ export function wiringGuard(t, deps = []) {
   return `"${t.title}" waits for ${list} to be merged, so it cannot start until they finish. Build it in parallel against the shared interfaces instead: depend only on the interface task (kind "interface"), and let it import the modules by their agreed signatures. If it truly needs their merged code, set needs_merged: true.`;
 }
 
-// A dependency that can never become ready: discarded, failed, or a build
-// task stopped before it had a branch. Returns { id, state } or null.
-export function deadDependency(m) {
+// A dependency that can never become ready: discarded, failed, a build task
+// stopped before it had a branch, or a queued task that itself waits on such a
+// dependency (any depth: C after B after a failed A is dead too). Returns
+// { id, state } or null; for a dependency dead through its own dependencies,
+// state says which ("blocked by tA (failed)").
+export function deadDependency(m, seen = new Set()) {
+  if (m?.id) seen.add(m.id);
   for (const d of m.depends_on || []) {
     const dm = meta(d);
     if (!dm) continue;
     if (["discarded", "failed"].includes(dm.state) || (dm.mode === "build" && dm.state === "stopped" && !dm.branch)) return { id: d, state: dm.state };
+    if (dm.state === "queued" && !seen.has(d)) {
+      const inner = deadDependency(dm, seen);
+      if (inner) return { id: d, state: `blocked by ${inner.id} (${inner.state})` };
+    }
   }
   return null;
 }
@@ -1089,6 +1183,10 @@ function launch(m) {
   } else base = git(proj, "rev-parse", "HEAD");
   setMeta(id, { cwd, branch, base, target, linkedNodeModules, started: now() });
   advancePlan(m.project, m.plan_step, "start");
+  // Messages queued while the task waited (a reply to a task that failed to
+  // start requeues it with the reply as a note) go in the first prompt. They
+  // are marked delivered only once the builder started.
+  const waiting = readNotes(id).filter((x) => !x.delivered && ["note", "reply"].includes(x.kind));
   const msg = [
     `FOREMAN TASK ${id}: ${m.title}`,
     `Your task_id is "${id}". Pass it to every foreman tool call.`,
@@ -1099,10 +1197,21 @@ function launch(m) {
     ...kindBlocks(m),
     "", "SPEC:", fs.readFileSync(path.join(taskDir(id), "spec.md"), "utf8"), "",
     "When finished, call the foreman `done` tool. Ask the architect (ask_architect) about anything the rules say you must not decide alone.",
+    ...(waiting.length ? ["", "MESSAGES FROM THE ARCHITECT (sent after the spec; they come first where they differ from it):",
+      ...waiting.map((x) => `ARCHITECT ${x.kind === "reply" ? "FOLLOW-UP" : "NOTE"}: ${x.text}`)] : []),
   ].join("\n");
   if (RV.needsShots(m)) { try { fs.mkdirSync(path.join(cwd, RV.SHOTS_DIR), { recursive: true }); } catch {} }
   log("OPUS", id, "start", `${m.title} started${m.depends_on?.length ? ` (after ${m.depends_on.join(", ")})` : ""}`);
   runBuilder(id, msg);
+  if (waiting.length) markDelivered(id, waiting);
+}
+
+// Mark these notes (readNotes entries) delivered.
+function markDelivered(id, list) {
+  const keys = new Set(list.map((x) => `${x.t}\u0000${x.kind}\u0000${x.text}`));
+  const n = readNotes(id);
+  for (const x of n) if (keys.has(`${x.t}\u0000${x.kind}\u0000${x.text}`)) x.delivered = true;
+  writeJSON(notesFile(id), n);
 }
 
 // The parts of a first message that depend on the task's kind, after the
@@ -1137,6 +1246,24 @@ export function kindBlocks(m) {
   return out;
 }
 
+// Mark a queued task blocked by a dead dependency and tell the planner, once.
+// scheduleQueue runs in many processes at the same time (wait_any, the
+// plugin's watcher, status, the dashboard): the check and the write happen
+// under the task's queue lock on a fresh meta, so only one of them sends the
+// event. A process that finds the lock taken leaves it to the holder.
+function tellDeadDependency(id, why) {
+  const lock = path.join(taskDir(id), "queue.lock");
+  if (!takeLock(lock)) return;
+  try {
+    const m = meta(id);
+    if (!m || m.state !== "queued" || (m.depBlocked && m.waiting === why)) return;
+    setMeta(id, { waiting: why, depBlocked: true });
+    const d = deadDependency(m);
+    inbox(id, "stopped", { text: `Cannot start: dependency ${d?.id} is ${d?.state}. Discard this task or re-delegate.` });
+    log("FOREMAN", id, "blocked", why);
+  } finally { fs.rmSync(lock, { force: true }); }
+}
+
 // Start every queued task that can start. Returns ids started.
 export function scheduleQueue() {
   const started = [];
@@ -1147,13 +1274,8 @@ export function scheduleQueue() {
     if (why) {
       const dead = why.startsWith(DEAD_DEP_PREFIX);
       // Tell the planner once when a dependency can never be ready.
-      const tell = dead && !(m.depBlocked && m.waiting === why);
+      if (dead && !(m.depBlocked && m.waiting === why)) { tellDeadDependency(m.id, why); continue; }
       if (m.waiting !== why || Boolean(m.depBlocked) !== dead) setMeta(m.id, { waiting: why, depBlocked: dead });
-      if (tell) {
-        const d = deadDependency(m);
-        inbox(m.id, "stopped", { text: `Cannot start: dependency ${d?.id} is ${d?.state}. Discard this task or re-delegate.` });
-        log("FOREMAN", m.id, "blocked", why);
-      }
       continue;
     }
     if (m.depBlocked) setMeta(m.id, { depBlocked: false });
@@ -1273,6 +1395,8 @@ function settleLocked(m) {
     try {
       fs.rmSync(doneFile, { force: true });
       runBuilder(m.id, `FOREMAN TASK ${m.id}\n${pending}\n\nCall \`done\` again when finished.`);
+      // A new instruction starts a new run: its network retries count from zero.
+      setMeta(m.id, { autoRetries: 0 });
       return;
     } catch (e) {
       // Not restarted: the run's own done still counts.
@@ -1308,11 +1432,16 @@ function settleLocked(m) {
 // Commit whatever the builder left uncommitted. Returns the short sha of the
 // commit foreman made, or null when there was nothing to commit (or the
 // worktree is gone, as after a merge). Commits made here carry the author
-// foreman@local, so result() can say which ones they are. Hooks and commit
-// signing are skipped: they are the project's checks for people, and a failed
-// hook used to leave the work uncommitted for merge to delete. Any other git
-// failure throws with git's message, so the caller sees it.
+// foreman@local, so result() can say which ones they are. The project's
+// commit hooks run first (pre-commit checks such as lint-staged or a secret
+// scan), with HOOK_TIMEOUT_MS to finish. When they fail, the work is still
+// committed with --no-verify, because a failed hook used to leave it
+// uncommitted for merge to delete; the failure is kept in meta.hookFailures
+// and shown by result() and merge, so the planner knows those checks did not
+// pass. Commit signing is off (it could wait on a passphrase prompt). Any other
+// git failure throws with git's message, so the caller sees it.
 export const FOREMAN_EMAIL = "foreman@local";
+export const HOOK_TIMEOUT_MS = Number(process.env.FOREMAN_HOOK_TIMEOUT_MS) > 0 ? Number(process.env.FOREMAN_HOOK_TIMEOUT_MS) : 60_000;
 export function commitWorktree(id) {
   const m = meta(id);
   if (!m?.branch || !m.cwd || !fs.existsSync(m.cwd)) return null;
@@ -1324,15 +1453,42 @@ export function commitWorktree(id) {
       throw new Error(`could not commit the work of ${id} in ${m.cwd}: ${why}`);
     }
   };
+  const stage = () => {
+    step("add", "-A");
+    // The node_modules link is excluded, but a project rule like !node_modules
+    // could still stage it; it must never reach a commit.
+    if (m.linkedNodeModules && isSymlink(path.join(m.cwd, "node_modules"))) step("rm", "-q", "--cached", "--ignore-unmatch", "node_modules");
+    return Boolean(step("diff", "--cached", "--name-only"));
+  };
   if (!step("status", "--porcelain")) return null;
-  step("add", "-A");
-  // The node_modules link is excluded, but a project rule like !node_modules
-  // could still stage it; it must never reach a commit.
-  if (m.linkedNodeModules && isSymlink(path.join(m.cwd, "node_modules"))) step("rm", "-q", "--cached", "--ignore-unmatch", "node_modules");
-  if (!step("diff", "--cached", "--name-only")) return null;
-  step("-c", "user.name=foreman", "-c", `user.email=${FOREMAN_EMAIL}`, "-c", "commit.gpgsign=false",
-    "commit", "-q", "--no-verify", "-m", `foreman ${id}: ${m.title}`);
-  return step("rev-parse", "--short", "HEAD");
+  if (!stage()) return null;
+  const who = ["-c", "user.name=foreman", "-c", `user.email=${FOREMAN_EMAIL}`, "-c", "commit.gpgsign=false"];
+  const msg = `foreman ${id}: ${m.title}`;
+  let hookError = "";
+  try {
+    execFileSync("git", [...who, "commit", "-q", "-m", msg], { cwd: m.cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: HOOK_TIMEOUT_MS, maxBuffer: 64 << 20 });
+  } catch (e) {
+    hookError = (e.code === "ETIMEDOUT" || e.signal === "SIGTERM" ? `the commit hooks ran over ${Math.round(HOOK_TIMEOUT_MS / 1000)} s` : String(e.stderr || e.stdout || e.message || e)).trim().slice(0, 1000);
+  }
+  if (!hookError) return step("rev-parse", "--short", "HEAD");
+  // A hook (or the commit itself) failed. A hook may have changed the index or
+  // files on its way out, so stage again, then commit without hooks: a real
+  // git failure throws here as before.
+  if (!stage()) return null;
+  step(...who, "commit", "-q", "--no-verify", "-m", msg);
+  const sha = step("rev-parse", "--short", "HEAD");
+  const failures = [...(meta(id)?.hookFailures || []), { sha, at: now(), error: hookError }].slice(-10);
+  setMeta(id, { hookFailures: failures });
+  log("FOREMAN", id, "error", `the project's commit hooks failed on foreman's commit ${sha}; committed with --no-verify: ${hookError.slice(0, 600)}`);
+  return sha;
+}
+
+// One line about commits foreman made without the project's hooks, or "".
+export function hookFailureNote(m) {
+  const list = m?.hookFailures || [];
+  if (!list.length) return "";
+  const last = list[list.length - 1];
+  return `The project's commit hooks failed on foreman's commit${list.length > 1 ? "s" : ""} ${list.map((f) => f.sha).join(", ")}, so foreman committed with --no-verify; those checks did not pass on this work. Last hook output: ${String(last.error).replace(/\s+/g, " ").slice(0, 400)}`;
 }
 const isSymlink = (f) => { try { return fs.lstatSync(f).isSymbolicLink(); } catch { return false; } };
 

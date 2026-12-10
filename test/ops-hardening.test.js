@@ -152,14 +152,27 @@ test("reply to a failed task with no worktree re-queues it and never runs a buil
   const id = C.createTask({ title: "failed start", spec: "x", project: proj });
   // A start that failed halfway: state failed, cwd the project, no branch.
   C.setMeta(id, { state: "failed", waiting: "worktree add failed", cwd: proj, branch: null, stopReason: "x" });
-  const out = await ops.reply({ task: id, text: "Try again, please.", by: "OPUS" });
+  // A fake OpenCode that writes the message it was given, to check the first prompt.
+  const argsFile = path.join(base, `args-${id}.txt`);
+  const fake = path.join(base, `fake-opencode-${id}.sh`);
+  // Only the builder run ("run ... <message>"), not the "service status" check before it.
+  fs.writeFileSync(fake, `#!/bin/sh\n[ "$1" = run ] || exit 0\nfor a in "$@"; do last="$a"; done\nprintf '%s' "$last" > "${argsFile}"\n`, { mode: 0o755 });
+  process.env.FOREMAN_OPENCODE = fake;
+  let out;
+  try { out = await ops.reply({ task: id, text: "Try again, please.", by: "OPUS" }); }
+  finally { process.env.FOREMAN_OPENCODE = "/bin/true"; }
   assert.equal(out, `Requeued ${id}; foreman will build its worktree and start it (your message goes with it).`);
   const m = C.meta(id);
   assert.notEqual(m.cwd, proj, "the builder runs in a fresh worktree");
   assert.equal(m.branch, `foreman/${id}`);
   assert.ok(fs.existsSync(path.join(m.cwd, ".git")));
   assert.equal(m.stopReason, null);
-  assert.ok(C.readNotes(id).some((x) => x.kind === "note" && x.text === "Try again, please." && !x.delivered), "the reply goes with it as a note");
+  // The reply is in the builder's first prompt, not left for a later tool call.
+  for (let i = 0; i < 40 && !fs.existsSync(argsFile); i++) await new Promise((r) => setTimeout(r, 50));
+  const first = fs.readFileSync(argsFile, "utf8");
+  assert.match(first, /SPEC:/);
+  assert.match(first, /ARCHITECT NOTE: Try again, please\./);
+  assert.ok(C.readNotes(id).some((x) => x.kind === "note" && x.text === "Try again, please." && x.delivered), "marked delivered once started");
 });
 
 test("reply to a blocked failed task leaves it queued with no builder", async () => {

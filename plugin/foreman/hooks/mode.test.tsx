@@ -291,11 +291,25 @@ test('after /clear the owner claims again under the new session id and restarts 
   await $.session.end(END('clear'))
   ctl.sessionId = 'ses-2'
   await clock.advance(1000)
-  expect(rec.runs.some(r => r.includes('own') && r.includes('ses-2'))).toBe(true)
+  // The MCP server keeps ses-1 (its environment is fixed at spawn): the claim and the
+  // watcher cover both ids, so wakes stay immediate and the server agrees with the plugin.
+  const own = rec.runs.find(r => r.includes('own') && r.includes('ses-2'))
+  expect(own?.slice(-2)).toEqual(['ses-2', 'ses-1'])
   expect(rec.watchers.length).toBe(2)
   expect(rec.watchers[1]).toContain('ses-2')
+  expect(rec.watchers[1].join(' ')).toContain('--alias ses-1')
   expect(rec.watchers[1]).toContain('--consume')
   expect(rec.ended).toBe(1)
+})
+
+test('a /clear while foreman is off is remembered: a later /foreman claims the old id too', async ($, on) => {
+  const { rec, ctl } = engine(on)
+  await $.session.end(END('clear'))
+  ctl.sessionId = 'ses-2'
+  await $.skill.prompt(SKILL as never)
+  const own = rec.runs.find(r => r.includes('own'))
+  expect(own?.slice(-2)).toEqual(['ses-2', 'ses-1'])
+  expect(rec.watchers[0].join(' ')).toContain('--session ses-2 --alias ses-1')
 })
 
 test('any other session end drops the claim and stops the watcher', async ($, on) => {
@@ -307,17 +321,52 @@ test('any other session end drops the claim and stops the watcher', async ($, on
   expect(rec.ended).toBe(1)
 })
 
-test('an owner whose project another session took goes read-only and says so', async ($, on) => {
+test('an owner whose project another session took goes read-only, says so, and still gets wakes for its own tasks', async ($, on) => {
   const { rec, clock, push } = engine(on)
   await $.skill.prompt(SKILL as never)
   await push(line({ ...BOARD, owner: { session: 'ses-other', at: '2026-12-09T11:59:50.000Z' } }))
   expect(rec.status.some(t => t?.includes('another session took foreman'))).toBe(true)
   expect(rec.toasts.some(t => t.includes('another session took foreman'))).toBe(true)
   expect(rec.watchers.length).toBe(2)
-  expect(rec.watchers[1]).not.toContain('--consume')
+  // Its watcher consumes; as a non-owner, watch.js gives it only its own session's events.
+  expect(rec.watchers[1]).toContain('--consume')
+  expect(rec.watchers[1]).toContain('ses-1')
   await push(EVENTS_DONE)
   await clock.advance(5000)
-  expect(rec.submitted.length).toBe(0)
+  expect(rec.submitted.length).toBe(1)
+  expect(rec.submitted[0]?.text).toContain('DONE tsched001')
+  // The wait-mode section stays only for the owner.
+  const compose = await $.prompt.compose(COMPOSE as never)
+  expect(compose.sections.some(s => s.id === 'foreman:wait-mode')).toBe(false)
+})
+
+test('a displaced owner takes the project back when the other session leaves, and tells the user', async ($, on) => {
+  const { rec, clock, push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(line({ ...BOARD, owner: { session: 'ses-other', at: '2026-12-09T11:59:50.000Z' } }))
+  expect(rec.watchers.length).toBe(2)
+  const claims = () => rec.runs.filter(r => r.includes('own') && r.includes('ses-1')).length
+  const before = claims()
+  // The other session ran /foreman-off: the owner file is gone.
+  await push(line({ ...BOARD, owner: null }))
+  expect(claims()).toBe(before + 1)
+  expect(rec.toasts.some(t => t.includes('runs foreman in this project again'))).toBe(true)
+  expect(rec.watchers.length).toBe(3)
+  expect(rec.watchers[2]).toContain('--consume')
+  expect(rec.status.at(-1)).not.toContain('read-only')
+  const compose = await $.prompt.compose(COMPOSE as never)
+  expect(compose.sections.some(s => s.id === 'foreman:wait-mode')).toBe(true)
+  await clock.advance(1000)
+})
+
+test('a displaced owner that cannot take the project back tells Opus that wakes ended', async ($, on) => {
+  const { rec, push, ctl } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(line({ ...BOARD, owner: { session: 'ses-other', at: '2026-12-09T11:59:50.000Z' } }))
+  ctl.snap = argv => (argv.includes('own') ? { ok: false, error: 'not a git repository' } : { ok: true, msg: 'ok' })
+  await push(line({ ...BOARD, owner: { session: 'ses-other', at: '2026-12-09T11:50:00.000Z' } }))
+  expect(rec.submitted.some(s => s.text.includes('wake mode ended'))).toBe(true)
+  expect(rec.status.at(-1)).toBeUndefined()
 })
 
 test('an owner claims again when the owner file is gone or stale', async ($, on) => {
@@ -355,11 +404,24 @@ test('a plan or delegate call from a subagent leaves this session alone', async 
   const ran = await $.tool.call({ tool: 'mcp__foreman__delegate_batch', tasks: [], agentId: 'sub-1' } as never)
   expect(ran.context?.some(c => c.includes('Do not call wait_any')) ?? false).toBe(false)
   await $.tool.call({ tool: 'mcp__foreman__plan', goal: 'x', steps: [], agentId: 'sub-1' } as never)
-  expect(rec.runs.length).toBe(0)
+  // The only process: marking the subagent's tasks, so the watcher leaves their events to it.
+  expect(rec.runs.length).toBe(1)
+  const at = rec.runs[0]?.indexOf('subagent') ?? -1
+  expect(at).toBeGreaterThan(0)
+  expect(rec.runs[0]?.[at + 1]).toBe('sub-1')
+  expect(rec.runs[0]).toContain('tdaemon01')
   expect(rec.watchers.length).toBe(0)
   expect(rec.placed.length).toBe(0)
   const compose = await $.prompt.compose(COMPOSE as never)
   expect(compose.sections.some(s => s.id === 'foreman:wait-mode')).toBe(false)
+})
+
+test('a subagent that ends hands its tasks back to the main session\'s wakes', async ($, on) => {
+  const { rec, push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  await $.turn.complete({ ...(TURN('t-sub') as object), agentId: 'sub-1' } as never)
+  expect(rec.runs.some(r => r.includes('subagent-done') && r.includes('sub-1'))).toBe(true)
 })
 
 test('a peer stops watching and clears its status once the owner is gone', async ($, on) => {

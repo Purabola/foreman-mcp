@@ -19,6 +19,7 @@ import type {
   Snapshot,
   TaskDetail,
   TaskDiff,
+  TaskDiffStat,
 } from "../shared/types.ts";
 
 const BASE = "/api";
@@ -108,6 +109,10 @@ export function getTask(id: string): Promise<TaskDetail> {
 
 export function getTaskDiff(id: string): Promise<TaskDiff> {
   return request<TaskDiff>(`${BASE}/tasks/${encodeURIComponent(id)}/diff`);
+}
+
+export function getTaskDiffStat(id: string): Promise<TaskDiffStat> {
+  return request<TaskDiffStat>(`${BASE}/tasks/${encodeURIComponent(id)}/diffstat`);
 }
 
 export function stopTask(id: string): Promise<OkResult> {

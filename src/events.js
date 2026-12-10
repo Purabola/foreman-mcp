@@ -6,6 +6,7 @@ import path from "node:path";
 import * as C from "./core.js";
 import * as RV from "./review.js";
 import * as O from "./owner.js";
+import * as S from "./sessions.js";
 
 // An artifact path as the planner should open it: absolute in the task's
 // worktree, or as given when the task has no worktree path.
@@ -81,8 +82,10 @@ export function recoverStaleClaims(dir = C.INBOX, at = Date.now()) {
 }
 
 // ── who takes an event ──
-// An event whose planner session is gone would sit in the inbox forever. Past
-// this age another planner of the same project may take it.
+// An event whose planner session ended would sit in the inbox forever. Once
+// that session is gone (sessions.js plannerAlive: no live MCP server and no
+// plugin of it owns the project) and the event is this old, another planner of
+// the same project may take it. The age only debounces; liveness decides.
 export const ORPHAN_MS = 60_000;
 
 const realPath = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
@@ -101,10 +104,12 @@ export function eventTime(e, file = "") {
 // - The task records no planner session: the caller's own rule decides
 //   (isOwner: the watcher owns this project and the task is this project's;
 //   wait_any: its own-project rule).
-// - The task records another session: only when the event is older than
-//   ORPHAN_MS, that session is not the project's fresh owner (so the plugin
-//   is not waking it), and the caller plans the same project (root): the
-//   fresh owner, or with anyPlanner (wait_any) any planner of it.
+// - The task records another session: only when that session has ended (no
+//   live MCP server of it, and no plugin of it owns the project), the event is
+//   older than ORPHAN_MS, and the caller plans the same project (root): the
+//   fresh owner, or with anyPlanner (wait_any) any planner of it. A busy but
+//   live session keeps its events however old they are.
+// `session` may be a list of ids (one Claude Code process across /clear).
 export function mayTake(e, m, session, { isOwner = false, root = null, anyPlanner = false, file = "", at = Date.now() } = {}) {
   const match = C.eventSessionMatch(m, session);
   if (match === true) return true;
@@ -112,11 +117,11 @@ export function mayTake(e, m, session, { isOwner = false, root = null, anyPlanne
   if (!root || !m?.project || realPath(m.project) !== realPath(root)) return false;
   const t = eventTime(e, file);
   if (!Number.isFinite(t) || at - t < ORPHAN_MS) return false;
-  const owner = O.readOwner(m.project);
-  const fresh = Boolean(owner) && O.ownerFresh(m.project, at);
-  if (fresh && owner.session === m.plannerSession) return false;
+  if (S.plannerAlive(m.plannerSession, m.project, at)) return false;
   if (anyPlanner) return true;
-  return fresh && Boolean(session) && owner.session === session;
+  const owner = O.readOwner(m.project);
+  const ids = (Array.isArray(session) ? session : [session]).filter(Boolean);
+  return Boolean(owner) && O.ownerFresh(m.project, at) && ids.some((s) => O.ownerCovers(owner, s));
 }
 
 const runningTasks = () => C.allTasks().filter((t) => t.state === "running");

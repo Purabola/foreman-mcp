@@ -9,6 +9,7 @@ import path from "node:path";
 import { execSync } from "node:child_process";
 import * as C from "./core.js";
 import * as RV from "./review.js";
+import * as S from "./sessions.js";
 
 export const need = (id) => { const m = C.meta(id); if (!m) throw new Error(`unknown task ${id}`); return m; };
 
@@ -28,13 +29,17 @@ export function clearWaiting(task, label = "answered: continuing") {
 
 // A planner session that acts on a task takes over its events: a task started
 // by a session that has since ended would otherwise never be heard from again.
-// Only Opus adopts; the plugin and the dashboard act as USER.
-function adopt(task, by) {
+// A task whose own planner session is still alive stays with it, so a second
+// session that touches it never cuts the first one off. Only Opus adopts; the
+// plugin and the dashboard act as USER.
+export function adopt(task, by) {
   if (by !== "OPUS") return;
   const s = C.plannerSession();
   if (!s) return;
   const m = C.meta(task);
-  if (m && m.plannerSession !== s) C.setMeta(task, { plannerSession: s });
+  if (!m || m.plannerSession === s) return;
+  if (m.plannerSession && S.plannerAlive(m.plannerSession, m.project)) return;
+  C.setMeta(task, { plannerSession: s });
 }
 
 // Drop inbox events of `kind` for this task that match `pred`: they are stale.
@@ -97,11 +102,12 @@ export async function reply({ task, text, by }) {
   // True once the text sits in the notes queue, so it is not sent twice.
   let textQueued = false;
   if (m.state === "running") {
-    C.addNote(task, text, "reply");
-    // The run may have settled between our read and addNote, and then
-    // settleExit never saw the note. Say "queued" only while it still runs.
+    // Under the settle lock: settleExit takes queued notes and sets the final
+    // state while it holds it, so the note either reaches that settle or the
+    // state we read afterwards is the settled one.
+    const state = await underSettleLock(task, () => { C.addNote(task, text, "reply"); return need(task).state; });
     m = need(task);
-    if (m.state === "running") {
+    if (state === "running") {
       return `${task} is still running, so the follow-up is queued and goes to it as soon as this run ends. For something it must know now, use note().`;
     }
     textQueued = true;
@@ -127,14 +133,36 @@ export async function note({ task, text, by }) {
   userDid(task, by, `USER sent a note: ${text}`);
   const msg = `ARCHITECT NOTE for task ${task} (read it, adjust your work, then carry on): ${text}`;
   if (C.steer(m.session, msg)) return "Note delivered; the builder sees it before its next step.";
-  C.addNote(task, text, "note");
+  // Queue it under the settle lock, as reply does: a run that settled
+  // meanwhile would never read it.
+  const queued = await underSettleLock(task, () => {
+    if (need(task).state !== "running") return false;
+    C.addNote(task, text, "note");
+    return true;
+  });
+  if (!queued) throw new Error(`${task} is ${need(task).state} now: its run ended before the note could be queued. Use reply().`);
   return "Could not reach the session directly, so the note is queued: the builder gets it with its next foreman tool call, or when this run ends.";
 }
 
-// The web dashboard's one "message" action: a note while it runs, a reply otherwise.
+// Run fn under the task's settle lock (core.settleExit holds it while it takes
+// queued notes and sets the run's final state), waiting up to waitMs for it.
+// When the lock stays taken, fn runs anyway: the caller's state check is then
+// the best that can be done.
+export async function underSettleLock(task, fn, waitMs = 90_000) {
+  const lock = path.join(C.taskDir(task), "settle.lock");
+  const end = Date.now() + waitMs;
+  let held = C.takeLock(lock);
+  while (!held && Date.now() < end) { await C.sleep(200); held = C.takeLock(lock); }
+  try { return fn(); } finally { if (held) fs.rmSync(lock, { force: true }); }
+}
+
+// The web dashboard's one "message" action: a note while it runs, a reply otherwise
+// (also when the run ends while the note is on its way).
 export async function message({ task, text, by }) {
   const m = need(task);
-  return m.state === "running" ? note({ task, text, by }) : reply({ task, text, by });
+  if (m.state !== "running") return reply({ task, text, by });
+  try { return await note({ task, text, by }); }
+  catch (e) { if (need(task).state !== "running") return reply({ task, text, by }); throw e; }
 }
 
 function cleanup(m) {
@@ -152,9 +180,8 @@ function aheadOfTarget(m) {
 // usual sign of a builder that wrote by absolute path outside its worktree.
 function strayNote(m) {
   if (!m.files?.length) return "";
-  let out = "";
-  try { out = C.git(m.project, "status", "--porcelain", "--", ...m.files); } catch { return ""; }
-  const stray = out.split("\n").map((l) => l.slice(3).trim()).filter(Boolean);
+  let stray = [];
+  try { stray = C.statusPaths(m.project, ...m.files).filter(Boolean); } catch { return ""; }
   return stray.length ? `These task files are changed or untracked in the project checkout instead (the builder probably wrote them by absolute path): ${stray.join(", ")}. ` : "";
 }
 
@@ -169,12 +196,12 @@ function hasMergeHead(cwd) {
 // Changed or untracked files left in the task's worktree. Foreman's own files
 // (opencode.json, .foreman/ screenshots, the node_modules link) do not count.
 // An empty list when the worktree is gone: only the branch is merged then.
-function dirtyWorktree(m) {
+export function dirtyWorktree(m) {
   if (!m.cwd || m.cwd === m.project || !fs.existsSync(m.cwd)) return [];
-  let out = "";
-  try { out = C.git(m.cwd, "status", "--porcelain"); } catch { return []; }
+  let paths = [];
+  try { paths = C.statusPaths(m.cwd); } catch { return []; }
   const own = (f) => f === C.BUILDER_CONFIG || f.startsWith(".foreman/") || (m.linkedNodeModules && /^node_modules\/?$/.test(f));
-  return out.split("\n").map((l) => l.slice(3).trim().replace(/^"|"$/g, "")).filter((f) => f && !own(f));
+  return paths.filter((f) => f && !own(f));
 }
 
 async function mergeOne(task_id, squash, by) {
@@ -247,7 +274,8 @@ async function mergeOne(task_id, squash, by) {
   C.log(by, task_id, "merged", m.title);
   const planNote = C.advancePlan(m.project, m.plan_step, "merged");
   const partial = m.state === "stopped" ? `\nnote: ${task_id} was stopped without done; merged its partial work` : "";
-  return `${task_id} merged (${m.title})${planNote ? ` — ${planNote}` : ""}${partial}`;
+  const hooks = C.hookFailureNote(C.meta(task_id));
+  return `${task_id} merged (${m.title})${planNote ? ` — ${planNote}` : ""}${partial}${hooks ? `\nnote: ${hooks}` : ""}`;
 }
 
 export async function merge({ taskIds, squash = false, testCmd, by }) {

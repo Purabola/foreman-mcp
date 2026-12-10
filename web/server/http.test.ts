@@ -417,6 +417,8 @@ test("ids from the URL are checked before they reach a file path: 400 for a bad 
     { url: "/api/tasks/..%2F..%2Fescape", status: 400 },
     { url: "/api/tasks/..%2F..%2Fescape/diff", status: 400 },
     { url: "/api/tasks/tnosuchtask/diff", status: 404 },
+    { url: "/api/tasks/..%2F..%2Fescape/diffstat", status: 400 },
+    { url: "/api/tasks/tnosuchtask/diffstat", status: 404 },
     { url: "/api/tasks/..%2Fx/stop", init: { method: "POST", headers: json, body: "{}" }, status: 400 },
     { url: "/api/uploads", init: { method: "POST", headers: json, body: JSON.stringify({ project: "../escape", name: "a.txt", data: "aGk=" }) }, status: 400 },
     { url: "/api/uploads", init: { method: "POST", headers: json, body: JSON.stringify({ project: "ffffffffffff", name: "a.txt", data: "aGk=" }) }, status: 404 },

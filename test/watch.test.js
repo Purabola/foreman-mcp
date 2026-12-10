@@ -232,3 +232,73 @@ test("the same error is printed again after a tick without errors", async () => 
     w.child.stdin.end(); await w.exited;
   }
 });
+
+test("--alias: events of tasks stamped with an id the session had before /clear come at once", async () => {
+  clearInbox();
+  writeMeta("talias", { state: "done", plannerSession: "ses_before_clear" });
+  setOwner(a, "ses_me");
+  event("al1", "talias");
+  const w = watch(["--alias", "ses_before_clear", "--consume"]);
+  try {
+    const ev = await w.waitFor((l) => l.type === "events");
+    assert.deepEqual(ev.events.map((e) => e.task), ["talias"]);
+    assert.deepEqual(inbox(), []);
+  } finally {
+    w.child.stdin.end(); await w.exited;
+    fs.rmSync(path.join(home, "tasks", "talias"), { recursive: true, force: true });
+  }
+});
+
+test("a subagent's tasks are left to its own wait_any, even though it shares this session's id", async () => {
+  clearInbox();
+  writeMeta("tsub", { state: "done", plannerSession: "ses_me", plannerAgent: "agent-1" });
+  writeMeta("tmain", { state: "done", plannerSession: "ses_me" });
+  setOwner(a, "ses_me");
+  event("sb1", "tsub");
+  event("sb2", "tmain");
+  const w = watch(["--consume"]);
+  try {
+    const ev = await w.waitFor((l) => l.type === "events");
+    assert.deepEqual(ev.events.map((e) => e.task), ["tmain"]);
+    await sleep(400);
+    assert.deepEqual(inbox(), ["sb1.json"]);
+  } finally {
+    w.child.stdin.end(); await w.exited;
+    for (const id of ["tsub", "tmain"]) fs.rmSync(path.join(home, "tasks", id), { recursive: true, force: true });
+  }
+});
+
+test("a watcher that does not own the project takes only its own session's events", async () => {
+  clearInbox();
+  writeMeta("town", { state: "done", plannerSession: "ses_me" });
+  writeMeta("tlegacy", { state: "done" }); // no planner session: the owner's
+  setOwner(a, "ses_owner");
+  event("pe1", "town");
+  event("pe2", "tlegacy");
+  const w = watch(["--consume"]);
+  try {
+    const ev = await w.waitFor((l) => l.type === "events");
+    assert.deepEqual(ev.events.map((e) => e.task), ["town"]);
+    await sleep(400);
+    assert.deepEqual(inbox(), ["pe2.json"]);
+  } finally {
+    w.child.stdin.end(); await w.exited;
+    for (const id of ["town", "tlegacy"]) fs.rmSync(path.join(home, "tasks", id), { recursive: true, force: true });
+  }
+});
+
+test("a board is printed again when the owner's claim goes stale, though nothing else changed", async () => {
+  clearInbox();
+  // Fresh for about one more second (FRESH_MS is 2 minutes), then stale.
+  setOwner(a, "ses_dead_owner", new Date(Date.now() - 119_000).toISOString());
+  const w = watch();
+  try {
+    await w.waitFor((l) => l.type === "board");
+    const boards = () => w.lines.filter((l) => l.type === "board").length;
+    assert.equal(boards(), 1);
+    await sleep(1800);
+    assert.equal(boards(), 2, "the stale owner is news for a peer");
+    await sleep(500);
+    assert.equal(boards(), 2, "printed once, not every tick");
+  } finally { w.child.stdin.end(); await w.exited; }
+});

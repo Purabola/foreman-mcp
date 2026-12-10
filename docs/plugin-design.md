@@ -67,12 +67,17 @@ dashboard becomes the detailed view of the builders.
 
 ### Event and board stream: `src/watch.js`
 
-`node src/watch.js --project <dir> --session <sessionId> [--consume]`
+`node src/watch.js --project <dir> --session <sessionId> [--alias <oldId>]... [--consume]`
 
 A long-running process. Every 1.5 s it runs `C.sweepExits()` (so exits, queued
-starts and stall checks happen while Opus is idle) and prints NDJSON to stdout:
+starts and stall checks happen while Opus is idle) and prints NDJSON to stdout.
+`--alias` names an id the session had before `/clear` or a resume: the MCP server
+keeps the id it was started with and stamps it on new tasks, so the watcher counts
+those tasks as its own too.
 
-- `{"type":"board", ...}` at start and whenever the board changes:
+- `{"type":"board", ...}` at start, whenever the board changes, and when the
+  owner's claim goes stale (so a peer learns that the owner is gone even on an
+  idle board):
   ```
   { "type": "board", "project": "/abs/root", "projectName": "Ballast",
     "plan": { "goal": "...", "steps": [{ "id": "s1", "title": "...", "status": "todo|doing|done|blocked|dropped" }] } | null,
@@ -82,24 +87,38 @@ starts and stall checks happen while Opus is idle) and prints NDJSON to stdout:
                 "openQuestion": { "qid", "question", "options": [], "my_default", "forUser": bool, "context" } | null,
                 "stalled": bool, "mergeCommit": "abc1234" | null }],
     "totals": { "asking", "building", "review", "merged", "queued", "failed", "cost" },
-    "owner": { "session": "...", "at": "..." } | null }
+    "owner": { "session": "...", "at": "...", "aliases": ["..."] } | null }
   ```
   Only build tasks of this project; scouts are left out. `ui` maps: an open
   question → asking; running/starting → building; done/reviewing → review;
-  merged → merged; queued → queued; stopped/failed/stalled → failed.
+  merged → merged; queued → queued; stopped/failed/stalled → failed. An open
+  question counts only when it was asked in the task's current run.
 - `{"type":"events","text":"<the same text wait_any returns>","events":[...]}`:
-  only with `--consume`, only while this session owns the project. The watcher
-  removes the inbox files it prints, exactly as `wait_any` does, so no event is
-  delivered twice.
+  only with `--consume`. Events go to the session that delegated the task
+  (`meta.plannerSession`, under `--session` or an `--alias`), owner or not; tasks
+  with no planner session go to the owner. A task a subagent delegated
+  (`meta.plannerAgent`) is left to that subagent's own `wait_any`. Events of a
+  planner session that has ended go to another planner of the project after a
+  minute; a session is alive while its MCP server runs (heartbeat
+  `~/.foreman/sessions/<session>.json`, see `src/sessions.js`) or its plugin owns
+  the project, so a busy session never loses its events. The watcher removes the
+  inbox files it prints, exactly as `wait_any` does, so no event is delivered
+  twice.
 - `{"type":"error","message":"..."}` for a failure it survives.
 
 It exits when stdin closes (the plugin ends the loop).
 
 ### Actions: `src/snapshot.js`
 
-- `snapshot.js own <dir> <sessionId>`: this session owns the project
-  (`~/.foreman/owners/<projectKey>.json` = `{ session, at }`). The newest claim wins.
+- `snapshot.js own <dir> <sessionId> [oldId...]`: this session owns the project
+  (`~/.foreman/owners/<projectKey>.json` = `{ session, at, aliases? }`). The newest
+  claim wins. `aliases` are the ids the session had before `/clear`; the claim
+  covers them (the server's "the plugin wakes you" check and `ask_user` too).
 - `snapshot.js disown <dir> <sessionId>`: drop the claim if it is this session's.
+- `snapshot.js subagent <agentId> <taskId...>`: tasks a subagent delegated. It shares
+  the session's id, so the watcher leaves their events to the subagent's `wait_any`.
+- `snapshot.js subagent-done <agentId>`: the subagent ended; its open tasks go back
+  to the session's wakes.
 - `snapshot.js answer <taskId> <qid> <text>`: answer as the user (`by: "USER"`).
 - `snapshot.js note <taskId> <text>`: a note to a running builder.
 - `snapshot.js stop <taskId>`: already exists.
@@ -120,4 +139,15 @@ answer with `answer`. The plugin shows the card, sends the user's answer with
 With the plugin active, the plugin adds a system prompt section telling Opus: after
 delegating, end the turn and do not call `wait_any`; `[foreman]` messages carry the
 events, sometimes in the middle of a turn: handle them, then continue the user's
-request; pass product questions on with `ask_user`.
+request; pass product questions on with `ask_user`. Subagents are never woken: the
+server's delegate/reply/reopen text tells a subagent to call `wait_any` itself.
+
+### Ownership changes
+
+- `/clear` or a resume: the plugin claims the project under the new id, with the
+  old ids as aliases, and restarts its watcher with `--alias`.
+- Another session runs `/foreman`: the old owner becomes a displaced peer. Its
+  watcher still takes the events of the tasks it delegated and wakes its Opus.
+  When the other session leaves (its claim is gone or stale), the displaced
+  session owns the project again and says so; if it cannot, it tells Opus that
+  wake mode ended.

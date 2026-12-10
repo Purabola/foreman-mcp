@@ -131,3 +131,29 @@ test("an event left by an ended planner session goes to another planner of the p
   await client.callTool({ name: "wait_any", arguments: { timeout_s: 1 } });
   assert.deepEqual(fs.readdirSync(path.join(home, "inbox")).sort(), ["e2.json", "e3.json"]);
 });
+
+test("a planner session that is alive but busy keeps its old events: another planner's wait_any leaves them", async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-busy-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const home = path.join(base, "home");
+  const a = repo(path.join(base, "a"));
+  // Session A's MCP server runs (it writes its heartbeat) but A is busy, not in wait_any.
+  const clientA = await planner(home, a, "ses_A");
+  t.after(() => clientA.close());
+  meta(home, "tbusy", { state: "done", project: a, plannerSession: "ses_A" });
+  eventAt(home, "e1", "tbusy", new Date(Date.now() - 10 * 60_000).toISOString());
+  const clientB = await planner(home, a, "ses_B");
+  t.after(() => clientB.close());
+  const r = await clientB.callTool({ name: "wait_any", arguments: { timeout_s: 1 } });
+  assert.doesNotMatch(text(r), /DONE tbusy/);
+  assert.deepEqual(fs.readdirSync(path.join(home, "inbox")), ["e1.json"], "the event stays for session A");
+  // A reads its own event at once, however old.
+  const ra = await clientA.callTool({ name: "wait_any", arguments: { timeout_s: 1 } });
+  assert.match(text(ra), /DONE tbusy/);
+  // Once A's server is gone, its later events go to B after the debounce.
+  await clientA.close();
+  await sleep(300);
+  eventAt(home, "e2", "tbusy", new Date(Date.now() - 2 * 60_000).toISOString());
+  const rb = await clientB.callTool({ name: "wait_any", arguments: { timeout_s: 1 } });
+  assert.match(text(rb), /DONE tbusy/);
+});

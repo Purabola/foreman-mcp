@@ -6,8 +6,14 @@
 //   snapshot.js stop <id>       stop a running builder (keeps its work)
 // Actions for the Claude Code plugin (docs/plugin-design.md, "Interfaces").
 // Each prints { ok: true, ... } or { ok: false, error }:
-//   snapshot.js own <dir> <sessionId>       this session owns the project
+//   snapshot.js own <dir> <sessionId> [oldId...]  this session owns the project;
+//                                           oldIds: the ids it had before /clear
 //   snapshot.js disown <dir> <sessionId>    drop the claim if it is this session's
+//   snapshot.js subagent <agentId> <taskId...>  these tasks were delegated by a
+//                                           subagent: the watcher leaves their
+//                                           events to the subagent's wait_any
+//   snapshot.js subagent-done <agentId>     the subagent ended: its tasks go back
+//                                           to the main session's wakes
 //   snapshot.js answer <taskId> <qid> <text>  answer a builder question as the user
 //   snapshot.js note <taskId> <text>        a note from the user to a running builder
 import fs from "node:fs";
@@ -113,9 +119,31 @@ if (cmd === "board") {
     return { msg };
   });
 } else if (cmd === "own") {
-  if (hasArgs(2, "own <dir> <sessionId>")) await action(async () => {
+  if (hasArgs(2, "own <dir> <sessionId> [oldId...]")) await action(async () => {
     const project = C.repoRoot(path.resolve(arg));
-    return { project, owner: O.claim(project, rest[0]) };
+    return { project, owner: O.claim(project, rest[0], rest.slice(1).filter(Boolean)) };
+  });
+} else if (cmd === "subagent") {
+  if (hasArgs(2, "subagent <agentId> <taskId...>")) await action(async () => {
+    const marked = [];
+    for (const id of rest.filter(Boolean)) {
+      if (!/^[\w-]+$/.test(id) || !C.meta(id)) continue;
+      C.setMeta(id, { plannerAgent: arg });
+      marked.push(id);
+    }
+    return { marked };
+  });
+} else if (cmd === "subagent-done") {
+  // The subagent ended: its tasks that are still open go back to the main
+  // session (the watcher wakes it for them from now on).
+  if (hasArgs(1, "subagent-done <agentId>")) await action(async () => {
+    const released = [];
+    for (const m of C.allTasks()) {
+      if (m.plannerAgent !== arg) continue;
+      C.setMeta(m.id, { plannerAgent: null });
+      released.push(m.id);
+    }
+    return { released };
   });
 } else if (cmd === "disown") {
   if (hasArgs(2, "disown <dir> <sessionId>")) await action(async () => {

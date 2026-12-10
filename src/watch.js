@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 // Event and board stream for the Claude Code plugin. Prints NDJSON to stdout.
-//   node src/watch.js --project <dir> --session <sessionId> [--consume]
-// Every 1.5 s: print the board when it changed, and with --consume settle
+//   node src/watch.js --project <dir> --session <sessionId> [--alias <oldId>]... [--consume]
+// Every 1.5 s: print the board when it changed (or when the owner's claim goes
+// stale, so a peer learns the owner is gone), and with --consume settle
 // builder exits (C.sweepExits) and take the inbox events that belong to this
-// session (tasks whose plannerSession is ours; older tasks without one: this
-// project's, while we own it; events another session left for over a minute,
-// see events.js mayTake) and print them as one line, as wait_any would.
+// session (tasks whose plannerSession is ours, under --session or an --alias:
+// the ids this Claude Code process had before /clear; older tasks without one:
+// this project's, while we own it; events of a planner session that ended,
+// see events.js mayTake) and print them as one line, as wait_any would. Tasks
+// a subagent delegated (meta.plannerAgent) are left to that subagent's wait_any.
+// A watcher that does not own the project takes only its own session's events.
 // Exits when stdin ends or on SIGTERM. See docs/plugin-design.md, "Interfaces".
 import fs from "node:fs";
 import path from "node:path";
@@ -19,10 +23,11 @@ const TICK_MS = Number(process.env.FOREMAN_WATCH_MS) > 0 ? Number(process.env.FO
 const HEARTBEAT_MS = 30_000;
 
 function args(argv) {
-  const out = { consume: false };
+  const out = { consume: false, aliases: [] };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--project") out.project = argv[++i];
     else if (argv[i] === "--session") out.session = argv[++i];
+    else if (argv[i] === "--alias") { const a = argv[++i]; if (a) out.aliases.push(a); }
     else if (argv[i] === "--consume") out.consume = true;
   }
   return out;
@@ -66,10 +71,17 @@ function owns() {
   return Boolean(o && o.session === opts.session);
 }
 
+// Every id of this session: the current one first, then the ones it had before /clear.
+const ids = [opts.session, ...opts.aliases.filter((a) => a !== opts.session)];
+
 let lastHash = "";
 function printBoard() {
   const board = buildBoard(project);
-  const hash = crypto.createHash("sha1").update(JSON.stringify(board)).digest("hex");
+  // The owner's freshness is part of the hash: once a dead owner's heartbeat
+  // stops, nothing else on an idle board changes, and a peer would never see
+  // a board that tells it the owner is gone.
+  const fresh = O.ownerFresh(project);
+  const hash = crypto.createHash("sha1").update(JSON.stringify(board) + (fresh ? "|fresh" : "|stale")).digest("hex");
   if (hash === lastHash) return;
   lastHash = hash;
   print(board);
@@ -78,14 +90,18 @@ function printBoard() {
 // Take this project's inbox files, print one events line, then delete them.
 // A task that records its planner session: only that session takes its events,
 // owner or not (or an orphaned event, see events.js mayTake). An older task
-// without one: this project's, while we own it.
+// without one: this project's, while we own it. A subagent's task: never (its
+// wait_any takes them; it shares this session's id).
 function takes(e, file, isOwner) {
-  return mayTake(e, C.meta(e.task), opts.session, { isOwner: isOwner && ours(e.task), root, file });
+  const m = C.meta(e.task);
+  if (m?.plannerAgent) return false;
+  return mayTake(e, m, ids, { isOwner: isOwner && ours(e.task), root, file });
 }
 
 // The same rule for a task with no event at hand: which open questions we show.
 function takesTask(m, isOwner) {
-  return mayTake({ t: m.runStarted || m.created }, m, opts.session, { isOwner: isOwner && ours(m.id), root });
+  if (m?.plannerAgent) return false;
+  return mayTake({ t: m.runStarted || m.created }, m, ids, { isOwner: isOwner && ours(m.id), root });
 }
 
 function consume(isOwner) {
@@ -120,7 +136,7 @@ function tick() {
   busy = true;
   const before = errorCount;
   try {
-    // Only the consuming watcher settles exits; a peer watcher just shows the board.
+    // Only a consuming watcher settles exits; a read-only one just shows the board.
     if (opts.consume) {
       try { C.sweepExits(); } catch (e) { error(`sweepExits failed: ${e.message || e}`); }
     }

@@ -170,7 +170,9 @@ export function onBuilderDone(id) {
 function sendBack(id, text) {
   fs.rmSync(path.join(C.taskDir(id), "done.json"), { force: true });
   const queued = C.takeNotes(id);
-  C.setMeta(id, { stopReason: null });
+  // A send-back starts a new run: its network retries count from zero (the
+  // over-budget flag is reset by runBuilder).
+  C.setMeta(id, { stopReason: null, autoRetries: 0 });
   try {
     C.runBuilder(id, `FOREMAN TASK ${id}\n${text}${queued ? `\n\n${queued}` : ""}\n\nCall \`done\` again when finished.`);
   } catch (e) {
@@ -476,6 +478,16 @@ export function reviewText(m) {
   }
   if (r?.shots?.length) lines.push(`Screenshots:\n${r.shots.map((s) => `  ${s.state}: ${s.path}${fs.existsSync(s.path) ? "" : "  (missing)"}`).join("\n")}`);
   return lines.join("\n");
+}
+
+// Each critic run of the task with the route it ran on, for pricing:
+// [{ id, route, cost, tokens }]. A critic may run on another route than its
+// builder task (the router can switch between the two).
+export function criticRuns(m) {
+  return (m.review?.critics || []).map((cid) => {
+    const ev = C.events(cid);
+    return { id: cid, route: C.taskRoute(C.meta(cid)), cost: ev.cost, tokens: ev.tokens };
+  });
 }
 
 export function criticEvents(m) {

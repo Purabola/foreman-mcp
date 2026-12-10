@@ -15,6 +15,7 @@ import { need } from "./ops.js";
 import * as R from "./rules.js";
 import * as RV from "./review.js";
 import * as O from "./owner.js";
+import * as S from "./sessions.js";
 import { reviewingLabel, openQuestions, openQuestionsText, waitingLine, eventsText, mayTake,
   claimEvents, releaseClaims, dropClaims, recoverStaleClaims } from "./events.js";
 
@@ -90,10 +91,31 @@ export function batchOrder(tasks, exists = (id) => Boolean(C.meta(id))) {
   return { tasks: out };
 }
 
+// While this session's foreman plugin watches the project, it wakes Opus with
+// events: telling Opus to call wait_any would make it race the plugin. The
+// owner's claim covers every id of its Claude Code process (owner.js aliases),
+// so an MCP server that kept its id across /clear still matches.
+export function pluginWakes(proj, session = C.plannerSession()) {
+  try { return Boolean(session && O.ownerFresh(proj) && O.ownerCovers(O.readOwner(proj), session)); }
+  catch { return false; }
+}
+
+// What a delegate/reply/reopen result tells the planner to do next. Subagents
+// share their main session's MCP server and session id, so this server cannot
+// tell them apart: with the plugin on, the text names both cases. The plugin
+// wakes only the main session and leaves a subagent's tasks to its wait_any.
+export function nextStepText(wakes, text = "Call wait_any.") {
+  if (!wakes) return text;
+  return "The foreman plugin will wake you; end your turn. (A subagent is never woken by the plugin: if you are one, call wait_any instead.)";
+}
+
 // ───────────────────────── planner face (Claude Code) ─────────────────────────
 function planner() {
   // Inbox claims left by a reader that died go back to the inbox.
   try { recoverStaleClaims(); } catch {}
+  // This session is alive while this server runs: other planners leave its
+  // events alone (sessions.js, events.js mayTake).
+  S.keepAlive(C.plannerSession());
   const root = (p) => C.repoRoot(p || process.cwd());
   const warnText = (warnings) => {
     const lines = warnings.filter(Boolean);
@@ -152,27 +174,21 @@ function planner() {
   };
   const ownOnly = (taskId) => { if (!mine(taskId)) throw new Error(`${otherProject(taskId)}. Use that project's planner.`); };
   const otherLabel = (taskId) => (mine(taskId) ? "" : `NOTE: ${otherProject(taskId)}. Read-only view.\n`);
-  const cost = (t, ev = C.events(t.id)) => C.costText(ev, t.route);
+  const cost = (t, ev = C.events(t.id)) => C.costText(ev, C.taskRoute(t));
   function startedReport(ids) {
     C.scheduleQueue();
     return ids.map((id) => { const m = C.meta(id);
       return `${id}  ${m.state === "running" ? "started" : "queued — " + (m.waiting || "")}  ${m.title}`; }).join("\n");
   }
-  // While this session's foreman plugin watches the project, it wakes Opus with
-  // events: telling Opus to call wait_any would make it race the plugin.
-  const pluginWakes = (proj) => {
-    try {
-      const o = O.readOwner(proj);
-      return Boolean(o && C.plannerSession() && o.session === C.plannerSession() && O.ownerFresh(proj));
-    } catch { return false; }
-  };
-  const nextStep = (proj, text = "Call wait_any.") => (pluginWakes(proj) ? "The foreman plugin will wake you; end your turn." : text);
+  const nextStep = (proj, text = "Call wait_any.") => nextStepText(pluginWakes(proj), text);
   // A dependency that does not exist or will never be merged would leave the
   // task queued forever. "" when it is fine.
   const deadDependency = (id) => {
     const m = C.meta(id);
     if (!m) return `unknown dependency "${id}"`;
     if (["discarded", "failed"].includes(m.state)) return `dependency "${id}" is ${m.state} and will never be merged`;
+    const behind = m.state === "queued" ? C.deadDependency(m) : null;
+    if (behind) return `dependency "${id}" waits on ${behind.id}, which is ${behind.state}, so it will never be merged`;
     return "";
   };
   // The git range that holds a task's changes: { range, merged } or { note }
@@ -284,11 +300,11 @@ function planner() {
       const sum = { cost: 0, api: 0 };
       for (const t of all) {
         const own = C.events(t.id);
-        const crit = RV.criticEvents(t); // visual-review critic runs count to their task
-        const ev = { cost: own.cost + crit.cost, tokens: Object.fromEntries(Object.entries(own.tokens).map(([k, n]) => [k, n + (crit.tokens[k] || 0)])) };
-        sum.cost += ev.cost;
-        // Only $0 runs count towards the API-price estimate, priced for the task's route.
-        if (!(ev.cost > 0) && Object.values(ev.tokens).some((n) => n > 0)) sum.api += C.apiCost(ev.tokens, t.route);
+        // Visual-review critic runs count to their task, each priced at its own route.
+        const c = C.runsCost([{ route: C.taskRoute(t), cost: own.cost, tokens: own.tokens }, ...RV.criticRuns(t)]);
+        sum.cost += c.cost;
+        // Only $0 runs count towards the API-price estimate.
+        sum.api += c.api;
       }
       const planTxt = plan ? `PLAN: ${plan.goal}\n${plan.steps.map((s) => `  [${s.status}] ${s.id}: ${s.title}${s.note ? ` — ${s.note}` : ""}`).join("\n")}` : "PLAN: (none — call plan)";
       const taskTxt = ts.map((t) => `  ${t.id} ${t.state.padEnd(8)}${t.kind && t.kind !== "other" ? ` [${t.kind}]` : ""} ${t.title}${t.state === "queued" ? ` — ${t.waiting}` : t.state === "reviewing" ? ` — ${reviewingLabel(t)}` : ` — ${t.progress || ""}`}`).join("\n") || "  (none)";
@@ -359,7 +375,7 @@ function planner() {
       if (!q) return fail(`No question ${question_id} on task ${task_id}.`);
       if (fs.existsSync(path.join(C.taskDir(task_id), "answers", `${question_id}.json`))) return fail(`Question ${question_id} on ${task_id} is already answered.`);
       const owner = O.readOwner(m.project);
-      if (!O.ownerFresh(m.project) || (m.plannerSession && owner?.session !== m.plannerSession)) {
+      if (!O.ownerFresh(m.project) || (m.plannerSession && !O.ownerCovers(owner, m.plannerSession))) {
         return fail(`Not passed on: no foreman plugin is watching this project, so the user would not see a card. Ask the user yourself with your own question dialog, then send their reply with answer(task_id="${task_id}", question_id="${question_id}", text=...).`);
       }
       C.writeJSON(qFile, { ...q, forUser: true, context, ...(choices?.length ? { choices } : {}), forUserAt: C.now() });
@@ -400,6 +416,8 @@ function planner() {
       // (on exit or just now), so it may call the changes uncommitted.
       const commits = C.foremanCommits(m);
       if (commits.length) out += `foreman committed the worktree as ${commits.join(", ")} (after the builder's summary, which may call these changes uncommitted)\n`;
+      const hooks = C.hookFailureNote(C.meta(task_id));
+      if (hooks) out += `${hooks}\n`;
       out += range.merged ? `Merged as ${String(m.mergeCommit).slice(0, 7)}; its worktree and branch are gone.\n` : `Worktree: ${m.cwd}  (branch ${m.branch})\n`;
       if (done.artifacts?.length) {
         const where = (a) => (m.cwd ? path.resolve(m.cwd, String(a)) : String(a));
@@ -407,8 +425,7 @@ function planner() {
       }
       const review = RV.reviewText(m);
       if (review) {
-        const crit = RV.criticEvents(m);
-        out += `${review}${m.review?.critics?.length ? `\nCritic runs: ${m.review.critics.length}, cost ${C.costText(crit, m.route)}` : ""}\n`;
+        out += `${review}${m.review?.critics?.length ? `\nCritic runs: ${m.review.critics.length}, cost ${C.runsCostText(RV.criticRuns(m))}` : ""}\n`;
       }
       out += `\nDiff stat:\n${C.git(m.project, "diff", "--stat", range.range) || "(no changes)"}\n`;
       const extra = range.merged ? [] : C.unlistedFiles(m);

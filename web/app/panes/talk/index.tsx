@@ -238,6 +238,29 @@ export function TalkPane() {
     };
   }, [project, sampleMode]);
 
+  // The event stream reopened after a drop: fetch the newest page again and
+  // merge it in, so what happened meanwhile shows. No remount and no reset:
+  // older pages already loaded, the filters and the scroll position stay.
+  const reconnects = useStore((state) => state.reconnects);
+  const seenReconnects = useRef(reconnects);
+  useEffect(() => {
+    if (seenReconnects.current === reconnects) return;
+    seenReconnects.current = reconnects;
+    if (project === null || sampleMode) return;
+    const key = project;
+    let cancelled = false;
+    getActions({ project: key, limit: PAGE_SIZE })
+      .then((page) => {
+        if (!cancelled) setHistory((previous) => mergeActions(previous, page));
+      })
+      .catch((cause: unknown) => {
+        if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reconnects, project, sampleMode]);
+
   const all = useMemo(
     () =>
       mergeActions(

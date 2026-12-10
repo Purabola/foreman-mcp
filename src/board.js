@@ -12,14 +12,21 @@ export const UI_STATES = ["asking", "building", "review", "merged", "queued", "f
 const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
 
 // The oldest question with no answer file, in the board's shape, or null.
-export function openQuestionOf(id) {
+// `m` is the task's meta (or its id). Only questions of the current run count,
+// as in core.openQuestion and events.openQuestions: a question asked before
+// m.runStarted belongs to a builder that no longer waits for the answer.
+export function openQuestionOf(m) {
+  const meta = typeof m === "string" ? C.meta(m) || { id: m } : m;
+  const id = meta.id;
   const qd = path.join(C.taskDir(id), "questions");
   let files = [];
   try { files = fs.readdirSync(qd).filter((f) => f.endsWith(".json")); } catch { return null; }
+  const since = Date.parse(meta.runStarted || "");
+  const current = (q) => { const asked = Date.parse(q.t || ""); return !(Number.isFinite(since) && Number.isFinite(asked) && asked < since); };
   const open = files
     .filter((f) => !fs.existsSync(path.join(C.taskDir(id), "answers", f)))
     .map((f) => ({ qid: f.replace(/\.json$/, ""), q: C.readJSON(path.join(qd, f), null) }))
-    .filter((x) => x.q && typeof x.q === "object")
+    .filter((x) => x.q && typeof x.q === "object" && current(x.q))
     .sort((a, b) => String(a.q.t || "").localeCompare(String(b.q.t || "")));
   if (!open.length) return null;
   const { qid, q } = open[0];
@@ -62,22 +69,19 @@ function endedAt(m, ev) {
   try { return fs.statSync(path.join(C.taskDir(m.id), "meta.json")).mtime.toISOString(); } catch { return null; }
 }
 
-// Builder dollars, critic runs included: the cost the runs reported, or for
-// $0 runs (a subscription route) the API-price estimate for the task's route.
-function costOf(m, ev) {
-  const crit = RV.criticEvents(m);
-  const reported = (ev.cost || 0) + (crit.cost || 0);
-  if (reported > 0) return reported;
-  const tokens = {};
-  for (const k of new Set([...Object.keys(ev.tokens || {}), ...Object.keys(crit.tokens || {})])) tokens[k] = (ev.tokens?.[k] || 0) + (crit.tokens?.[k] || 0);
-  return C.apiCost(tokens, m.route);
+// Builder dollars, critic runs included: the cost each run reported, or for a
+// $0 run (a subscription route) the API-price estimate for that run's own
+// route (a critic can run on another route than its builder task).
+export function costOf(m, ev = C.events(m.id)) {
+  const c = C.runsCost([{ route: C.taskRoute(m), cost: ev.cost, tokens: ev.tokens }, ...RV.criticRuns(m)]);
+  return c.cost + c.api;
 }
 
 const round6 = (n) => Math.round(n * 1e6) / 1e6;
 
 export function taskCard(m, at = Date.now()) {
   const ev = C.events(m.id);
-  const openQuestion = m.state === "running" ? openQuestionOf(m.id) : null;
+  const openQuestion = m.state === "running" ? openQuestionOf(m) : null;
   const stalled = isStalled(m, ev);
   const startedAt = m.started || m.runStarted || null;
   const ended = endedAt(m, ev);

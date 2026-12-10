@@ -25,6 +25,7 @@ import type {
   Snapshot,
   TaskDetail,
   TaskDiff,
+  TaskDiffStat,
   TaskState,
   Tokens,
   Usage,
@@ -339,6 +340,8 @@ export interface Store {
   detail(taskId: string): TaskDetail | null;
   actions(query?: ActionQuery): Action[];
   taskDiff(taskId: string): Promise<TaskDiff | null>;
+  /** Added and deleted line counts only: what the Diffs pane's list shows. */
+  taskDiffStat(taskId: string): Promise<TaskDiffStat | null>;
   refresh(): void;
   /** Load (or reload) project data and begin watching. Safe to call twice. */
   start(): void;
@@ -416,6 +419,7 @@ export function createStore(options: StoreOptions = {}): Store {
   let lastFailLogAt = -Infinity;
   // One diff per task at a time: overlapping requests share it.
   const diffsInFlight = new Map<string, Promise<TaskDiff | null>>();
+  const statsInFlight = new Map<string, Promise<TaskDiffStat | null>>();
 
   // A refresh that throws keeps the last snapshot. Say so in web.log, once a
   // minute at most.
@@ -1146,6 +1150,76 @@ export function createStore(options: StoreOptions = {}): Store {
     return { files, truncated };
   }
 
+  // The same ranges as computeDiff, but only the line counts: one
+  // `git diff --numstat`, and each untracked text file counted by its lines
+  // (no git per file, no diff text). The Diffs pane's list needs nothing more.
+  async function computeDiffStat(taskId: string): Promise<TaskDiffStat | null> {
+    const meta = metaOf(taskId);
+    if (!meta) return null;
+    const out: TaskDiffStat = { task: taskId, added: 0, deleted: 0, truncated: false };
+    const add = (numstat: string): void => {
+      for (const line of numstat.split("\n")) {
+        const [a, d] = line.split("\t");
+        // A binary file shows "-\t-": no lines.
+        if (/^\d+$/.test(a ?? "")) out.added += Number(a);
+        if (/^\d+$/.test(d ?? "")) out.deleted += Number(d);
+      }
+    };
+    const project = str(meta.project);
+    const branch = str(meta.branch);
+    const base = str(meta.base);
+    const mergeCommit = str(meta.mergeCommit);
+    const current = taskState(meta.state);
+    if (project && current === "merged" && mergeCommit) {
+      const merged = await gitReadRaw(project, ["diff", "--numstat", `${mergeCommit}^1..${mergeCommit}`], gitTimeoutMs);
+      if (merged.status === 0) {
+        add(merged.out);
+        return out;
+      }
+    }
+    const worktree = str(meta.cwd);
+    const ownWorktree = worktree !== "" && (project === "" || path.resolve(worktree) !== path.resolve(project));
+    if (base && branch && ownWorktree && current !== "merged" && current !== "discarded" && isDirectory(worktree)) {
+      const tracked = await gitReadRaw(worktree, ["diff", "--numstat", base], gitTimeoutMs);
+      if (tracked.status === 0) {
+        add(tracked.out);
+        const listed = await gitReadRaw(worktree, ["ls-files", "--others", "--exclude-standard", "-z"], gitTimeoutMs);
+        const all = listed.status === 0 ? listed.out.split("\0").filter(Boolean) : [];
+        if (all.length > UNTRACKED_MAX) out.truncated = true;
+        for (const file of all.slice(0, UNTRACKED_MAX)) {
+          const full = path.join(worktree, file);
+          const kind = untrackedKind(full);
+          if (kind === "skip") {
+            out.truncated = true;
+            continue;
+          }
+          if (kind === "binary") continue;
+          try {
+            // git shows a symlink as one line, its target; never read through it.
+            if (fs.lstatSync(full).isSymbolicLink()) {
+              out.added += 1;
+              continue;
+            }
+            const text = fs.readFileSync(full, "utf8");
+            if (text.length > 0) out.added += text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+          } catch {
+            out.truncated = true; // a symlink to nowhere, a file gone meanwhile
+          }
+        }
+        return out;
+      }
+    }
+    if (!project || !branch || !base) return out;
+    const committed = await gitReadRaw(project, ["diff", "--numstat", `${base}..${branch}`], gitTimeoutMs);
+    if (committed.status === 0) {
+      add(committed.out);
+      return out;
+    }
+    const reached = await gitReadRaw(project, ["diff", "--numstat", `${base}...HEAD`], gitTimeoutMs);
+    if (reached.status === 0) add(reached.out);
+    return out;
+  }
+
   async function computeDiff(taskId: string): Promise<TaskDiff | null> {
     const meta = metaOf(taskId);
     if (!meta) return null;
@@ -1238,6 +1312,16 @@ export function createStore(options: StoreOptions = {}): Store {
         diffsInFlight.delete(taskId);
       });
       diffsInFlight.set(taskId, promise);
+      return promise;
+    },
+
+    taskDiffStat(taskId: string): Promise<TaskDiffStat | null> {
+      const running = statsInFlight.get(taskId);
+      if (running) return running;
+      const promise = computeDiffStat(taskId).finally(() => {
+        statsInFlight.delete(taskId);
+      });
+      statsInFlight.set(taskId, promise);
       return promise;
     },
 

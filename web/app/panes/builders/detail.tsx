@@ -132,6 +132,9 @@ export function BuilderDetail({ taskId }: BuilderDetailProps) {
   const route = useRoute();
   const snapshot = useStore((state) => state.snapshot);
   const actionsByProject = useStore((state) => state.actions);
+  // Bumped when the event stream reopens after a drop: fetch the detail again
+  // (what happened meanwhile) without a remount, so typed text and scroll stay.
+  const reconnects = useStore((state) => state.reconnects);
 
   const [loaded, setLoaded] = useState<TaskDetail | null>(null);
   const [loading, setLoading] = useState(!sample);
@@ -169,7 +172,7 @@ export function BuilderDetail({ taskId }: BuilderDetailProps) {
     return () => {
       cancelled = true;
     };
-  }, [taskId, sample, reloadToken]);
+  }, [taskId, sample, reloadToken, reconnects]);
 
   const storeBuilder = snapshot?.builders.find((builder) => builder.id === taskId);
   const baseBuilder = sample ? storeBuilder : loaded?.builder;

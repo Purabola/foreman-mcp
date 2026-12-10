@@ -23,6 +23,9 @@ The plugin runs `/opt/homebrew/bin/node` and the scripts in `~/code/foreman-mcp/
 - The status line shows the counts by state and the builder cost.
 - Notifications come only for a product question, for Opus stopping while a question waits on you, and for a finished plan.
 - Other sessions in the same project show a read-only status line. They get no wakes and no cards.
+- If another session runs `/foreman` in the project, this session goes read-only, but the builders it started still wake it. When the other session leaves, this session owns the project again.
+- After `/clear`, the session claims the project under its new id and keeps the old ids, because the MCP server still stamps new tasks with the id it started with.
+- A subagent's `delegate` or `delegate_batch` never wakes the main session: the subagent waits with `wait_any`. When the subagent ends, its open tasks wake the main session.
 
 ## Commands
 

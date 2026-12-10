@@ -45,12 +45,19 @@ export type Board = {
   plan: Plan | null
   tasks: Task[]
   totals: Totals
-  owner: { session: string; at: string } | null
+  /** aliases: earlier ids of the owner's Claude Code process (before /clear). */
+  owner: { session: string; at: string; aliases?: string[] } | null
 }
 
 /** off: foreman mode is off. owner: this session runs foreman. peer: another session owns the project. */
 export type Role = 'off' | 'owner' | 'peer'
-export type Mode = { role: Role; cwd: string; session: string; since: number }
+/**
+ * aliases: the ids this Claude Code process had before /clear or a resume. Its MCP server
+ * may still stamp tasks with one of them, so the claim and the watcher cover them all.
+ * displaced: this session owned the project until another one took it. It still gets wakes
+ * for its own tasks, and owns the project again when the other session leaves.
+ */
+export type Mode = { role: Role; cwd: string; session: string; since: number; aliases?: string[]; displaced?: boolean }
 
 /** One chat card: the tasks one delegate or delegate_batch call made. */
 export type Batch = {
@@ -107,6 +114,8 @@ declare module 'claude-code' {
       drafts: Shaped<Record<string, string>>
       flash: string | null
       error: string | null
+      /** Session ids this Claude Code process had before /clear or a resume, oldest first. */
+      pastIds: Shaped<string[]>
     }
   }
 }

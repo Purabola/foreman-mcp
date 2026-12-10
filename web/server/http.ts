@@ -665,6 +665,16 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
         sendJson(res, 200, diff);
         return;
       }
+      if (method === "GET" && action === "diffstat" && parts.length === 4) {
+        // The same rule as the diff: only a task the dashboard shows.
+        if (!store.snapshot().builders.some((builder) => builder.id === id)) {
+          throw new HttpError(404, `unknown task ${id}`);
+        }
+        const stat = await store.taskDiffStat(id);
+        if (!stat) throw new HttpError(404, `unknown task ${id}`);
+        sendJson(res, 200, stat);
+        return;
+      }
       if (method === "POST" && action && parts.length === 4) {
         assertPost(req);
         const body = await readJson(req);

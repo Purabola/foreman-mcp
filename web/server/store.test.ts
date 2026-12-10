@@ -585,6 +585,34 @@ test("a task with a live worktree diffs committed, uncommitted and untracked wor
   }
 });
 
+test("the diffstat gives the same line counts as the full diff, for a live worktree and for a branch", async () => {
+  const { repo, worktree, base } = worktreeRepo();
+  const id = "tstat";
+  addDiffTask(id, { project: repo, cwd: worktree, branch: "foreman/tdirty", base, state: "running" });
+  const sum = (diff: { files: { additions: number; deletions: number }[] }) => ({
+    added: diff.files.reduce((n, f) => n + f.additions, 0),
+    deleted: diff.files.reduce((n, f) => n + f.deletions, 0),
+  });
+  try {
+    const diff = await store.taskDiff(id);
+    const stat = await store.taskDiffStat(id);
+    assert.ok(diff && stat);
+    assert.deepEqual({ added: stat.added, deleted: stat.deleted }, sum(diff), "committed, uncommitted and untracked lines");
+    assert.equal(stat.task, id);
+    assert.equal(stat.truncated, false);
+    // No worktree left: the branch's committed work.
+    fs.rmSync(worktree, { recursive: true, force: true });
+    const branchDiff = await store.taskDiff(id);
+    const branchStat = await store.taskDiffStat(id);
+    assert.ok(branchDiff && branchStat);
+    assert.deepEqual({ added: branchStat.added, deleted: branchStat.deleted }, sum(branchDiff));
+    assert.equal(await store.taskDiffStat("tnosuchtask"), null);
+  } finally {
+    fs.rmSync(path.join(home, "tasks", id), { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("a scout that runs in the project itself has no diff", async () => {
   const { repo, base } = worktreeRepo();
   const id = "tscout";

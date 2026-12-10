@@ -37,6 +37,12 @@ const flash = atom({ plugin: 'foreman', key: 'flash' } as const, null as string 
 const error = atom({ plugin: 'foreman', key: 'error' } as const, null as string | null)
 /** Typed answers not sent yet, by card id: they outlive a reload. */
 const drafts = atom({ plugin: 'foreman', key: 'drafts' } as const, {} as Record<string, string>, { shape: 'drafts-1' })
+/**
+ * The session ids this process had before /clear or a resume. The MCP server keeps the id it
+ * was started with and stamps it on new tasks, so every claim and watcher covers these too.
+ */
+const pastIds = atom({ plugin: 'foreman', key: 'pastIds' } as const, [] as string[], { shape: 'past-ids-1' })
+const MAX_PAST_IDS = 10
 
 const START_TOOLS = new Set(['mcp__foreman__plan', 'mcp__foreman__delegate', 'mcp__foreman__delegate_batch'])
 const CARD_TOOLS = new Set(['mcp__foreman__delegate', 'mcp__foreman__delegate_batch'])
@@ -55,7 +61,8 @@ const WAKE_ERROR = 'Could not wake Opus'
 const REBIND_MS = 500
 const REBIND_TRIES = 20
 
-type Watcher = { token: Child; role: Role; startedAt: number }
+/** key: what the watcher was started for (role, ids, consume); consume: it takes events and wakes Opus. */
+type Watcher = { token: Child; role: Role; key: string; consume: boolean; startedAt: number }
 
 // ── module state (a reload starts it over; session.start re-attaches) ──
 let watcher: Watcher | null = null
@@ -70,8 +77,6 @@ let finishTimer: Timer | null = null
 let rebindTimer: Timer | null = null
 let lastClaim = 0
 let failedClaim: { cwd: string; at: number } | null = null
-/** Another session took the project from this one: the peer status says so. */
-let displaced = false
 
 type SnapResult = { ok: boolean; error?: string; [k: string]: unknown }
 
@@ -109,14 +114,21 @@ function ensureWatcher($: $, m: Mode): Promise<void> {
   return starting
 }
 
+/** True when this mode gets wakes: the owner, or a displaced owner for the tasks it delegated. */
+const wakesHere = (m: Mode) => m.role === 'owner' || (m.role === 'peer' && m.displaced === true)
+
 async function startWatcher($: $, m: Mode) {
   if (m.role === 'off') return
-  if (watcher && watcher.role === m.role) return
+  const consume = wakesHere(m)
+  const aliases = (m.aliases ?? []).filter(a => a && a !== m.session)
+  const key = [m.role, m.session, ...aliases, consume ? 'consume' : 'read'].join('|')
+  if (watcher && watcher.key === key) return
   stopWatcher($)
-  const argv = [NODE, WATCH, '--project', m.cwd, '--session', m.session, ...(m.role === 'owner' ? ['--consume'] : [])]
+  // A displaced owner's watcher takes only events of its own session's tasks (src/watch.js).
+  const argv = [NODE, WATCH, '--project', m.cwd, '--session', m.session, ...aliases.flatMap(a => ['--alias', a]), ...(consume ? ['--consume'] : [])]
   try {
     const { token } = await $.process.open({ argv, cwd: m.cwd })
-    const w: Watcher = { token, role: m.role, startedAt: await $.clock.now() }
+    const w: Watcher = { token, role: m.role, key, consume, startedAt: await $.clock.now() }
     watcher = w
     void pump($, w)
   } catch (err) {
@@ -159,7 +171,7 @@ async function onLine($: $, w: Watcher, line: string) {
     // Only a board from a watcher that has run a while shows it is healthy; error lines never do.
     if ((await $.clock.now()) - w.startedAt > HEALTHY_MS) retries = 0
     await onBoard($, msg)
-  } else if (msg.type === 'events') { if (w.role === 'owner') await queueWake($, msg.text) }
+  } else if (msg.type === 'events') { if (w.consume) await queueWake($, msg.text) }
   else await update($, error, () => msg.message)
 }
 
@@ -185,10 +197,15 @@ async function onBoard($: $, b: Board) {
   const fresh = ownerFresh(b.owner, now)
 
   if (m.role === 'peer') {
-    // The owner is gone: nothing to watch for this session any more.
-    if (!fresh) { await leavePeer($); return }
+    // The owner is gone. A displaced owner takes the project back (its Opus still
+    // waits for wakes); a plain peer has nothing to watch any more.
+    if (!fresh) {
+      if (m.displaced) await reclaim($, m)
+      else await leavePeer($)
+      return
+    }
     const line = statusText(totalsOf(runOf(b, [])), 'peer')
-    await setStatus($, displaced ? `another session took foreman · ${line}` : line)
+    await setStatus($, m.displaced ? `another session took foreman · ${line}` : line)
     return
   }
 
@@ -266,29 +283,55 @@ async function confirmFinish($: $) {
 async function claimAgain($: $, m: Mode, now: number) {
   if (now - lastClaim < CLAIM_GAP_MS) return
   lastClaim = now
-  const r = await snap($, ['own', m.cwd, m.session])
+  const r = await snap($, ['own', m.cwd, m.session, ...(m.aliases ?? [])])
   if (!r.ok) await update($, error, () => `Could not claim this project again: ${r.error ?? 'unknown error'}`)
 }
 
-/** A fresh claim of another session took the project: send what waits, then watch read-only. */
+/**
+ * A fresh claim of another session took the project: send what waits, then watch the board
+ * read-only. The tasks this session delegated still belong to it (their events go to their own
+ * planner session only), so its watcher keeps taking those and waking Opus, which was told to
+ * end its turn and wait for wakes.
+ */
 async function yieldProject($: $, m: Mode) {
   await flushWakes($)
   stopWatcher($)
   stopTimers()
-  displaced = true
-  const peer: Mode = { ...m, role: 'peer', since: Date.now() }
+  const peer: Mode = { ...m, role: 'peer', displaced: true, since: Date.now() }
   await update($, mode, () => peer)
-  await update($, flash, () => 'Another session took foreman in this project. This view is read-only. Run /foreman to take it back.')
+  await update($, flash, () => 'Another session took foreman in this project. This view is read-only; the builders you started still wake you. Run /foreman to take it back.')
   $.ui.status('foreman · another session took foreman · read-only')
-  $.ui.toast('foreman: another session took foreman in this project. This session is read-only now.')
+  $.ui.toast('foreman: another session took foreman in this project. This session is read-only now; its own builders still wake it.')
   retries = 0
   await ensureWatcher($, peer)
+}
+
+/** A displaced owner whose usurper left: own the project again and say so. */
+async function reclaim($: $, m: Mode) {
+  const r = await snap($, ['own', m.cwd, m.session, ...(m.aliases ?? [])])
+  if (!r.ok) {
+    // Wakes end here: tell Opus, which still waits for them, and hand it what waited.
+    let left: string[] = []
+    await update($, pending, cur => { left = cur; return [] })
+    await leavePeer($)
+    $.ui.toast(`foreman: could not take this project back: ${r.error ?? 'unknown error'}`)
+    void $.prompt.submit({ text: [WAKE_MODE_ENDED, ...(left.length ? [wakeText(left)] : [])].join('\n\n'), wait: false }).catch(() => undefined)
+    return
+  }
+  lastClaim = await $.clock.now()
+  stopWatcher($)
+  const owner: Mode = { ...m, role: 'owner', displaced: false, since: Date.now() }
+  await update($, mode, () => owner)
+  await update($, flash, () => null)
+  retries = 0
+  $.ui.status(statusText(undefined))
+  $.ui.toast('foreman: the other session left. This session runs foreman in this project again.')
+  await ensureWatcher($, owner)
 }
 
 /** Peer mode without a live owner: stop watching and go off. */
 async function leavePeer($: $) {
   stopWatcher($)
-  displaced = false
   await update($, mode, () => OFF)
   $.ui.status(undefined)
 }
@@ -360,7 +403,7 @@ async function queueWake($: $, text: string) {
  * True when nothing is left waiting.
  */
 async function flushWakes($: $): Promise<boolean> {
-  if ((await read($, mode)).role !== 'owner') return false
+  if (!wakesHere(await read($, mode))) return false
   let taken: string[] = []
   await update($, pending, cur => { taken = cur; return [] })
   if (!taken.length) return true
@@ -403,7 +446,9 @@ function activate($: $): Promise<boolean> {
     const now = await $.clock.now()
     // A claim here just failed (not a repo, say): no second try and no second toast yet.
     if (failedClaim && failedClaim.cwd === cwd && now - failedClaim.at < CLAIM_FAIL_MS) return false
-    const r = await snap($, ['own', cwd, session])
+    // Ids from before a /clear: the MCP server may still stamp new tasks with one of them.
+    const aliases = (await read($, pastIds)).filter(x => x && x !== session)
+    const r = await snap($, ['own', cwd, session, ...aliases])
     if (!r.ok) {
       failedClaim = { cwd, at: now }
       $.ui.toast(`foreman: could not claim this project: ${r.error ?? 'unknown error'}`)
@@ -411,9 +456,8 @@ function activate($: $): Promise<boolean> {
     }
     failedClaim = null
     lastClaim = now
-    displaced = false
     stopWatcher($)
-    const m: Mode = { role: 'owner', cwd, session, since: Date.now() }
+    const m: Mode = { role: 'owner', cwd, session, since: Date.now(), ...(aliases.length ? { aliases } : {}) }
     await update($, mode, () => m)
     await update($, finish, () => ({ seen: false, last: false, done: false }))
     await update($, error, () => null)
@@ -436,7 +480,6 @@ async function turnOff($: $): Promise<{ m: Mode; left: string[] }> {
   stopWatcher($)
   stopTimers()
   wakeTries = 0
-  displaced = false
   await update($, mode, () => OFF)
   let left: string[] = []
   await update($, pending, cur => { left = cur; return [] })
@@ -446,7 +489,7 @@ async function turnOff($: $): Promise<{ m: Mode; left: string[] }> {
   $.ui.status(undefined)
   await $.ui.close({ id: PANE }).catch(() => undefined)
   if (m.role === 'owner') await snap($, ['disown', m.cwd, m.session])
-  return { m, left: m.role === 'owner' ? left : [] }
+  return { m, left: wakesHere(m) ? left : [] }
 }
 
 /** Another session owns this project: read the owner file, no process needed. */
@@ -461,15 +504,23 @@ async function ownerElsewhere($: $, cwd: string): Promise<boolean> {
     const digest = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(real))
     const key = [...new Uint8Array(digest)].map(x => x.toString(16).padStart(2, '0')).join('').slice(0, 12)
     const home = (await $.env.get('FOREMAN_HOME')) ?? `${(await $.env.get('HOME')) ?? ''}/.foreman`
-    const o = JSON.parse(await $.fs.read(`${home}/owners/${key}.json`)) as { session?: string; at?: string }
+    const o = JSON.parse(await $.fs.read(`${home}/owners/${key}.json`)) as { session?: string; at?: string; aliases?: unknown }
     const age = (await $.clock.now()) - Date.parse(String(o.at))
-    return typeof o.session === 'string' && o.session !== (await $.session.id()) && age < 2 * 60_000
+    const me = await $.session.id()
+    const mine = o.session === me || (Array.isArray(o.aliases) && o.aliases.includes(me))
+    return typeof o.session === 'string' && !mine && age < 2 * 60_000
   } catch {
     return false
   }
 }
 
-/** After /clear: once the session id changed, claim (owner) and watch under the new id. */
+/**
+ * After /clear: once the session id changed, claim (owner) and watch under the new id, with the
+ * old ids as aliases. The MCP server keeps the id it was started with (its environment is fixed
+ * at spawn) and stamps it on every task it creates, before and after /clear; if Claude Code
+ * restarts it instead, the new id is the one. The claim and the watcher cover both, so wakes
+ * stay immediate and the server's "plugin wakes you" check agrees with the plugin.
+ */
 async function rebind($: $, oldId: string, tries: number) {
   const m = await read($, mode)
   if (m.role === 'off') return
@@ -479,16 +530,20 @@ async function rebind($: $, oldId: string, tries: number) {
     return
   }
   stopWatcher($)
+  const aliases = mergeIds(m.aliases ?? [], [m.session, oldId, ...(await read($, pastIds))]).filter(x => x !== session)
   if (m.role === 'owner') {
-    const r = await snap($, ['own', m.cwd, session])
+    const r = await snap($, ['own', m.cwd, session, ...aliases])
     lastClaim = await $.clock.now()
     if (!r.ok) await update($, error, () => `Could not claim this project for the new session: ${r.error ?? 'unknown error'}`)
   }
-  const cur: Mode = { ...m, session }
+  const cur: Mode = { ...m, session, aliases }
   await update($, mode, () => cur)
   retries = 0
   await ensureWatcher($, cur)
 }
+
+/** `a` then the ids of `b` it lacks, no blanks, the newest MAX_PAST_IDS. */
+const mergeIds = (a: string[], b: string[]) => [...new Set([...a, ...b].filter(x => typeof x === 'string' && x.length > 0))].slice(-MAX_PAST_IDS)
 
 // ── hooks ──
 
@@ -500,7 +555,11 @@ export const register: Register = on => {
     const m = await read($, mode)
     if (m.role === 'owner') {
       // A reload ended the watcher: claim again and re-attach; send what waited.
-      await snap($, ['own', m.cwd, m.session])
+      await snap($, ['own', m.cwd, m.session, ...(m.aliases ?? [])])
+      await ensureWatcher($, m)
+      if ((await read($, pending)).length) void flushWakes($)
+    } else if (m.role === 'peer' && m.displaced) {
+      // A displaced owner keeps watching its own tasks (and takes the project back when free).
       await ensureWatcher($, m)
       if ((await read($, pending)).length) void flushWakes($)
     } else {
@@ -526,6 +585,10 @@ export const register: Register = on => {
   // drop the claim and stop the watcher (a restart claims again in session.start).
   on('session.end', async ($, e, next) => {
     const m = await read($, mode)
+    // Remember the id this process had, foreman on or off: a later /foreman claims it too.
+    if ((e.reason === 'clear' || e.reason === 'resume') && e.sessionId) {
+      await update($, pastIds, ids => mergeIds(ids, [e.sessionId]))
+    }
     if (m.role !== 'off') {
       if (e.reason === 'clear' || e.reason === 'resume') {
         rebindTimer?.cancel()
@@ -560,8 +623,16 @@ export const register: Register = on => {
   on('tool.call', async ($, e, next) => {
     const tool = String(e.tool)
     if (START_TOOLS.has(tool)) {
-      // A subagent's call: it waits with wait_any itself; this session stays as it is.
-      if (e.agentId !== undefined) return next(e)
+      // A subagent's call: it waits with wait_any itself; this session stays as it is. It shares
+      // this session's id, so mark its tasks: the watcher then leaves their events to it.
+      if (e.agentId !== undefined) {
+        const ran = await next(e)
+        if (CARD_TOOLS.has(tool) && ran.deny === undefined && !ran.isError) {
+          const ids = taskIdsFromResult(ran.text ?? '')
+          if (ids.length) await snap($, ['subagent', String(e.agentId), ...ids])
+        }
+        return ran
+      }
       if (!(await activate($))) return next(e)
       const before = (await read($, board))?.tasks.map(t => t.id) ?? null
       const ran = await next(e)
@@ -604,8 +675,15 @@ export const register: Register = on => {
   // question that waits on them (once per question, not right after its own notice).
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
-    if (e.agentId !== undefined || (await read($, mode)).role !== 'owner') return r
+    // A subagent ended: its tasks that still run go back to this session's wakes.
+    if (e.agentId !== undefined) {
+      if ((await read($, mode)).role !== 'off') void snap($, ['subagent-done', String(e.agentId)])
+      return r
+    }
+    const m = await read($, mode)
+    if (!wakesHere(m)) return r
     if ((await read($, pending)).length) void flushWakes($)
+    if (m.role !== 'owner') return r
     const now = await $.clock.now()
     const due = (await read($, questions)).filter(q =>
       q.answer === null && !q.isClosed && q.stoppedAt == null && now - (q.notifiedAt ?? 0) >= NOTIFY_GAP_MS)
