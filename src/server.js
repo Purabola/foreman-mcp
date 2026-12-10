@@ -15,13 +15,15 @@ import { need } from "./ops.js";
 import * as R from "./rules.js";
 import * as RV from "./review.js";
 import * as O from "./owner.js";
-import { reviewingLabel, openQuestions, openQuestionsText, waitingLine, eventsText } from "./events.js";
+import { reviewingLabel, openQuestions, openQuestionsText, waitingLine, eventsText, mayTake,
+  claimEvents, releaseClaims, dropClaims, recoverStaleClaims } from "./events.js";
 
 const role = process.argv[2] || "planner";
 const server = new McpServer({ name: `foreman-${role}`, version: "0.1.0" });
 const ok = (text) => ({ content: [{ type: "text", text }] });
 const fail = (text) => ({ content: [{ type: "text", text }], isError: true });
-const wrap = (fn) => async (a) => { try { return await fn(a); } catch (e) { return fail(String(e.message || e)); } };
+// `extra` is the SDK's request context; extra.signal aborts when the client cancels.
+const wrap = (fn) => async (a, extra) => { try { return await fn(a, extra); } catch (e) { return fail(String(e.message || e)); } };
 
 // Start the MCP server only when this file is the program being run (by path or
 // through the bin symlink). A test imports the helpers below without starting it.
@@ -58,8 +60,40 @@ export function placeholderWarning(label, spec) {
   return `Warning: ${label} contains ${m[0]}, which looks like an unexpanded placeholder. If it was meant literally, ignore this; otherwise send the fix with reply(task_id, ...).`;
 }
 
+// delegate_batch's checks on the keys, before any task is created: keys are
+// unique, no key is an existing task id (an `after` entry would be ambiguous),
+// and `after` has no cycle among the batch's keys. Returns { tasks } in an
+// order where every task comes after the batch tasks it waits on, or { error }.
+export function batchOrder(tasks, exists = (id) => Boolean(C.meta(id))) {
+  const seen = new Set(); const dup = new Set();
+  for (const t of tasks) (seen.has(t.key) ? dup : seen).add(t.key);
+  if (dup.size) return { error: `Duplicate key${dup.size > 1 ? "s" : ""}: ${[...dup].join(", ")}. Give every task its own key.` };
+  const taken = tasks.map((t) => t.key).filter(exists);
+  if (taken.length) return { error: `Key${taken.length > 1 ? "s" : ""} ${taken.join(", ")} already name${taken.length > 1 ? "" : "s"} an existing task. Pick other keys.` };
+  const byKey = new Map(tasks.map((t) => [t.key, t]));
+  const deps = (t) => [...new Set((t.after || []).filter((a) => byKey.has(a)))];
+  const out = []; const done = new Set();
+  const left = [...tasks];
+  while (left.length) {
+    // The first task (in the order given) whose batch dependencies are placed.
+    const i = left.findIndex((t) => deps(t).every((a) => done.has(a)));
+    if (i < 0) {
+      // Every task left waits on another one left: walk the waits until a key repeats.
+      const walk = []; let k = left[0].key;
+      while (!walk.includes(k)) { walk.push(k); k = deps(byKey.get(k)).find((a) => !done.has(a)); }
+      const cycle = [...walk.slice(walk.indexOf(k)), k];
+      return { error: `Dependency cycle in batch: ${cycle.join(" → ")}.` };
+    }
+    const [t] = left.splice(i, 1);
+    out.push(t); done.add(t.key);
+  }
+  return { tasks: out };
+}
+
 // ───────────────────────── planner face (Claude Code) ─────────────────────────
 function planner() {
+  // Inbox claims left by a reader that died go back to the inbox.
+  try { recoverStaleClaims(); } catch {}
   const root = (p) => C.repoRoot(p || process.cwd());
   const warnText = (warnings) => {
     const lines = warnings.filter(Boolean);
@@ -124,20 +158,49 @@ function planner() {
     return ids.map((id) => { const m = C.meta(id);
       return `${id}  ${m.state === "running" ? "started" : "queued — " + (m.waiting || "")}  ${m.title}`; }).join("\n");
   }
+  // While this session's foreman plugin watches the project, it wakes Opus with
+  // events: telling Opus to call wait_any would make it race the plugin.
+  const pluginWakes = (proj) => {
+    try {
+      const o = O.readOwner(proj);
+      return Boolean(o && C.plannerSession() && o.session === C.plannerSession() && O.ownerFresh(proj));
+    } catch { return false; }
+  };
+  const nextStep = (proj, text = "Call wait_any.") => (pluginWakes(proj) ? "The foreman plugin will wake you; end your turn." : text);
+  // A dependency that does not exist or will never be merged would leave the
+  // task queued forever. "" when it is fine.
+  const deadDependency = (id) => {
+    const m = C.meta(id);
+    if (!m) return `unknown dependency "${id}"`;
+    if (["discarded", "failed"].includes(m.state)) return `dependency "${id}" is ${m.state} and will never be merged`;
+    return "";
+  };
+  // The git range that holds a task's changes: { range, merged } or { note }
+  // when there is none. A merged task's branch is deleted, but its merge
+  // commit (a --no-ff merge or one squash commit) holds the same diff.
+  const diffRange = (m) => {
+    if (m.mode === "scout") return { note: "Scout tasks have no diff." };
+    if (m.state === "merged" && m.mergeCommit) return { range: `${m.mergeCommit}^1..${m.mergeCommit}`, merged: true };
+    if (m.state === "merged") return { note: "Merged, but no merge commit was recorded, so there is no diff to show." };
+    if (!m.branch || !m.base) return { note: "Not started yet: no branch, so no diff." };
+    return { range: `${m.base}..${m.branch}`, merged: false };
+  };
 
   server.tool("delegate",
-    "Hand one task to a builder. mode=build runs in its own git worktree + branch; mode=scout is read-only in the main checkout (use it to have code read and summarised instead of reading it yourself). Starts at once, or queues if its files are taken by a running builder or depends_on tasks are not merged yet. Then call wait_any.",
+    "Hand one task to a builder. mode=build runs in its own git worktree + branch; mode=scout is read-only in the main checkout (use it to have code read and summarised instead of reading it yourself). Starts at once, or queues if its files are taken by a running builder or depends_on tasks are not merged yet. Then wait for events (wait_any, unless the foreman plugin wakes you).",
     { ...taskShape,
       depends_on: z.array(z.string()).default([]).describe("Task ids that must be merged (build) or done (scout) first. A wiring/ui/visual_review task may depend on interface or other tasks; on logic, render or ui tasks only with needs_merged: true"),
       project: z.string().optional().describe("Repo path; defaults to the current project") },
     wrap(async ({ depends_on, project, ...t }) => {
       const proj = root(project);
+      const dead = depends_on.map(deadDependency).filter(Boolean);
+      if (dead.length) return fail(`Not created. ${dead.map((d) => d[0].toUpperCase() + d.slice(1)).join("; ")}.`);
       const refused = C.wiringGuard(t, depends_on.map(C.meta));
       if (refused) return fail(`Not created. ${refused}`);
       const warns = warnText([placeholderWarning(`task "${t.title}" spec`, t.spec)]);
       const id = queueOne(t, proj, depends_on);
       const dirty = C.git(proj, "status", "--porcelain") ? "\nNote: the project checkout has uncommitted changes; builders work from its last commit and do not see them." : "";
-      return ok(startedReport([id]) + dirty + "\nCall wait_any to get questions and results." + warns);
+      return ok(startedReport([id]) + dirty + "\n" + nextStep(proj, "Call wait_any to get questions and results.") + warns);
     }));
 
   server.tool("delegate_batch",
@@ -152,24 +215,27 @@ function planner() {
         ...tasks.map((t) => placeholderWarning(`task ${t.key} spec`, t.spec)),
       ]);
       if (common_spec) tasks = tasks.map((t) => ({ ...t, spec: `${common_spec.trim()}\n\n--- THIS TASK ---\n${t.spec}` }));
+      // Every check runs on the whole batch before anything is created, so a
+      // refused batch leaves no half-created tasks behind.
+      const order = batchOrder(tasks);
+      if (order.error) return fail(`Batch refused; no task was created. ${order.error}`);
       const keys = new Set(tasks.map((t) => t.key));
-      for (const t of tasks) for (const a of t.after) if (!keys.has(a) && !C.meta(a)) return fail(`Task ${t.key}: unknown dependency "${a}"`);
-      // The wiring guard runs on the whole batch before anything is created, so
-      // the planner can fix every offender and resend the batch once.
+      for (const t of tasks) for (const a of t.after) {
+        if (keys.has(a)) continue;
+        const dead = deadDependency(a);
+        if (dead) return fail(`Batch refused; no task was created. Task ${t.key}: ${dead}`);
+      }
+      // The wiring guard too, so the planner can fix every offender and resend the batch once.
       const byKey = new Map(tasks.map((t) => [t.key, t]));
       const refused = tasks.map((t) => C.wiringGuard(t, t.after.map((a) => byKey.get(a) || C.meta(a)))).filter(Boolean);
       if (refused.length) return fail(`Batch refused; no task was created. Fix ${refused.length === 1 ? "this task" : `these ${refused.length} tasks`} and send the whole batch again:\n${refused.map((r) => `- ${r}`).join("\n")}`);
-      // create in dependency order so ids exist before dependants
-      const pending = [...tasks]; let guard = 0;
-      while (pending.length && guard++ < 1000) {
-        const i = pending.findIndex((t) => t.after.every((a) => keyToId[a] || C.meta(a)));
-        if (i < 0) return fail("Dependency cycle in batch.");
-        const { key, after, ...t } = pending.splice(i, 1)[0];
+      // Create in dependency order so ids exist before dependants.
+      for (const { key, after, ...t } of order.tasks) {
         const id = queueOne(t, proj, after.map((a) => keyToId[a] || a));
         keyToId[key] = id; ids.push(id);
       }
       const dirty = C.git(proj, "status", "--porcelain") ? "\nNote: the project checkout has uncommitted changes; builders do not see them." : "";
-      return ok(`key → task\n${Object.entries(keyToId).map(([k, v]) => `${k} → ${v}`).join("\n")}\n\n${startedReport(ids)}${dirty}\nCall wait_any.${warns}`);
+      return ok(`key → task\n${Object.entries(keyToId).map(([k, v]) => `${k} → ${v}`).join("\n")}\n\n${startedReport(ids)}${dirty}\n${nextStep(proj)}${warns}`);
     }));
 
   server.tool("plan",
@@ -202,7 +268,7 @@ function planner() {
     { id: z.string(), status: z.enum(["todo", "doing", "done", "blocked", "dropped"]), note: z.string().optional(), project: z.string().optional() },
     wrap(async ({ id, status, note, project }) => {
       const proj = root(project); const plan = C.readPlan(proj);
-      if (!plan) return fail("No plan yet. Call plan first.");
+      if (!plan || !Array.isArray(plan.steps)) return fail("No plan yet. Call plan first.");
       const st = plan.steps.find((s) => s.id === id); if (!st) return fail(`No step ${id}.`);
       st.status = status; if (note !== undefined) st.note = note;
       C.writePlan(proj, plan); C.log("OPUS", "PLAN", "plan_step", `${id} → ${status}${note ? `: ${note}` : ""}`, { project: proj });
@@ -215,37 +281,58 @@ function planner() {
       C.sweepExits(); const proj = root(project); const plan = C.readPlan(proj);
       const all = C.allTasks().filter((t) => project ? real(t.project) === real(proj) : mine(t.id));
       const ts = all.filter((t) => !["merged", "discarded"].includes(t.state));
-      const sum = { cost: 0, tokens: {} };
+      const sum = { cost: 0, api: 0 };
       for (const t of all) {
         const own = C.events(t.id);
         const crit = RV.criticEvents(t); // visual-review critic runs count to their task
         const ev = { cost: own.cost + crit.cost, tokens: Object.fromEntries(Object.entries(own.tokens).map(([k, n]) => [k, n + (crit.tokens[k] || 0)])) };
         sum.cost += ev.cost;
-        // Only $0 runs (Go plan) count towards the API-equivalent figure.
-        if (!(ev.cost > 0)) for (const [k, n] of Object.entries(ev.tokens)) sum.tokens[k] = (sum.tokens[k] || 0) + n;
+        // Only $0 runs count towards the API-price estimate, priced for the task's route.
+        if (!(ev.cost > 0) && Object.values(ev.tokens).some((n) => n > 0)) sum.api += C.apiCost(ev.tokens, t.route);
       }
       const planTxt = plan ? `PLAN: ${plan.goal}\n${plan.steps.map((s) => `  [${s.status}] ${s.id}: ${s.title}${s.note ? ` — ${s.note}` : ""}`).join("\n")}` : "PLAN: (none — call plan)";
       const taskTxt = ts.map((t) => `  ${t.id} ${t.state.padEnd(8)}${t.kind && t.kind !== "other" ? ` [${t.kind}]` : ""} ${t.title}${t.state === "queued" ? ` — ${t.waiting}` : t.state === "reviewing" ? ` — ${reviewingLabel(t)}` : ` — ${t.progress || ""}`}`).join("\n") || "  (none)";
-      const apiNote = Object.values(sum.tokens).some((n) => n > 0) ? ` (+ Go plan runs ≈$${C.apiCost(sum.tokens).toFixed(4)} at API prices)` : "";
+      const apiNote = sum.api > 0 ? ` (+ API-price estimate for $0 runs ≈$${sum.api.toFixed(4)})` : "";
       return ok(`${planTxt}\n\n${R.rulesSummary(proj)}\n\nTASKS:\n${taskTxt}\n\nBuilder cost for this project: $${sum.cost.toFixed(4)}${apiNote}`);
     }));
 
   server.tool("wait_any",
     "Block until a builder needs you: a question, a finished task, a stopped builder, or a STALLED builder (no new step for 5 min). Returns all waiting events. Keep timeout_s at 120-180: interactive clients move longer calls to the background. On timeout it returns each builder's progress; call it again.",
     { timeout_s: z.number().default(150) },
-    wrap(async ({ timeout_s }) => {
+    wrap(async ({ timeout_s }, extra) => {
       const end = Date.now() + timeout_s * 1000;
+      // A cancelled call must stop here: a loop left running would take events
+      // and send them to a request nobody reads any more.
+      const cancelled = () => Boolean(extra?.signal?.aborted);
+      const takes = (e, file) => mayTake(e, C.meta(e.task), C.plannerSession(),
+        { isOwner: mine(e.task), root: plannerRoot(), anyPlanner: true, file });
       while (true) {
+        if (cancelled()) return ok("Cancelled.");
         C.sweepExits();
-        const files = fs.readdirSync(C.INBOX).filter((f) => f.endsWith(".json")).sort()
-          .filter((f) => { const e = C.readJSON(path.join(C.INBOX, f), null); return !e || (mine(e.task) && C.eventSessionMatch(C.meta(e.task), C.plannerSession()) !== false); });
-        const running = C.allTasks().filter((t) => ["running", "queued", "reviewing"].includes(t.state) && mine(t.id));
+        const files = fs.readdirSync(C.INBOX).filter((f) => f.endsWith(".json")).sort().map((f) => path.join(C.INBOX, f))
+          .filter((file) => { const e = C.readJSON(file, null); return !e || takes(e, file); });
+        const active = C.allTasks().filter((t) => ["running", "queued", "reviewing"].includes(t.state) && mine(t.id));
+        // A queued task whose dependency failed or was discarded will not start by itself.
+        const blocked = active.filter((t) => t.state === "queued" && t.depBlocked === true);
+        const running = active.filter((t) => !blocked.includes(t));
         const open = openQuestions(running.filter((t) => t.state === "running"));
         if (files.length) {
-          const evs = files.map((f) => { const e = C.readJSON(path.join(C.INBOX, f), null); fs.rmSync(path.join(C.INBOX, f), { force: true }); return e; }).filter(Boolean);
-          return ok(eventsText(evs, open));
+          // Claim the files first: the plugin's watcher, or another call, may read them too.
+          const claims = claimEvents(files);
+          const evs = claims.map((c) => c.e).filter(Boolean);
+          if (evs.length) {
+            let text;
+            try { text = eventsText(evs, open); } catch (e) { releaseClaims(claims); throw e; }
+            if (cancelled()) { releaseClaims(claims); return ok("Cancelled."); }
+            dropClaims(claims);
+            return ok(text);
+          }
+          dropClaims(claims); // only unreadable files: clear them, as before
         }
-        if (!running.length) return ok("No builders running and no events.");
+        if (!running.length) {
+          if (!blocked.length) return ok("No builders running and no events.");
+          return ok(`No builders running and no events. Blocked, and will not start until you act: ${blocked.map((t) => `${t.id} (${t.title}, ${t.waiting || "a dependency failed or was discarded"})`).join("; ")}.`);
+        }
         if (Date.now() > end) {
           const text = waitingLine(running, open);
           const block = openQuestionsText([], open);
@@ -303,22 +390,32 @@ function planner() {
       const ev = C.events(task_id);
       let out = `${otherLabel(task_id)}${m.id} ${m.title} [${m.state}] cost ${cost(m, ev)}\nSummary: ${done.summary || ev.lastText.slice(0, 1500) || "-"}\nRisks: ${done.risks || "-"}\n`;
       if (m.mode === "scout") return ok(out + `\nFull answer:\n${C.clip(done.summary || ev.lastText, 8000)}`);
-      C.commitWorktree(task_id);
+      const range = diffRange(m);
+      if (range.note) return ok(out + `\n${range.note}`);
+      if (!range.merged && m.cwd) { // no cwd: git would run in this process's folder
+        try { C.commitWorktree(task_id); }
+        catch (e) { out += `foreman could not commit the worktree: ${String(e.message || e).slice(0, 500)}\n`; }
+      }
       // The builder's summary was written before foreman committed its work
       // (on exit or just now), so it may call the changes uncommitted.
       const commits = C.foremanCommits(m);
       if (commits.length) out += `foreman committed the worktree as ${commits.join(", ")} (after the builder's summary, which may call these changes uncommitted)\n`;
-      out += `Worktree: ${m.cwd}  (branch ${m.branch})\n`;
-      if (done.artifacts?.length) out += `Artifacts (open these to check visual output):\n${done.artifacts.map((a) => `  ${path.resolve(m.cwd, a)}${fs.existsSync(path.resolve(m.cwd, a)) ? "" : "  (missing)"}`).join("\n")}\n`;
+      out += range.merged ? `Merged as ${String(m.mergeCommit).slice(0, 7)}; its worktree and branch are gone.\n` : `Worktree: ${m.cwd}  (branch ${m.branch})\n`;
+      if (done.artifacts?.length) {
+        const where = (a) => (m.cwd ? path.resolve(m.cwd, String(a)) : String(a));
+        out += `Artifacts (open these to check visual output):\n${done.artifacts.map((a) => `  ${where(a)}${fs.existsSync(where(a)) ? "" : "  (missing)"}`).join("\n")}\n`;
+      }
       const review = RV.reviewText(m);
       if (review) {
         const crit = RV.criticEvents(m);
         out += `${review}${m.review?.critics?.length ? `\nCritic runs: ${m.review.critics.length}, cost ${C.costText(crit, m.route)}` : ""}\n`;
       }
-      out += `\nDiff stat:\n${C.git(m.project, "diff", "--stat", `${m.base}..${m.branch}`) || "(no changes)"}\n`;
-      const extra = C.unlistedFiles(m);
+      out += `\nDiff stat:\n${C.git(m.project, "diff", "--stat", range.range) || "(no changes)"}\n`;
+      const extra = range.merged ? [] : C.unlistedFiles(m);
       if (extra.length && m.files?.length) out += `Touched files outside its list: ${extra.join(", ")}\n`;
-      if (m.test_cmd) {
+      if (m.test_cmd && range.merged) {
+        out += `\nTest \`${m.test_cmd}\`: not run, the task is merged and its worktree is gone. Run it in ${m.project} if you need it.`;
+      } else if (m.test_cmd) {
         let t; try { t = "PASS\n" + execSync(m.test_cmd, { cwd: m.cwd, encoding: "utf8", stdio: "pipe", timeout: 300000 }); }
         catch (e) { t = `FAIL (exit ${e.status})\n${e.stdout || ""}${e.stderr || ""}`; }
         out += `\nTest \`${m.test_cmd}\`: ${C.clip(t, 2500)}`;
@@ -329,14 +426,27 @@ function planner() {
   server.tool("diff", "Show the task's diff (whole or one file). Prefer one file at a time to save tokens.",
     { task_id: z.string(), path: z.string().optional() },
     wrap(async ({ task_id, path: p }) => {
-      const m = need(task_id); C.commitWorktree(task_id);
-      const args = ["diff", `${m.base}..${m.branch}`]; if (p) args.push("--", p);
-      return ok(otherLabel(task_id) + C.clip(C.git(m.project, ...args) || "(no changes)", 12000));
+      const m = need(task_id);
+      const range = diffRange(m);
+      if (range.note) return ok(otherLabel(task_id) + range.note);
+      let note = "";
+      if (!range.merged && m.cwd) { // no cwd: git would run in this process's folder
+        try { C.commitWorktree(task_id); }
+        catch (e) { note = `foreman could not commit the worktree, so uncommitted changes are not shown: ${String(e.message || e).slice(0, 500)}\n`; }
+      }
+      const args = ["diff", range.range]; if (p) args.push("--", p);
+      return ok(otherLabel(task_id) + note + C.clip(C.git(m.project, ...args) || "(no changes)", 12000));
     }));
 
   server.tool("reply", "Send a follow-up instruction to a builder in its same session (review fixes, next step). If the builder is still running (for example it just sent DONE and is closing), the message is queued and delivered the moment its run ends. Restarts a stopped builder.",
     { task_id: z.string(), message: z.string() },
-    wrap(async ({ task_id, message }) => { ownOnly(task_id); return ok(await ops.reply({ task: task_id, text: message, by: "OPUS" })); }));
+    wrap(async ({ task_id, message }) => {
+      ownOnly(task_id);
+      const text = await ops.reply({ task: task_id, text: message, by: "OPUS" });
+      // ops ends a restart with "Call wait_any."; the plugin may wake Opus instead.
+      if (!/Call wait_any\.$/.test(text)) return ok(text);
+      return ok(text.replace(/Call wait_any\.$/, nextStep(C.meta(task_id)?.project || root())));
+    }));
 
   server.tool("note", "Tell a RUNNING builder something now, without stopping it (a bug you found in its scope, a changed requirement). It reaches the builder before its next model call. For a stopped or finished builder use reply().",
     { task_id: z.string(), text: z.string() },
@@ -365,7 +475,7 @@ function planner() {
       C.advancePlan(m.project, m.plan_step, "start");
       const shots = RV.needsShots(m) ? `\n\nVisual task: before done, retake the screenshots (${m.review_states.map((st) => `${RV.SHOTS_DIR}/${RV.slugify(st)}.png`).join(", ")}) and pass them as \`artifacts\`${RV.isVisual(m) ? "; a reviewer checks them again" : ""}.` : "";
       C.runBuilder(task_id, `FOREMAN TASK ${task_id} — round ${round}. Your earlier work is merged. You are now in a fresh worktree at ${cwd}, on the latest code.\n\n${message}${shots}\n\nCall \`done\` when finished.`);
-      return ok(`Reopened ${task_id} as round ${round} in ${cwd}. Call wait_any.`);
+      return ok(`Reopened ${task_id} as round ${round} in ${cwd}. ${nextStep(m.project)}`);
     }));
 
   server.tool("merge", "Merge one or more reviewed tasks into the branch checked out at their project path (the folder you delegated from; a linked git worktree is its own project), in the order given, removing their worktrees. With test_cmd, runs it after each merge and stops at the first failure. Starts any queued tasks that were waiting on these.",
@@ -390,15 +500,31 @@ function builder() {
   const withNotes = (task_id, text) => { const n = C.takeNotes(task_id, ["note"]); return ok(n ? `${text}\n\n${n}` : text); };
 
   async function waitAnswer(task_id, qid) {
+    need(task_id);
     const f = path.join(C.taskDir(task_id), "answers", `${qid}.json`);
-    const q = C.readJSON(path.join(C.taskDir(task_id), "questions", `${qid}.json`));
-    const end = Date.now() + ASK_WAIT_MS;
-    while (Date.now() < end) {
+    const q = /^[\w-]+$/.test(qid) ? C.readJSON(path.join(C.taskDir(task_id), "questions", `${qid}.json`)) : null;
+    if (!q || typeof q !== "object") return fail(`No question ${qid} on task ${task_id}. Ask it with ask_architect first.`);
+    // Wait at most one call's worth, and never past the 20-minute give-up.
+    const asked = Date.parse(q.t);
+    const giveUpAt = (Number.isFinite(asked) ? asked : Date.now()) + ASK_GIVE_UP_MS;
+    const end = Math.min(Date.now() + ASK_WAIT_MS, giveUpAt);
+    for (let first = true; first || Date.now() < end; first = false) {
       const a = C.readJSON(f);
       if (a) return withNotes(task_id, `ARCHITECT ANSWER: ${a.text}`);
+      if (Date.now() >= end) break;
       await C.sleep(1000);
     }
-    if (Date.now() - Date.parse(q.t) > ASK_GIVE_UP_MS) {
+    if (Date.now() >= giveUpAt) {
+      // Close the question with an auto answer, so the planner's lists and the
+      // plugin's card stop showing it. A real answer that arrived first wins.
+      try {
+        fs.mkdirSync(path.dirname(f), { recursive: true });
+        fs.writeFileSync(f, JSON.stringify({ text: "no answer in 20 min: default used", by: "FOREMAN", auto: true, t: C.now() }), { flag: "wx" });
+      } catch (e) {
+        if (e.code !== "EEXIST") throw e;
+        const a = C.readJSON(f);
+        if (a && !a.auto) return withNotes(task_id, `ARCHITECT ANSWER: ${a.text}`);
+      }
       const m = C.meta(task_id); C.setMeta(task_id, { defaults: [...(m.defaults || []), `${q.question} → ${q.my_default}`] });
       ops.clearWaiting(task_id, "no answer in 20 min: using its default");
       C.log(task_id, "OPUS", "default", `No answer in 20 min, using default: ${q.my_default}`, { qid });

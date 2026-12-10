@@ -165,3 +165,70 @@ test("events follow the task's planner session, not the project claim", async ()
     assert.deepEqual(inbox(), ["s2.json"]);
   } finally { w.child.stdin.end(); await w.exited; }
 });
+
+const writeMeta = (id, fields, files = {}) => {
+  const dir = path.join(home, "tasks", id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify({ id, title: `task ${id}`, mode: "build", project: a, created: "2026-12-09T10:00:00.000Z", ...fields }));
+  for (const [f, v] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.writeFileSync(path.join(dir, f), typeof v === "string" ? v : JSON.stringify(v));
+  }
+};
+const clearInbox = () => { for (const f of inbox()) fs.rmSync(path.join(home, "inbox", f)); };
+
+test("the open questions with an events line are only those of tasks this session takes", async () => {
+  clearInbox();
+  const now = new Date().toISOString();
+  writeMeta("tq_mine", { state: "running", plannerSession: "ses_me", runStarted: now, exitReported: false }, {
+    "questions/qm.json": { question: "Mine to answer?", options: [], my_default: "y", t: now } });
+  writeMeta("tq_other", { state: "running", plannerSession: "ses_other", runStarted: now, exitReported: false }, {
+    "questions/qo.json": { question: "Not yours?", options: [], my_default: "n", t: now } });
+  setOwner(a, "ses_me");
+  event("q1", "tmine");
+  const w = watch(["--consume"]);
+  try {
+    const ev = await w.waitFor((l) => l.type === "events");
+    assert.match(ev.text, /Mine to answer\?/);
+    assert.doesNotMatch(ev.text, /Not yours\?/);
+  } finally {
+    w.child.stdin.end(); await w.exited;
+    for (const id of ["tq_mine", "tq_other"]) fs.rmSync(path.join(home, "tasks", id), { recursive: true, force: true });
+  }
+});
+
+test("a watcher without --consume leaves builder exits for the consuming one", async () => {
+  clearInbox();
+  writeMeta("texit", { state: "running", exitReported: false, cwd: a }, { exit: "0" });
+  const w = watch();
+  try {
+    await w.waitFor((l) => l.type === "board");
+    await sleep(600);
+    const m = JSON.parse(fs.readFileSync(path.join(home, "tasks", "texit", "meta.json"), "utf8"));
+    assert.equal(m.state, "running", "not settled by a peer watcher");
+    assert.deepEqual(inbox(), []);
+  } finally {
+    w.child.stdin.end(); await w.exited;
+    fs.rmSync(path.join(home, "tasks", "texit"), { recursive: true, force: true });
+  }
+});
+
+test("the same error is printed again after a tick without errors", async () => {
+  const tasks = path.join(home, "tasks");
+  const w = watch();
+  try {
+    await w.waitFor((l) => l.type === "board");
+    const errors = () => w.lines.filter((l) => l.type === "error" && /board failed/.test(l.message)).length;
+    fs.chmodSync(tasks, 0o000);
+    await sleep(500);
+    assert.equal(errors(), 1, "printed once while it lasts");
+    fs.chmodSync(tasks, 0o755);
+    await sleep(400);
+    fs.chmodSync(tasks, 0o000);
+    await sleep(500);
+    assert.equal(errors(), 2, "printed again when it comes back");
+  } finally {
+    fs.chmodSync(tasks, 0o755);
+    w.child.stdin.end(); await w.exited;
+  }
+});

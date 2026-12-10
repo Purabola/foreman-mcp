@@ -112,6 +112,19 @@ test("stalled, cost, lastStep, minutes and mergeCommit", () => {
   assert.equal(byId.tr.kind, "other");
 });
 
+test("a card shows the reported cost when the runs reported one, else the API estimate for its route", () => {
+  const paid = path.join(base, "paid");
+  fs.mkdirSync(paid);
+  const reported = step({ type: "step_finish", timestamp: Date.parse("2026-12-09T10:02:00Z"), part: { cost: 0.05, tokens } });
+  task("tpaid", { state: "done", project: paid, route: "deepseek" }, { "events.jsonl": reported });
+  task("tfree", { state: "done", project: paid, route: "go" }, {
+    "events.jsonl": step({ type: "step_finish", timestamp: Date.parse("2026-12-09T10:02:00Z"), part: { cost: 0, tokens } }) });
+  const cards = Object.fromEntries(buildBoard(paid).tasks.map((t) => [t.id, t]));
+  assert.equal(cards.tpaid.cost, 0.05, "the reported dollars, not a DeepSeek estimate");
+  const free = { input: 100_000, output: 20_000, reasoning: 10_000, cacheRead: 1_000_000 };
+  assert.equal(cards.tfree.cost, Math.round(C.apiCost(free, "go") * 1e6) / 1e6);
+});
+
 test("totals count each ui state and sum the cost", () => {
   assert.deepEqual({ ...board.totals, cost: undefined }, { asking: 1, building: 2, review: 2, merged: 1, queued: 1, failed: 3, cost: undefined });
   assert.equal(board.totals.cost, byId.tq.cost);
@@ -140,5 +153,37 @@ test("wait_any text is unchanged after the move to events.js", () => {
     'DONE tdone (task tdone)\nSummary: added it\nRisks: -\nDefaults taken without your answer: none\n→ call result("tdone") to review.',
     "STALLED tstall (task tstall): No new step for 6 min.",
     "USER ACTION on tr (task tr): USER answered q2: y",
-  ].join("\n\n---\n\n") + '\n\nOPEN QUESTIONS (not answered yet):\n\nQUESTION from tq (task tq) — question_id q1\nDark or light first?\nOptions: dark | light\nBuilder\'s default: dark\n→ answer(task_id="tq", question_id="q1", text=...)');
+  ].join("\n\n---\n\n") + '\n\nWAITING FOR THE USER (do not answer):\n\nQUESTION from tq (task tq) — question_id q1\nDark or light first?\nOptions: Dark | Light');
+});
+
+test("a question passed to the user has no answer() call; Opus's own questions keep theirs", () => {
+  const open = [
+    { kind: "question", task: "tq", qid: "q1", question: "Dark or light first?", options: ["dark", "light"], my_default: "dark", forUser: true, choices: ["Dark", "Light"] },
+    { kind: "question", task: "tr", qid: "q7", question: "Which port?", options: ["80", "8080"], my_default: "8080", forUser: false },
+  ];
+  const text = E.openQuestionsText([], open);
+  const [mine, user] = text.split("WAITING FOR THE USER (do not answer):");
+  assert.match(mine, /^OPEN QUESTIONS \(not answered yet\):[\s\S]*answer\(task_id="tr", question_id="q7"/);
+  assert.doesNotMatch(mine, /q1/);
+  assert.match(user, /question_id q1\nDark or light first\?/);
+  assert.doesNotMatch(user, /answer\(/);
+  assert.match(E.waitingLine([{ id: "tq", title: "task tq", state: "running" }], [open[0]]), /waiting for the user's answer to q1/);
+});
+
+test("openQuestions keeps forUser, skips questions from an earlier run and auto-answered ones", () => {
+  task("tlater", { state: "running", runStarted: "2026-12-09T11:00:00.000Z" }, {
+    "questions/qold.json": { question: "from the last run", options: [], my_default: "a", t: "2026-12-09T10:30:00.000Z" },
+    "questions/qnew.json": { question: "this run", options: [], my_default: "b", t: "2026-12-09T11:05:00.000Z", forUser: true },
+    "questions/qauto.json": { question: "gave up", options: [], my_default: "c", t: "2026-12-09T11:01:00.000Z" },
+    "answers/qauto.json": { text: "no answer in 20 min: default used", by: "FOREMAN", auto: true, t: "2026-12-09T11:21:00.000Z" },
+  });
+  const open = E.openQuestions([C.meta("tlater")]);
+  assert.deepEqual(open.map((q) => [q.qid, q.forUser]), [["qnew", true]]);
+});
+
+test("fmtEvent survives an event with no kind and a done task with no worktree path", () => {
+  task("tnocwd", { state: "done" });
+  assert.match(E.fmtEvent({ task: "tnocwd", text: "hello" }), /^EVENT tnocwd \(task tnocwd\): hello$/);
+  const done = E.fmtEvent({ kind: "done", task: "tnocwd", summary: "s", artifacts: ["shots/a.png"] });
+  assert.match(done, /Artifacts: shots\/a\.png/);
 });

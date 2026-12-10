@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Event and board stream for the Claude Code plugin. Prints NDJSON to stdout.
 //   node src/watch.js --project <dir> --session <sessionId> [--consume]
-// Every 1.5 s: settle builder exits (C.sweepExits), print the board when it
-// changed, and with --consume take the inbox events that belong to this session
-// (tasks whose plannerSession is ours; older tasks without one: this project's,
-// while we own it) and print them as one line, as wait_any would.
+// Every 1.5 s: print the board when it changed, and with --consume settle
+// builder exits (C.sweepExits) and take the inbox events that belong to this
+// session (tasks whose plannerSession is ours; older tasks without one: this
+// project's, while we own it; events another session left for over a minute,
+// see events.js mayTake) and print them as one line, as wait_any would.
 // Exits when stdin ends or on SIGTERM. See docs/plugin-design.md, "Interfaces".
 import fs from "node:fs";
 import path from "node:path";
@@ -12,7 +13,7 @@ import crypto from "node:crypto";
 import * as C from "./core.js";
 import * as O from "./owner.js";
 import { buildBoard } from "./board.js";
-import { eventsText, openQuestions } from "./events.js";
+import { eventsText, openQuestions, mayTake, claimEvents, releaseClaims, dropClaims, recoverStaleClaims } from "./events.js";
 
 const TICK_MS = Number(process.env.FOREMAN_WATCH_MS) > 0 ? Number(process.env.FOREMAN_WATCH_MS) : 1500;
 const HEARTBEAT_MS = 30_000;
@@ -29,8 +30,11 @@ function args(argv) {
 
 const print = (v) => { try { process.stdout.write(JSON.stringify(v) + "\n"); } catch {} };
 let lastError = "";
-// Print a failure the watcher survives, once until a different one happens.
+let errorCount = 0;
+// Print a failure the watcher survives, once until a different one happens
+// or a tick passes with no failure.
 function error(message) {
+  errorCount += 1;
   if (message === lastError) return;
   lastError = message;
   print({ type: "error", message });
@@ -71,31 +75,42 @@ function printBoard() {
   print(board);
 }
 
-// Take this project's inbox files, delete them, print one events line.
+// Take this project's inbox files, print one events line, then delete them.
 // A task that records its planner session: only that session takes its events,
-// owner or not. An older task without one: this project's, while we own it.
-function takes(taskId, isOwner) {
-  const m = C.meta(taskId);
-  const match = C.eventSessionMatch(m, opts.session);
-  if (match !== null) return match;
-  return isOwner && ours(taskId);
+// owner or not (or an orphaned event, see events.js mayTake). An older task
+// without one: this project's, while we own it.
+function takes(e, file, isOwner) {
+  return mayTake(e, C.meta(e.task), opts.session, { isOwner: isOwner && ours(e.task), root, file });
+}
+
+// The same rule for a task with no event at hand: which open questions we show.
+function takesTask(m, isOwner) {
+  return mayTake({ t: m.runStarted || m.created }, m, opts.session, { isOwner: isOwner && ours(m.id), root });
 }
 
 function consume(isOwner) {
   let files = [];
   try { files = fs.readdirSync(C.INBOX).filter((f) => f.endsWith(".json")).sort(); } catch { return; }
-  const evs = [];
+  const picked = [];
   for (const f of files) {
     const file = path.join(C.INBOX, f);
     const e = C.readJSON(file, null);
     // wait_any takes unreadable files too, so they do not sit in the inbox forever.
-    if (e && !takes(e.task, isOwner)) continue;
-    try { fs.rmSync(file, { force: true }); } catch { continue; }
-    if (e) evs.push(e);
+    if (e && !takes(e, file, isOwner)) continue;
+    picked.push(file);
   }
-  if (!evs.length) return;
-  const running = C.allTasks().filter((t) => t.state === "running" && t.project && real(t.project) === root);
-  print({ type: "events", text: eventsText(evs, openQuestions(running)), events: evs });
+  if (!picked.length) return;
+  // Claim first: a planner's wait_any may be reading the same files.
+  const claims = claimEvents(picked);
+  const evs = claims.map((c) => c.e).filter(Boolean);
+  if (!evs.length) { dropClaims(claims); return; }
+  let text;
+  try {
+    const running = C.allTasks().filter((t) => t.state === "running" && takesTask(t, isOwner));
+    text = eventsText(evs, openQuestions(running));
+  } catch (err) { releaseClaims(claims); throw err; }
+  print({ type: "events", text, events: evs });
+  dropClaims(claims);
 }
 
 let lastBeat = 0;
@@ -103,8 +118,12 @@ let busy = false;
 function tick() {
   if (busy) return;
   busy = true;
+  const before = errorCount;
   try {
-    try { C.sweepExits(); } catch (e) { error(`sweepExits failed: ${e.message || e}`); }
+    // Only the consuming watcher settles exits; a peer watcher just shows the board.
+    if (opts.consume) {
+      try { C.sweepExits(); } catch (e) { error(`sweepExits failed: ${e.message || e}`); }
+    }
     let mine = false;
     try { mine = owns(); } catch (e) { error(`owner check failed: ${e.message || e}`); }
     if (mine && Date.now() - lastBeat >= HEARTBEAT_MS) {
@@ -114,8 +133,15 @@ function tick() {
     if (opts.consume) {
       try { consume(mine); } catch (e) { error(`events failed: ${e.message || e}`); }
     }
-  } finally { busy = false; }
+  } finally {
+    busy = false;
+    // A tick with no error: the next failure is news again, even the same one.
+    if (errorCount === before) lastError = "";
+  }
 }
+
+// Claims left by a reader that died go back to the inbox.
+if (opts.consume) { try { recoverStaleClaims(); } catch {} }
 
 const timer = setInterval(tick, TICK_MS);
 tick();

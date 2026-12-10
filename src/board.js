@@ -62,12 +62,15 @@ function endedAt(m, ev) {
   try { return fs.statSync(path.join(C.taskDir(m.id), "meta.json")).mtime.toISOString(); } catch { return null; }
 }
 
-// Builder dollars at API prices (the web dashboard's apiCostUsd), critic runs included.
+// Builder dollars, critic runs included: the cost the runs reported, or for
+// $0 runs (a subscription route) the API-price estimate for the task's route.
 function costOf(m, ev) {
   const crit = RV.criticEvents(m);
+  const reported = (ev.cost || 0) + (crit.cost || 0);
+  if (reported > 0) return reported;
   const tokens = {};
-  for (const k of Object.keys(ev.tokens)) tokens[k] = (ev.tokens[k] || 0) + (crit.tokens[k] || 0);
-  return C.apiCost(tokens);
+  for (const k of new Set([...Object.keys(ev.tokens || {}), ...Object.keys(crit.tokens || {})])) tokens[k] = (ev.tokens?.[k] || 0) + (crit.tokens?.[k] || 0);
+  return C.apiCost(tokens, m.route);
 }
 
 const round6 = (n) => Math.round(n * 1e6) / 1e6;
