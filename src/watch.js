@@ -17,6 +17,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 import * as C from "./core.js";
 import * as O from "./owner.js";
 import { buildBoard } from "./board.js";
@@ -49,17 +50,26 @@ function error(message) {
 }
 
 const opts = args(process.argv.slice(2));
-if (!opts.project || !opts.session) {
+// Run as a script only when this file is the entry point, so a test can
+// import staleTaken below without starting the watcher.
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try { return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url); }
+}
+const isMain = isMainModule();
+if (isMain && (!opts.project || !opts.session)) {
   process.stderr.write("usage: node src/watch.js --project <dir> --session <sessionId> [--consume]\n");
   process.exit(2);
 }
 
-let project;
-try { project = C.repoRoot(path.resolve(opts.project)); }
-catch (e) { print({ type: "error", message: String(e.message || e) }); process.exit(1); }
-
 const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
-const root = real(project);
+let project;
+if (isMain) {
+  try { project = C.repoRoot(path.resolve(opts.project)); }
+  catch (e) { print({ type: "error", message: String(e.message || e) }); process.exit(1); }
+}
+const root = project ? real(project) : "";
 
 // Same rule as wait_any's mine(): an event of this project's task, or of a
 // task that is gone (nobody else will want it).
@@ -75,7 +85,7 @@ function owns() {
 }
 
 // Every id of this session: the current one first, then the ones it had before /clear.
-const ids = [opts.session, ...opts.aliases.filter((a) => a !== opts.session)];
+const ids = opts.session ? [opts.session, ...opts.aliases.filter((a) => a !== opts.session)] : [];
 
 let lastHash = "";
 function printBoard() {
@@ -180,15 +190,39 @@ function pruneTaken(at = Date.now()) {
   }
 }
 
+// A taken event is stale when the task has moved on past it: its meta is
+// gone, it was merged or discarded, a done was superseded by a new run (the
+// planner already replied), or its question already has an answer file (the
+// same check openQuestions makes). The visual-review DONE is a "done" event
+// carrying e.review, so the done rule covers it. Other events are kept.
+export function staleTaken(e) {
+  if (!e || typeof e !== "object" || !e.task) return true;
+  const m = C.meta(e.task);
+  if (!m) return true;
+  if (m.state === "merged" || m.state === "discarded") return true;
+  if (e.kind === "done" && ["running", "queued", "starting", "reviewing"].includes(m.state)) return true;
+  if (e.kind === "question" && /^[\w-]+$/.test(String(e.qid || ""))) {
+    try { if (fs.existsSync(path.join(C.taskDir(e.task), "answers", `${e.qid}.json`))) return true; } catch {}
+  }
+  return false;
+}
+
 // The replay line at start: this session's taken events younger than
-// TAKEN_MS, oldest first. No line when there are none.
+// TAKEN_MS, oldest first. Stale ones (see staleTaken) are dropped and their
+// files deleted, so a later restart does not reconsider them. No line when
+// there are none left.
 function replay(isOwner) {
   const at = Date.now();
   const mine = readTaken()
     .filter((t) => t.e && typeof t.e === "object" && ids.includes(t.e.takenBy) && Number.isFinite(t.at) && at - t.at <= TAKEN_MS)
     .sort((x, y) => x.at - y.at || x.name.localeCompare(y.name));
-  if (!mine.length) return;
-  const evs = mine.map((t) => t.e);
+  const fresh = [];
+  for (const t of mine) {
+    if (staleTaken(t.e)) { try { fs.rmSync(t.file, { force: true }); } catch {} continue; }
+    fresh.push(t);
+  }
+  if (!fresh.length) return;
+  const evs = fresh.map((t) => t.e);
   const running = C.allTasks().filter((t) => t.state === "running" && takesTask(t, isOwner));
   print({ type: "replay", text: eventsText(evs, openQuestions(running)), events: evs });
 }
@@ -221,24 +255,26 @@ function tick() {
   }
 }
 
-// Claims left by a reader that died go back to the inbox.
-if (opts.consume) { try { recoverStaleClaims(); } catch {} }
-// Events this session took before a restart, once, before anything else.
-if (opts.consume) {
-  try { pruneTaken(); } catch {}
-  let mine = false;
-  try { mine = owns(); } catch {}
-  try { replay(mine); } catch (e) { error(`replay failed: ${e.message || e}`); }
+if (isMain) {
+  // Claims left by a reader that died go back to the inbox.
+  if (opts.consume) { try { recoverStaleClaims(); } catch {} }
+  // Events this session took before a restart, once, before anything else.
+  if (opts.consume) {
+    try { pruneTaken(); } catch {}
+    let mine = false;
+    try { mine = owns(); } catch {}
+    try { replay(mine); } catch (e) { error(`replay failed: ${e.message || e}`); }
+  }
+
+  const timer = setInterval(tick, TICK_MS);
+  tick();
+
+  // Let pending output drain first: stdout on a macOS pipe is asynchronous.
+  const quit = () => { clearInterval(timer); process.stdout.write("", () => process.exit(0)); };
+  process.stdin.on("end", quit);
+  process.stdin.on("close", quit);
+  process.stdin.on("error", quit);
+  process.stdin.resume();
+  process.on("SIGTERM", quit);
+  process.on("SIGINT", quit);
 }
-
-const timer = setInterval(tick, TICK_MS);
-tick();
-
-// Let pending output drain first: stdout on a macOS pipe is asynchronous.
-const quit = () => { clearInterval(timer); process.stdout.write("", () => process.exit(0)); };
-process.stdin.on("end", quit);
-process.stdin.on("close", quit);
-process.stdin.on("error", quit);
-process.stdin.resume();
-process.on("SIGTERM", quit);
-process.on("SIGINT", quit);
