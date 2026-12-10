@@ -270,6 +270,8 @@ export function commandFor({ arm, mcpConfig, settings, appendSystemPrompt, maxTu
 export const BUILDER_ROUTE_MODELS = {
   go: "opencode-go/deepseek-v4.1-flash",
   deepseek: "deepseek/deepseek-flash",
+  // Meta's Muse Ember 1.1 on the Meta API (no peak hours).
+  ember: "meta/muse-ember-1.1",
 };
 
 export function writeRunConfig({ runDir, arm, otherRunDirs = [], skills = skillsFromEnv(), claudeHome = os.homedir(), builderRoute = null, hiddenDirs = [] }) {

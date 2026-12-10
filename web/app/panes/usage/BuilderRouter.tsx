@@ -15,17 +15,20 @@ export const MODE_LABELS: Record<RouterMode, string> = {
   auto: "Auto",
   go: "OpenCode Go",
   deepseek: "DeepSeek API",
+  ember: "Muse Ember",
 };
 
 export const ROUTE_LABELS: Record<BuilderRoute, string> = {
   go: "OpenCode Go",
   deepseek: "DeepSeek API",
+  ember: "Muse Ember (Meta API)",
 };
 
 const MODE_HINTS: Record<RouterMode, string> = {
   auto: "DeepSeek API off-peak, OpenCode Go in DeepSeek's peak hours",
   go: "always the OpenCode Go subscription",
   deepseek: "always your DeepSeek API key (peak hours cost twice the off-peak price)",
+  ember: "always Muse Ember 1.1 on your Meta API key (no peak hours)",
 };
 
 // DeepSeek's peak hours in UTC (api-docs.deepseek.com/quick_start/pricing),

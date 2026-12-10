@@ -63,11 +63,15 @@ export function ensureService() {
 // half, and OpenCode Go in DeepSeek's peak hours. The route is chosen when a
 // run starts (or restarts after a reply), so a run that crosses a boundary
 // keeps the route it started with. FOREMAN_MODEL, when set, overrides all of it.
+// "ember" runs Meta's Muse Ember 1.1 on the user's Meta API key instead (no
+// peak hours). Chosen as the default on 2026-12-10 after the builder bench and
+// a Ballast foreman run (bench/builders, docs in the benchmark notes).
 export const ROUTES = {
   go: "opencode-go/deepseek-v4.1-flash",
   deepseek: "deepseek/deepseek-flash",
+  ember: "meta/muse-ember-1.1",
 };
-export const ROUTER_MODES = ["auto", "go", "deepseek"];
+export const ROUTER_MODES = ["auto", "go", "deepseek", "ember"];
 // Reasoning effort for every builder run, as OpenCode's model#variant. Both
 // providers offer low/high/max (DeepSeek also none); without a variant each
 // provider used its own default, so the two routes could think differently.
@@ -131,13 +135,14 @@ export function nextPeakChange(at = Date.now()) {
 }
 
 export function routeFor(mode, at = Date.now()) {
-  if (mode === "go" || mode === "deepseek") return mode;
+  if (mode === "go" || mode === "deepseek" || mode === "ember") return mode;
   return isDeepseekPeak(at) ? "go" : "deepseek";
 }
 
 export function routeOfModel(model) {
   if (baseModel(model) === ROUTES.go) return "go";
   if (baseModel(model) === ROUTES.deepseek) return "deepseek";
+  if (baseModel(model) === ROUTES.ember) return "ember";
   return null;
 }
 

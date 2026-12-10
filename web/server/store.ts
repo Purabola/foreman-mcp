@@ -535,7 +535,7 @@ export function createStore(options: StoreOptions = {}): Store {
 
       const waiting = waitingReason(meta);
       if (waiting) builder.waitingReason = waiting;
-      if (meta.route === "go" || meta.route === "deepseek") builder.route = meta.route;
+      if (meta.route === "go" || meta.route === "deepseek" || meta.route === "ember") builder.route = meta.route;
       if (str(meta.plan_step)) builder.planStep = str(meta.plan_step);
       const session = str(meta.session);
       const worktree = str(meta.cwd) || undefined;

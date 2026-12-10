@@ -123,10 +123,10 @@ export interface Speed {
 // ── builder billing ──
 // go: the OpenCode Go subscription. deepseek: the user's DeepSeek API key.
 // Same model on both (DeepSeek V4.1 Flash 1017).
-export type BuilderRoute = "go" | "deepseek";
+export type BuilderRoute = "go" | "deepseek" | "ember";
 // auto: DeepSeek API off-peak, OpenCode Go in DeepSeek's peak hours.
-export type RouterMode = "auto" | "go" | "deepseek";
-export const ROUTER_MODES: RouterMode[] = ["auto", "go", "deepseek"];
+export type RouterMode = "auto" | "go" | "deepseek" | "ember";
+export const ROUTER_MODES: RouterMode[] = ["auto", "go", "deepseek", "ember"];
 
 // GET /api/router -> RouterState; POST /api/router { mode } -> RouterState
 export interface RouterState {

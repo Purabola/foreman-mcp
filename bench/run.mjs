@@ -6,7 +6,7 @@
 //   node bench/run.mjs <F|C> [--task shuttle|ballast] [--stretch] [--dry-run]
 //                      [--pilot] [--smoke <prompt>] [--cap-min 35]
 //                      [--root <dir>] [--ignore-headroom] [--claude-bin <path>]
-//                      [--allow-busy] [--builder-route auto|go|deepseek]
+//                      [--allow-busy] [--builder-route auto|go|deepseek|ember]
 //
 // --task picks the job (default shuttle): its start repo, spec prompt, cap and
 // hidden suite. Ballast has no stretch section.
@@ -90,8 +90,8 @@ function parseArgs(argv) {
     err.exitCode = 2;
     throw err;
   }
-  if (out.builderRoute !== null && !["auto", "go", "deepseek"].includes(out.builderRoute)) {
-    throw new Error("--builder-route must be auto, go or deepseek");
+  if (out.builderRoute !== null && !["auto", "go", "deepseek", "ember"].includes(out.builderRoute)) {
+    throw new Error("--builder-route must be auto, go, deepseek or ember");
   }
   if (out.smoke !== null) {
     out.smoke = out.smoke.trim();
