@@ -98,16 +98,27 @@ export interface Screen {
  * The on-screen list for the focused project `focused` (the route's). A route
  * that names a project not on screen (a link, the back button) puts it in the
  * place of the project focused before, like a switch in the picker.
+ *
+ * `loaded` is true once the first snapshot has arrived. From then on, stored
+ * keys are always checked against `projects`, even when there are none.
  */
-export function useScreen(projects: readonly Project[], focused: string | null): Screen {
+export function useScreen(
+  projects: readonly Project[],
+  focused: string | null,
+  loaded: boolean = projects.length > 0,
+): Screen {
   const [stored, setStored] = useState<string[]>(loadOnScreen);
   // Before the first route, the focus to replace is the last picked project:
   // a reload on another project's link switches, it does not add a cell.
-  const previous = useRef<string | null>(loadPicked() ?? focused);
+  // Storage is read once, on the first render.
+  const [firstPrevious] = useState<string | null>(() => loadPicked() ?? focused);
+  const previous = useRef<string | null>(firstPrevious);
 
   useEffect(() => {
     if (focused === null) return;
-    setStored((current) => (current.includes(focused) ? current : switchOnScreen(current, previous.current, focused)));
+    // Read the ref now: React may run the updater later, after the ref moves.
+    const prev = previous.current;
+    setStored((current) => (current.includes(focused) ? current : switchOnScreen(current, prev, focused)));
     previous.current = focused;
     writeJson(PICKED_STORAGE_KEY, focused);
   }, [focused]);
@@ -115,7 +126,7 @@ export function useScreen(projects: readonly Project[], focused: string | null):
   useEffect(() => writeJson(SCREEN_STORAGE_KEY, stored), [stored]);
 
   // Before the first snapshot there are no projects to check against.
-  const known = projects.length > 0 ? liveOnScreen(stored, projects) : stored.slice(0, MAX_ON_SCREEN);
+  const known = loaded ? liveOnScreen(stored, projects) : stored.slice(0, MAX_ON_SCREEN);
   let on = known;
   if (focused !== null && !on.includes(focused)) on = switchOnScreen(on, previous.current, focused);
 

@@ -12,7 +12,7 @@ import type { IconProps } from "./icons.tsx";
 import { IconBuilders, IconDashboard, IconDiff, IconPlus, IconTalk, IconUsage, IconX } from "./icons.tsx";
 import { AddProjectDialog } from "./AddProjectDialog.tsx";
 import { ProjectPicker } from "./ProjectPicker.tsx";
-import { inOrder, loadOrder, mergeOrder, saveOrder } from "./sidebarOrder.ts";
+import { inOrder, keptOrder, loadOrder, mergeOrder, saveOrder } from "./sidebarOrder.ts";
 import "./sidebar.css";
 
 interface NavPane {
@@ -36,6 +36,11 @@ export interface SidebarProps {
   questions: Question[];
   permissions: PermissionRequest[];
   route: Route;
+  /**
+   * True once the first snapshot has arrived. The saved order is not written
+   * before then. Defaults to "there are projects".
+   */
+  loaded?: boolean;
   /** Keys on screen, in grid order. Defaults to the routed project alone. */
   onScreen?: readonly string[];
   /** Focus another project (picker name, on-screen chip). */
@@ -67,6 +72,7 @@ export function Sidebar({
   questions,
   permissions,
   route,
+  loaded,
   onScreen,
   onSwitch,
   onToggle,
@@ -80,8 +86,14 @@ export function Sidebar({
   const on = onScreen ?? (focused === null ? [] : [focused]);
 
   const [savedOrder] = useState<string[]>(loadOrder);
+  // `order` is for display; `kept` is what is saved, with keys of projects
+  // not known right now kept, so they keep their place if they come back.
   const order = useMemo(() => mergeOrder(savedOrder, projects), [savedOrder, projects]);
-  useEffect(() => saveOrder(order), [order]);
+  const kept = useMemo(() => keptOrder(savedOrder, projects), [savedOrder, projects]);
+  const ready = loaded ?? projects.length > 0;
+  useEffect(() => {
+    if (ready) saveOrder(kept);
+  }, [ready, kept]);
   const ordered = inOrder(order, projects);
   const byKey = new Map(projects.map((project) => [project.key, project]));
   const picked = focused === null ? undefined : byKey.get(focused);

@@ -68,7 +68,11 @@ export function GoStatus({ usage }: { usage: OpencodeGoUsage | null }) {
 
 // The Opus pane (panes/opus) is hidden: no route renders it. See HIDDEN_PANES
 // in router.ts for how to bring it back.
-function renderRoute(route: Route): ReactNode {
+//
+// `reconnects` keys the panes that fetch history (builder detail, Talk): a
+// stream that reopens after a drop remounts them, so they fetch again and
+// show what was missed while it was down.
+function renderRoute(route: Route, reconnects: number): ReactNode {
   if (route.kind === "gallery") {
     if (!import.meta.env.DEV) {
       return (
@@ -80,7 +84,7 @@ function renderRoute(route: Route): ReactNode {
     return <Gallery />;
   }
 
-  if (route.kind === "builder") return <BuildersPane taskId={route.taskId} />;
+  if (route.kind === "builder") return <BuildersPane key={reconnects} taskId={route.taskId} />;
 
   if (route.kind === "task") {
     // App replaces this route as soon as the snapshot says where the task is.
@@ -97,7 +101,7 @@ function renderRoute(route: Route): ReactNode {
     case "builders":
       return <BuildersPane />;
     case "talk":
-      return <TalkPane />;
+      return <TalkPane key={reconnects} />;
     case "diffs":
       return <DiffsPane />;
     case "usage":
@@ -108,6 +112,7 @@ function renderRoute(route: Route): ReactNode {
 export function App() {
   const snapshot = useStore((state) => state.snapshot);
   const connection = useStore((state) => state.connection);
+  const reconnects = useStore((state) => state.reconnects);
   const route = useRoute();
 
   const projects = snapshot?.projects ?? [];
@@ -118,7 +123,8 @@ export function App() {
   const routedKey = route.kind === "pane" || route.kind === "builder" ? route.project : null;
   const newest = newestProject(projects);
   const focused = routedKey !== null && projects.some((project) => project.key === routedKey) ? routedKey : null;
-  const screen = useScreen(projects, focused);
+  const loaded = snapshot !== null;
+  const screen = useScreen(projects, focused, loaded);
 
   const currentPane: Pane =
     route.kind === "pane" ? route.pane : route.kind === "builder" ? "builders" : "dashboard";
@@ -180,7 +186,10 @@ export function App() {
     else screen.toggle(key);
   }
 
-  const grid = route.kind === "pane" && route.pane === "dashboard" && snapshot !== null && screen.on.length > 1;
+  // The grid needs at least two keys that name real projects; stale keys
+  // alone must not leave the main area blank.
+  const gridKeys = screen.on.filter((key) => projects.some((project) => project.key === key));
+  const grid = route.kind === "pane" && route.pane === "dashboard" && snapshot !== null && gridKeys.length > 1;
 
   const needsYouTotal = questions.filter((q) => q.answer === undefined).length + permissions.length;
 
@@ -198,6 +207,7 @@ export function App() {
         questions={questions}
         permissions={permissions}
         route={route}
+        loaded={loaded}
         onScreen={screen.on}
         onSwitch={switchProject}
         onToggle={toggleProject}
@@ -222,7 +232,7 @@ export function App() {
         )}
         {grid ? (
           <ScreenGrid
-            keys={screen.on}
+            keys={gridKeys}
             focused={focused}
             projects={projects}
             plans={snapshot.plans}
@@ -230,7 +240,7 @@ export function App() {
             onFocus={(key) => focusProject(key, "dashboard")}
           />
         ) : (
-          <div className="pane">{renderRoute(route)}</div>
+          <div className="pane">{renderRoute(route, reconnects)}</div>
         )}
       </main>
 
