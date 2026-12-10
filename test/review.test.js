@@ -69,6 +69,19 @@ const exitDone = (id) => fs.existsSync(path.join(C.taskDir(id), "exit"));
 function inboxFor(id) {
   return fs.readdirSync(C.INBOX).filter((f) => f.endsWith(".json")).map((f) => C.readJSON(path.join(C.INBOX, f))).filter((e) => e?.task === id);
 }
+const logLines = () => {
+  try { return fs.readFileSync(C.LOG, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); }
+  catch { return []; }
+};
+// A critic dir left by someone else: meta + spec, at the id startCritic wants.
+function precreateCritic(cid, { parent, state, round = 1, attempt = 1, taskRound = 1, created = C.now() }) {
+  const dir = C.taskDir(cid);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "spec.md"), "pre-existing critic spec\n");
+  C.writeJSON(path.join(dir, "meta.json"), { id: cid, parent, round, attempt, taskRound, mode: "critic", agent: "critic",
+    state, created, project: "", cwd: "", title: "pre-existing", session: "ses_pre", effort: "high", max_minutes: 4 });
+  return dir;
+}
 const PNG = Buffer.from("89504e470d0a1a0a", "hex");
 
 async function startVisual(proj, extra = {}) {
@@ -443,4 +456,96 @@ test("wiringGuard: assemblers may not wait on component builds without needs_mer
   assert.equal(C.wiringGuard({ title: "renderer2", kind: "render" }, [engine]), "", "render components may wait on logic");
   assert.equal(C.wiringGuard({ title: "s", kind: "wiring", mode: "scout" }, [engine]), "", "scouts are not guarded");
   assert.equal(C.wiringGuard(wiring, [null]), "", "unknown deps are left to the queue");
+});
+
+// Extremes for startCritic's id guard: a stale critic from an earlier reopen
+// cycle (done, or even still "starting" but created before this cycle's
+// builder run began) must never be silently reused — the task would sit in
+// "reviewing" with no critic launched. A "starting" critic this cycle created
+// for the same parent/round/attempt is reused and launched exactly once.
+
+test("reopen regression: a reopened task's second review gets a fresh critic id and launches", async () => {
+  const proj = repo();
+  const id = await startVisual(proj);
+  await builderDone(id, ["menu", "game over"]);
+  const oldCid = C.meta(id).review.activeCritic;
+  assert.equal(oldCid, `crit_${id}_t1_r1_1`, "first-cycle critic id carries the task round");
+  await criticSays(id, "VERDICT: PASS\n1. menu: fine.\n2. game over: fine.");
+  assert.equal(C.meta(id).state, "done");
+  const oldMeta = C.meta(oldCid);
+  const oldSpec = fs.readFileSync(path.join(C.taskDir(oldCid), "spec.md"), "utf8");
+  assert.equal(oldMeta.state, "done");
+
+  // Reopen, as src/server.js does: builder round bumps, review resets to null.
+  C.setMeta(id, { round: 2, review: null });
+  assert.equal(C.startTask(id), "started");
+  await builderDone(id, ["menu", "game over"]);
+  const m = C.meta(id);
+  assert.equal(m.state, "reviewing");
+  const newCid = m.review.activeCritic;
+  assert.equal(newCid, `crit_${id}_t2_r1_1`, "the reopened round's review starts at r1 but under a new task round");
+  assert.notEqual(newCid, oldCid);
+  await runN(newCid, 1); // the launch stub was hit for the new critic
+  assert.match(runsOf(newCid)[0], /--agent critic/);
+  assert.deepEqual(C.meta(oldCid), oldMeta, "the first cycle's critic dir is untouched");
+  assert.equal(fs.readFileSync(path.join(C.taskDir(oldCid), "spec.md"), "utf8"), oldSpec);
+  assert.equal(runsOf(oldCid).length, 1, "the old critic was not relaunched");
+
+  await criticSays(id, "VERDICT: PASS\n1. menu: still fine.\n2. game over: still fine.");
+  assert.equal(C.meta(id).state, "done");
+  assert.equal(inboxFor(id).length, 2, "one surfaced DONE per cycle");
+});
+
+test("collision guard: a done critic already at the would-be id is skipped for a fresh _b1 id", async () => {
+  const proj = repo();
+  const id = await startVisual(proj);
+  const cid = `crit_${id}_t1_r1_1`;
+  const oldDir = precreateCritic(cid, { parent: id, state: "done" });
+  const oldMeta = C.meta(cid);
+
+  await builderDone(id, ["menu", "game over"]);
+  const m = C.meta(id);
+  assert.equal(m.state, "reviewing");
+  assert.equal(m.review.activeCritic, `${cid}_b1`, "a fresh id with the first free suffix");
+  await runN(`${cid}_b1`, 1); // launched, not silently skipped
+  assert.match(runsOf(`${cid}_b1`)[0], /--agent critic/);
+  const collisions = logLines().filter((l) => l.to === id && l.kind === "review" && l.text.startsWith("critic id collision:"));
+  assert.equal(collisions.length, 1);
+  assert.equal(collisions[0].text, `critic id collision: ${cid} already used (state done); starting ${cid}_b1`);
+  assert.deepEqual(C.meta(cid), oldMeta, "the colliding dir is untouched");
+  assert.equal(fs.readFileSync(path.join(oldDir, "spec.md"), "utf8"), "pre-existing critic spec\n");
+});
+
+test("collision guard: a stale `starting` critic from before this cycle is not reused", async () => {
+  const proj = repo();
+  const id = await startVisual(proj);
+  const cid = `crit_${id}_t1_r1_1`;
+  // Created before this builder run began (m.started), e.g. left by an
+  // earlier cycle that never launched: state/parent/round/attempt all match.
+  precreateCritic(cid, { parent: id, state: "starting", created: new Date(Date.parse(C.meta(id).started) - 60_000).toISOString() });
+
+  await builderDone(id, ["menu", "game over"]);
+  assert.equal(C.meta(id).review.activeCritic, `${cid}_b1`);
+  await runN(`${cid}_b1`, 1);
+  assert.equal(runsOf(cid).length, 0, "the stale critic was never launched");
+  assert.match(logLines().find((l) => l.to === id && l.kind === "review")?.text || "", /critic id collision:/);
+});
+
+test("resume: a `starting` critic for this same parent/round/attempt is reused and launched once", async () => {
+  const proj = repo();
+  const id = await startVisual(proj);
+  const cid = `crit_${id}_t1_r1_1`;
+  // Created after the builder run began (m.started), matching this review.
+  const dir = precreateCritic(cid, { parent: id, state: "starting" });
+
+  await builderDone(id, ["menu", "game over"]);
+  const m = C.meta(id);
+  assert.equal(m.state, "reviewing");
+  assert.equal(m.review.activeCritic, cid, "the existing critic is reused, not suffixed");
+  const run = await runN(cid, 1);
+  assert.match(run, /--agent critic/, "launched with its own spec, not overwritten");
+  assert.ok(run.includes("pre-existing critic spec"), "launched with its own spec, not overwritten");
+  assert.equal(runsOf(cid).length, 1, "launched exactly once");
+  assert.equal(logLines().filter((l) => l.to === id && l.text.startsWith("critic id collision:")).length, 0, "no collision logged");
+  assert.equal(fs.readFileSync(path.join(dir, "spec.md"), "utf8"), "pre-existing critic spec\n");
 });

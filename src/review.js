@@ -182,16 +182,42 @@ function sendBack(id, text) {
 // the task in "reviewing". Called under the task's lock.
 function startCritic(id, review) {
   const m = C.meta(id);
-  const cid = `${CRITIC_PREFIX}${id}_r${review.round}_${review.attempt}`;
-  const dir = C.taskDir(cid);
-  fs.mkdirSync(path.dirname(dir), { recursive: true });
+  // The builder task's own round (reopen bumps it) is part of the critic id:
+  // reopening resets review to null, so review.round restarts at 1 and a bare
+  // _r<round>_<attempt> id would collide with the previous cycle's critic.
+  const taskRound = m.round || 1;
+  const baseCid = `${CRITIC_PREFIX}${id}_t${taskRound}_r${review.round}_${review.attempt}`;
+  let cid = baseCid;
+  fs.mkdirSync(path.dirname(C.taskDir(cid)), { recursive: true });
   let fresh = true;
-  try { fs.mkdirSync(dir); } catch (e) { if (e.code !== "EEXIST") throw e; fresh = false; }
+  try { fs.mkdirSync(C.taskDir(cid)); } catch (e) { if (e.code !== "EEXIST") throw e; fresh = false; }
+  if (!fresh) {
+    // Defence in depth: reuse an existing dir only when it belongs to this
+    // very review (created for it, not yet launched). Anything else is a
+    // stale critic from an earlier cycle: never leave the task "reviewing"
+    // with no critic launched under it — move to a fresh _b<n> id instead.
+    const old = C.meta(cid);
+    const cycleBegin = Date.parse(m.started || "") || 0;
+    const created = Date.parse(old?.created || "") || 0;
+    const reusable = Boolean(old && old.state === "starting" && old.parent === id
+      && old.round === review.round && old.attempt === review.attempt
+      && (old.taskRound ?? 1) === taskRound && created > 0 && created >= cycleBegin);
+    if (!reusable) {
+      let n = 1;
+      while (fs.existsSync(C.taskDir(`${baseCid}_b${n}`))) n += 1;
+      const newId = `${baseCid}_b${n}`;
+      logReview(id, `critic id collision: ${cid} already used (state ${old?.state || "unknown"}); starting ${newId}`);
+      cid = newId;
+      fs.mkdirSync(C.taskDir(cid));
+      fresh = true;
+    }
+  }
+  const dir = C.taskDir(cid);
   const msg = criticMessage(m, review, cid);
   if (fresh) {
     fs.writeFileSync(path.join(dir, "spec.md"), msg);
     C.writeJSON(path.join(dir, "meta.json"), {
-      id: cid, parent: id, round: review.round, attempt: review.attempt, mode: "critic", agent: "critic",
+      id: cid, parent: id, round: review.round, attempt: review.attempt, taskRound, mode: "critic", agent: "critic",
       title: `visual review ${review.round}/${MAX_ROUNDS} of ${id}: ${m.title}`, project: m.project, cwd: m.cwd,
       files: [], depends_on: [], branch: null, base: null, effort: "high", max_minutes: CRITIC_MAX_MINUTES,
       session: "ses_foreman" + crypto.randomBytes(6).toString("hex"), created: C.now(), state: "starting",
