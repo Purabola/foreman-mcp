@@ -24,9 +24,13 @@ async function until(check, label, timeoutMs = 5000) {
   assert.fail(`timed out waiting for ${label}`);
 }
 
+// A build task runs only inside <project>/.foreman/wt/ on its own branch, so
+// the default task gets such a folder (not a git checkout: nothing commits).
 function makeTask(id, meta = {}) {
   const dir = C.taskDir(id);
   fs.mkdirSync(dir, { recursive: true });
+  const wt = path.join(home, ".foreman", "wt", id);
+  fs.mkdirSync(wt, { recursive: true });
   C.writeJSON(path.join(dir, "meta.json"), {
     id,
     title: `Task ${id}`,
@@ -38,8 +42,8 @@ function makeTask(id, meta = {}) {
     agent: "builder",
     created: new Date().toISOString(),
     state: "running",
-    cwd: home,
-    branch: null,
+    cwd: wt,
+    branch: `foreman/${id}`,
     base: null,
     ...meta,
   });
@@ -252,7 +256,32 @@ test("the cap config names both builder routes and only their window", () => {
   assert.equal(parsed.providers["opencode-go"].models["deepseek-v4.1-flash"].limit.context, 400_000);
   assert.deepEqual(Object.keys(parsed.providers["opencode-go"].models["deepseek-v4.1-flash"]), ["limit"]);
   assert.deepEqual(Object.keys(parsed.providers.deepseek.models["deepseek-flash"]), ["limit"]);
+  assert.equal(parsed.providers.meta.models["muse-ember-1.1"].limit.context, 400_000, "the default Muse Ember route is capped too");
   assert.equal(C.BUILDER_CONTEXT, 400_000, "400k by default");
+});
+
+test("an older foreman cap file in the worktree is rewritten; a foreign one is kept", () => {
+  const root = gitProject("rewrite");
+  const wt = path.join(root, "wt", "w2");
+  gitIn(root, "worktree", "add", "-q", "-b", "foreman/w2", wt);
+  makeTask("tcap4", { project: root, cwd: wt, branch: "foreman/w2", base: "HEAD" });
+  const file = path.join(wt, C.BUILDER_CONFIG);
+  C.ignoreBuilderConfig(wt);
+  // What foreman wrote before Muse Ember was a route: two providers only.
+  const old = JSON.stringify({ providers: {
+    "opencode-go": { models: { "deepseek-v4.1-flash": { limit: { context: 400_000 } } } },
+    deepseek: { models: { "deepseek-flash": { limit: { context: 400_000 } } } },
+  } }, null, 2) + "\n";
+  fs.writeFileSync(file, old);
+  assert.equal(C.isForemanConfig(old), true);
+  assert.equal(C.applyBuilderContextCap(C.meta("tcap4")), "capped");
+  assert.equal(fs.readFileSync(file, "utf8"), C.builderConfigText(), "rewritten with every route");
+
+  const foreign = '{"model":"x/y","providers":{}}\n';
+  assert.equal(C.isForemanConfig(foreign), false);
+  fs.writeFileSync(file, foreign);
+  assert.equal(C.applyBuilderContextCap(C.meta("tcap4")), "other-file");
+  assert.equal(fs.readFileSync(file, "utf8"), foreign, "a file that is not foreman's is kept");
 });
 
 test("a build task's worktree gets the cap and the file is git-excluded", () => {

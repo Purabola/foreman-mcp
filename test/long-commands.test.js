@@ -47,6 +47,53 @@ test("a command over the limit in a running build worktree is killed and the bui
   }
 });
 
+test("protected processes are judged by the executable, not by folder names in the arguments", () => {
+  assert.equal(C.protectedProcess("/Users/x/Library/Application Support/ai.opencode.desktop/cli/2.4.6/opencode-cli", "opencode-cli run"), true);
+  assert.equal(C.protectedProcess("/Users/x/Library/Application Support/Claude/claude.app/Contents/MacOS/claude", "claude --x"), true);
+  assert.equal(C.protectedProcess("/opt/homebrew/bin/node", "/opt/homebrew/bin/node /Users/x/code/foreman-mcp/src/server.js builder"), true, "foreman's own MCP server");
+  assert.equal(C.protectedProcess("/bin/sh", '/bin/sh -c "$0" "$@"; echo $? > "$FOREMAN_EXIT" /x/opencode-cli run'), true, "the runBuilder wrapper");
+  // A test run inside a worktree of a repo named foreman-mcp, or a claude folder.
+  assert.equal(C.protectedProcess("node", "node /Users/x/code/foreman-mcp/.foreman/wt/t1/test/a.test.js"), false);
+  assert.equal(C.protectedProcess("node", "node /Users/x/code/foreman-mcp/.foreman/wt/t1/src/server.js planner"), false);
+  assert.equal(C.protectedProcess("/bin/sleep", "sleep 30 /Users/x/.claude/worktrees/y"), false);
+});
+
+test("a process whose arguments name foreman-mcp is still killed in a build worktree", async () => {
+  const project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-mcp-long-")));
+  execFileSync("git", ["init", "-q"], { cwd: project });
+  const wt = path.join(project, ".foreman", "wt", "tlong2");
+  fs.mkdirSync(wt, { recursive: true });
+  const id = C.createTask({ title: "long2", spec: "x", files: [], mode: "build", project, depends_on: ["tno-such"] });
+  C.setMeta(id, { state: "running", cwd: wt, session: null });
+  const old = spawn("sh", ["-c", `sleep 30; true # ${wt}/test/a.test.js`], { cwd: wt, stdio: "ignore" });
+  try {
+    await sleep(2500);
+    const killed = C.killLongCommands(C.allTasks(), { force: true });
+    assert.ok(killed.map((k) => k.pid).includes(old.pid), "killed although foreman-mcp is in its arguments");
+  } finally {
+    try { process.kill(old.pid, "SIGKILL"); } catch {}
+    C.setMeta(id, { state: "stopped" });
+  }
+});
+
+test("a build task whose cwd is the user's checkout never has processes killed", async () => {
+  const project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-long-user-")));
+  execFileSync("git", ["init", "-q"], { cwd: project });
+  const id = C.createTask({ title: "bad cwd", spec: "x", files: [], mode: "build", project, depends_on: ["tno-such"] });
+  C.setMeta(id, { state: "running", cwd: project, branch: null, session: null });
+  const user = spawn("sh", ["-c", "sleep 30; true"], { cwd: project, stdio: "ignore" }); // the user's own command
+  try {
+    await sleep(2500);
+    assert.deepEqual(C.killTaskOrphans(C.meta(id)), [], "no orphans are killed in the user's checkout");
+    assert.equal(C.killLongCommands(C.allTasks(), { force: true }).filter((k) => k.task === id).length, 0);
+    assert.ok(alive(user.pid), "the user's process lives");
+    assert.throws(() => C.runBuilder(id, "go"), /outside its worktree/, "a build task never runs there");
+  } finally {
+    try { process.kill(user.pid, "SIGKILL"); } catch {}
+    C.setMeta(id, { state: "stopped" });
+  }
+});
+
 test("only processes a shell started count as commands; MCP servers OpenCode starts do not", () => {
   const tree = new Map([
     [10, { ppid: 1, comm: "/Users/x/Library/Application Support/ai.opencode.desktop/cli/2.4.6-arm64/opencode-cli" }],

@@ -38,8 +38,17 @@ test("the next switch is the next window edge, skipping the weekend", () => {
   assert.equal(C.nextPeakChange(Date.UTC(2026, 11, 11, 12)), Date.UTC(2026, 11, 14, 1));
 });
 
+test("Muse Ember is the default route when no router file exists", () => {
+  fs.rmSync(path.join(home, "router.json"), { force: true });
+  assert.equal(C.routerSettings().mode, "ember", "ember by default since 2026-12-10");
+  assert.equal(C.builderModel(wed(2)), `${C.ROUTES.ember}#high`);
+  assert.equal(C.routerState(wed(2)).route, "ember");
+  assert.equal(C.routerState(wed(2)).nextSwitchAt, null, "no peak switch outside auto");
+});
+
 test("auto bills DeepSeek off-peak and Go in peak hours; the other modes pin one", () => {
-  assert.equal(C.routerSettings().mode, "auto", "auto by default");
+  C.setRouterMode("auto");
+  assert.equal(C.routerSettings().mode, "auto");
   assert.equal(C.builderModel(wed(2)), `${C.ROUTES.go}#high`, "builders are pinned to high effort");
   assert.equal(C.builderModel(wed(12)), `${C.ROUTES.deepseek}#high`);
   assert.equal(C.routeOfModel(`${C.ROUTES.deepseek}#high`), "deepseek");
@@ -62,9 +71,16 @@ test("auto bills DeepSeek off-peak and Go in peak hours; the other modes pin one
   });
 });
 
-test("a broken router file falls back to auto", () => {
+test("a broken router file falls back to the default (ember)", () => {
   fs.writeFileSync(path.join(home, "router.json"), "{not json");
-  assert.equal(C.routerSettings().mode, "auto");
+  assert.equal(C.routerSettings().mode, "ember");
+});
+
+test("setting the router mode leaves no temp file behind", () => {
+  C.setRouterMode("go");
+  assert.deepEqual(fs.readdirSync(home).filter((f) => f.startsWith("router.json") && f !== "router.json"), []);
+  assert.equal(C.routerSettings().mode, "go");
+  C.setRouterMode("auto");
 });
 
 test("FOREMAN_MODEL overrides the router", () => {
@@ -81,8 +97,9 @@ test("FOREMAN_MODEL overrides the router", () => {
   }
 });
 
-test("the context cap covers both routes, so a route change keeps the file", () => {
+test("the context cap covers every route, so a route change keeps the file", () => {
   const parsed = JSON.parse(C.builderConfigText(400_000));
   assert.equal(parsed.providers["opencode-go"].models["deepseek-v4.1-flash"].limit.context, 400_000);
   assert.equal(parsed.providers.deepseek.models["deepseek-flash"].limit.context, 400_000);
+  assert.equal(parsed.providers.meta.models["muse-ember-1.1"].limit.context, 400_000);
 });
