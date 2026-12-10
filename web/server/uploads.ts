@@ -95,6 +95,15 @@ export function decodeUpload(data: string): Buffer {
   return bytes;
 }
 
+// A project key is 12 hex characters (core.projectKey). Anything else could
+// name a path outside the attachments folder, so it is refused before any
+// file is read or written.
+const PROJECT_KEY = /^[0-9a-f]{12}$/;
+
+function checkProject(project: string): void {
+  if (!PROJECT_KEY.test(project)) throw new UploadsError(400, "bad project key");
+}
+
 export function createUploads(options: UploadsOptions = {}): Uploads {
   const root = path.join(path.resolve(options.home ?? C.HOME), "attachments");
 
@@ -151,8 +160,7 @@ export function createUploads(options: UploadsOptions = {}): Uploads {
 
   return {
     save(project: ProjectKey, name: string, type: string, data: string): Attachment {
-      const safeProject = safeName(project);
-      if (safeProject !== project) throw new UploadsError(400, "bad project key");
+      checkProject(project);
       const bytes = decodeUpload(data);
       const clean = safeName(name);
       const id = crypto.randomBytes(ID_BYTES).toString("hex");
@@ -168,11 +176,13 @@ export function createUploads(options: UploadsOptions = {}): Uploads {
     },
 
     get(project: ProjectKey, id: string): Attachment | null {
+      checkProject(project);
       const entry = readIndex(project).get(id);
       return entry ? attachmentOf(project, entry) : null;
     },
 
     resolve(project: ProjectKey, ids: string[]): Attachment[] {
+      checkProject(project);
       if (ids.length === 0) return [];
       const entries = readIndex(project);
       const list: Attachment[] = [];

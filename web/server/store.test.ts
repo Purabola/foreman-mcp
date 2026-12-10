@@ -19,7 +19,7 @@ const root = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "
 const createdAt = new Date().toISOString();
 
 const C = await import("../../src/core.js");
-const { createStore } = await import("./store.ts");
+const { createStore, isOwnFile, localDay } = await import("./store.ts");
 
 function addTask(id: string, meta: Record<string, unknown> = {}): string {
   const dir = path.join(home, "tasks", id);
@@ -319,9 +319,13 @@ test("usage counts each step on the day it finished, not the day the task was cr
   });
 
   // One step finished yesterday and one today; the task itself was created
-  // today, so only the second step may land in the "today" bucket.
-  const todayAt = Date.now() - 1000;
-  const yesterdayAt = todayAt - 24 * 60 * 60_000;
+  // today, so only the second step may land in the "today" bucket. The clock
+  // is pinned to local noon, so the test passes in any time zone at any hour.
+  const today = new Date();
+  const noon = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 12).getTime();
+  const todayAt = noon - 1000;
+  const yesterdayAt = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1, 12).getTime();
+  assert.notEqual(localDay(yesterdayAt), localDay(noon));
   fs.writeFileSync(
     path.join(dir, "events.jsonl"),
     [
@@ -332,7 +336,7 @@ test("usage counts each step on the day it finished, not the day the task was cr
     ].map((line) => JSON.stringify(line)).join("\n") + "\n",
   );
 
-  const tempStore = createStore({ home: other, watch: false });
+  const tempStore = createStore({ home: other, watch: false, now: () => noon });
   try {
     const usage = tempStore.snapshot().usage.builders;
     assert.equal(usage.today.tokens.output, 7, "only the step that finished today counts");
@@ -957,7 +961,8 @@ test("bench-run projects never reach the client, but their running builders stil
     close: () => {},
   };
 
-  const benchStore = createStore({ home: other, services, watch: false });
+  // `other` stands in for the user's home, where the bench folders live.
+  const benchStore = createStore({ home: other, services, watch: false, benchHome: other });
   try {
     const snapshot = benchStore.snapshot();
     assert.deepEqual(
@@ -986,5 +991,269 @@ test("bench-run projects never reach the client, but their running builders stil
     benchStore.close();
     fs.rmSync(other, { recursive: true, force: true });
     fs.rmSync(realRoot, { recursive: true, force: true });
+  }
+});
+
+// A minimal task in another home.
+function writeTask(dirHome: string, id: string, meta: Record<string, unknown>, events?: unknown[]): string {
+  const dir = path.join(dirHome, "tasks", id);
+  fs.mkdirSync(dir, { recursive: true });
+  writeJson(path.join(dir, "meta.json"), {
+    id,
+    title: `Task ${id}`,
+    mode: "build",
+    files: [],
+    depends_on: [],
+    created: new Date().toISOString(),
+    state: "done",
+    branch: null,
+    base: null,
+    ...meta,
+  });
+  if (events) fs.writeFileSync(path.join(dir, "events.jsonl"), events.map((line) => JSON.stringify(line)).join("\n") + "\n");
+  return dir;
+}
+
+test("a malformed task file is skipped: a numeric project and a timestamp past year 9999 do not crash the store", () => {
+  const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-bad-")));
+  const goodRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-bad-root-")));
+  writeTask(other, "tgood", { project: goodRoot, cwd: goodRoot });
+  writeTask(other, "tnumber", { project: 123, cwd: goodRoot });
+  writeTask(other, "tfuture", { project: goodRoot, cwd: goodRoot }, [
+    { type: "step_start", timestamp: 9e15 - 1000, part: { id: "s1" } },
+    { type: "step_finish", timestamp: 9e15, part: { cost: 0.1, tokens: { input: 1, output: 2 } } },
+  ]);
+  writeJson(path.join(other, "plans", "numeric.json"), { project: 123, goal: "bad", steps: [] });
+
+  let tempStore: ReturnType<typeof createStore> | null = null;
+  try {
+    tempStore = createStore({ home: other, watch: false });
+    const snapshot = tempStore.snapshot();
+    assert.deepEqual(snapshot.projects.map((project) => project.root), [goodRoot], "only real roots are projects");
+    const ids = snapshot.builders.map((builder) => builder.id);
+    assert.ok(ids.includes("tgood"), "the good task still shows");
+    assert.equal(snapshot.builders.find((builder) => builder.id === "tnumber")?.project ?? "", "", "no project for a number");
+    assert.equal(snapshot.usage.builders.today.tokens.output, 0, "a step with no real date counts in no day");
+    tempStore.refresh();
+    assert.ok(tempStore.snapshot().builders.some((builder) => builder.id === "tgood"));
+  } finally {
+    tempStore?.close();
+    fs.rmSync(other, { recursive: true, force: true });
+    fs.rmSync(goodRoot, { recursive: true, force: true });
+  }
+});
+
+test("a refresh that throws keeps the last snapshot and logs one line per minute at most", () => {
+  const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-fail-")));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-fail-root-")));
+  writeTask(other, "tkeep", { project: root, cwd: root });
+  let broken = false;
+  const lines: string[] = [];
+  const tempStore = createStore({
+    home: other,
+    watch: false,
+    log: (line) => lines.push(line),
+    now: () => {
+      if (broken) throw new Error("disk on fire");
+      return Date.now();
+    },
+  });
+  try {
+    const before = tempStore.snapshot();
+    assert.equal(before.builders.length, 1);
+    broken = true;
+    assert.doesNotThrow(() => tempStore.refresh());
+    assert.doesNotThrow(() => tempStore.refresh());
+    assert.equal(tempStore.snapshot(), before, "the previous snapshot is kept");
+    assert.equal(lines.length, 1, "rate-limited to one line");
+    assert.match(lines[0], /refresh failed, keeping the last snapshot: disk on fire/);
+    broken = false;
+    tempStore.refresh();
+    assert.notEqual(tempStore.snapshot(), before, "the next good refresh goes through");
+  } finally {
+    tempStore.close();
+    fs.rmSync(other, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+
+  // The first load too: the store starts empty instead of throwing.
+  const empty = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-fail-first-"));
+  const firstLines: string[] = [];
+  let first: ReturnType<typeof createStore> | null = null;
+  let calls = 0;
+  try {
+    first = createStore({
+      home: empty,
+      watch: false,
+      log: (line) => firstLines.push(line),
+      // The empty state reads the clock once; the first build then fails.
+      now: () => {
+        calls += 1;
+        if (calls > 1) throw new Error("no clock");
+        return Date.now();
+      },
+    });
+    assert.deepEqual(first.snapshot().builders, []);
+    assert.equal(firstLines.length, 1);
+    assert.match(firstLines[0], /first load failed/);
+  } finally {
+    first?.close();
+    fs.rmSync(empty, { recursive: true, force: true });
+  }
+});
+
+test("the watcher ignores the server's own files: web.log, attachments/ and opus/", () => {
+  assert.equal(isOwnFile("web.log"), true);
+  assert.equal(isOwnFile(path.join("attachments", "abcdef123456", "index.json")), true);
+  assert.equal(isOwnFile("attachments"), true);
+  assert.equal(isOwnFile(path.join("opus", "abcdef123456.json")), true);
+  assert.equal(isOwnFile(path.join("tasks", "t1", "meta.json")), false);
+  assert.equal(isOwnFile("log.jsonl"), false);
+  assert.equal(isOwnFile("opus-notes.json"), false);
+  assert.equal(isOwnFile(null), false, "an unnamed change still refreshes");
+});
+
+test("a removed builder, plan or project sends a full snapshot", () => {
+  const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-gone-")));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-gone-root-")));
+  writeTask(other, "tstay", { project: root, cwd: root });
+  const goneDir = writeTask(other, "tgone", { project: root, cwd: root });
+  const tempStore = createStore({ home: other, watch: false });
+  const events: ServerEvent[] = [];
+  const unsubscribe = tempStore.subscribe((event) => events.push(event));
+  try {
+    tempStore.refresh();
+    assert.equal(events.filter((event) => event.type === "snapshot").length, 0, "nothing removed, no snapshot");
+
+    fs.rmSync(goneDir, { recursive: true, force: true });
+    tempStore.refresh();
+    const snaps = events.filter((event) => event.type === "snapshot");
+    assert.equal(snaps.length, 1);
+    const snap = snaps[0];
+    assert.ok(snap.type === "snapshot");
+    assert.deepEqual(snap.data.builders.map((builder) => builder.id), ["tstay"]);
+  } finally {
+    unsubscribe();
+    tempStore.close();
+    fs.rmSync(other, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("today and month are local days, not UTC days", () => {
+  const savedTz = process.env.TZ;
+  // UTC+14 all year: local 13:00 is 23:00 UTC the day before.
+  process.env.TZ = "Pacific/Kiritimati";
+  const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-tz-")));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-tz-root-")));
+  try {
+    const now = new Date(2026, 5, 15, 23, 0).getTime(); // local 23:00
+    const stepAt = new Date(2026, 5, 15, 13, 0).getTime(); // local 13:00, same local day
+    assert.notEqual(new Date(now).toISOString().slice(0, 10), new Date(stepAt).toISOString().slice(0, 10), "different UTC days");
+    assert.equal(localDay(now), localDay(stepAt));
+    assert.equal(localDay(now), "2026-06-15");
+    writeTask(other, "tlocal", { project: root, cwd: root }, [
+      { type: "step_start", timestamp: stepAt - 1000, part: { id: "s1" } },
+      { type: "step_finish", timestamp: stepAt, part: { cost: 0.1, tokens: { input: 3, output: 4 } } },
+    ]);
+    const tempStore = createStore({ home: other, watch: false, now: () => now });
+    try {
+      const usage = tempStore.snapshot().usage.builders;
+      assert.equal(usage.today.tokens.output, 4, "the step is today in local time");
+      assert.equal(usage.month.tokens.output, 4);
+    } finally {
+      tempStore.close();
+    }
+  } finally {
+    if (savedTz === undefined) delete process.env.TZ;
+    else process.env.TZ = savedTz;
+    fs.rmSync(other, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// A worktree task in its own home, for the diff limits below.
+function diffTask(files: (worktree: string) => void): { home: string; repo: string; worktree: string; id: string } {
+  const own = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-difflim-")));
+  const { repo, worktree, base } = worktreeRepo();
+  files(worktree);
+  const id = "tlimits";
+  writeTask(own, id, { project: repo, cwd: worktree, branch: "foreman/tdirty", base, state: "running" });
+  return { home: own, repo, worktree, id };
+}
+
+test("the task diff keeps every byte: a last context line of one space, and an untracked name that starts with a space", async () => {
+  // A base where blank.txt ends in an empty line: changing the line above it
+  // makes the hunk end with a context line that is a single space.
+  const own = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-bytes-")));
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-bytes-repo-")));
+  const run = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@localhost", ...args], { cwd, encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(repo, "blank.txt"), "x\n\n");
+  run(repo, "init", "-q");
+  run(repo, "add", "-A");
+  run(repo, "commit", "-qm", "base");
+  const base = run(repo, "rev-parse", "HEAD");
+  const worktree = path.join(repo, ".foreman", "wt", "tbytes");
+  run(repo, "worktree", "add", "-q", "-b", "foreman/tbytes", worktree, base);
+  fs.writeFileSync(path.join(worktree, "blank.txt"), "y\n\n");
+  fs.writeFileSync(path.join(worktree, " lead.txt"), "x\n");
+  writeTask(own, "tbytes", { project: repo, cwd: worktree, branch: "foreman/tbytes", base, state: "running" });
+  const setup = { home: own, repo, id: "tbytes" };
+  const tempStore = createStore({ home: setup.home, watch: false });
+  try {
+    const diff = await tempStore.taskDiff(setup.id);
+    assert.ok(diff);
+    const byPath = new Map(diff.files.map((file) => [file.path, file]));
+    const lead = byPath.get(" lead.txt");
+    assert.ok(lead, "the leading space is part of the name");
+    assert.equal(lead.additions, 1);
+    assert.equal(diff.truncated, false);
+    const blank = byPath.get("blank.txt");
+    assert.ok(blank);
+    const kinds = blank.hunks.flatMap((hunk) => hunk.lines.map((line) => line.kind));
+    assert.deepEqual(kinds, ["del", "add", "ctx"], "the trailing context line survives");
+  } finally {
+    tempStore.close();
+    fs.rmSync(setup.home, { recursive: true, force: true });
+    fs.rmSync(setup.repo, { recursive: true, force: true });
+  }
+});
+
+test("the untracked side of a task diff is capped: 200 files, none over 1 MB, binaries without git", async () => {
+  const setup = diffTask((worktree) => {
+    fs.mkdirSync(path.join(worktree, "many"));
+    for (let i = 0; i < 205; i++) fs.writeFileSync(path.join(worktree, "many", `f${String(i).padStart(3, "0")}.txt`), `${i}\n`);
+  });
+  const big = diffTask((worktree) => {
+    fs.writeFileSync(path.join(worktree, "big.txt"), "y\n".repeat(600 * 1024));
+  });
+  const many = createStore({ home: setup.home, watch: false });
+  const large = createStore({ home: big.home, watch: false });
+  try {
+    // Overlapping requests share one run.
+    const first = many.taskDiff(setup.id);
+    const second = many.taskDiff(setup.id);
+    assert.equal(first, second, "one in-flight diff per task");
+    const diff = await first;
+    assert.ok(diff);
+    const untracked = diff.files.filter((file) => file.path.startsWith("many/"));
+    const others = diff.files.filter((file) => !file.path.startsWith("many/"));
+    assert.equal(untracked.length + others.filter((file) => ["empty.txt", "logo.png", "scratch.txt"].includes(file.path)).length, 200);
+    assert.equal(diff.truncated, true, "more than 200 untracked files is a cut diff");
+    const third = many.taskDiff(setup.id);
+    assert.notEqual(third, first, "a finished diff is not reused");
+    await third;
+
+    const withBig = await large.taskDiff(big.id);
+    assert.ok(withBig);
+    const paths = withBig.files.map((file) => file.path);
+    assert.equal(paths.includes("big.txt"), false, "a file over 1 MB is left out");
+    assert.equal(withBig.truncated, true);
+    assert.equal(withBig.files.find((file) => file.path === "logo.png")?.binary, true, "a binary is still listed");
+  } finally {
+    many.close();
+    large.close();
+    for (const dir of [setup.home, setup.repo, big.home, big.repo]) fs.rmSync(dir, { recursive: true, force: true });
   }
 });

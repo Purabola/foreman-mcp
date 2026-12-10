@@ -179,15 +179,24 @@ function writeEntries(file: string, entries: ProjectEntry[]): void {
 // Bench runs (the builder bench and the foreman bench) make throwaway projects
 // under ~/foreman-bench or ~/.foreman-bench. They share FOREMAN_HOME with the
 // real projects, so the store would list dozens of them; the dashboard hides
-// every project whose root is a bench path. `homeDir` is for tests.
+// every project under those two folders. Only those two: a real project may
+// have "foreman-bench" somewhere in its own path. `homeDir` is for tests.
 export function isBenchRoot(root: string, homeDir: string = os.homedir()): boolean {
   if (!root) return false;
   const resolved = path.resolve(root);
   for (const dir of [path.join(homeDir, "foreman-bench"), path.join(homeDir, ".foreman-bench")]) {
     if (resolved === dir || resolved.startsWith(dir + path.sep)) return true;
   }
-  const withSlash = `${resolved.split(path.sep).join("/")}/`;
-  return withSlash.includes("/foreman-bench/") || withSlash.includes("/.foreman-bench/");
+  return false;
+}
+
+// The real path of a folder, or the path itself when it cannot be resolved.
+function realOr(dir: string): string {
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    return path.resolve(dir);
+  }
 }
 
 // Read the registry without throwing: a missing or broken file simply means no
@@ -222,9 +231,25 @@ export function createProjects(options: ProjectsOptions = {}): Projects {
     return readProjects(home);
   }
 
+  // The registry entry for a folder, matched by real path, so a symlink and
+  // its target are the same project.
+  function knownEntry(list: ProjectEntry[], root: string): ProjectEntry | undefined {
+    const real = realOr(root);
+    return list.find((entry) => realOr(entry.root) === real);
+  }
+
+  // A bench folder never becomes a project: the dashboard hides those, so an
+  // add would succeed and then not show. Checked before any git write.
+  function refuseBench(...dirs: string[]): void {
+    const homes = [homeDir, realOr(homeDir)];
+    if (dirs.some((dir) => homes.some((home) => isBenchRoot(dir, home)))) {
+      throw new ProjectsError(400, "Bench folders (~/foreman-bench, ~/.foreman-bench) cannot be added as projects.");
+    }
+  }
+
   function register(root: string): ProjectEntry {
     const list = entries();
-    const known = list.find((entry) => path.resolve(entry.root) === path.resolve(root));
+    const known = knownEntry(list, root);
     if (known) return known;
     const entry: ProjectEntry = { root, addedAt: clock() };
     list.push(entry);
@@ -245,11 +270,13 @@ export function createProjects(options: ProjectsOptions = {}): Projects {
     } catch {
       canonical = input;
     }
-    const known = entries().find((entry) => path.resolve(entry.root) === canonical);
+    refuseBench(input, canonical);
+    const known = knownEntry(entries(), canonical);
     if (known) return known;
 
     let root = repoTop(canonical, env);
     if (root !== null) {
+      refuseBench(root);
       if (!hasCommits(root, env)) {
         if (body.init !== true) {
           throw new ProjectsError(409, `${input} is a git repository with no commits yet. Foreman needs one commit.`);
@@ -258,9 +285,11 @@ export function createProjects(options: ProjectsOptions = {}): Projects {
       }
     } else {
       if (body.init !== true) throw new ProjectsError(409, `${input} is not a git repository yet.`);
-      gitInit(input, env);
-      firstCommit(input, env);
-      root = input;
+      gitInit(canonical, env);
+      firstCommit(canonical, env);
+      // Register git's own top-level path, the same one a later add of this
+      // folder (or a symlink to it) finds through repoTop.
+      root = repoTop(canonical, env) ?? canonical;
     }
 
     ensureForemanIgnored(root, env);
@@ -276,6 +305,7 @@ export function createProjects(options: ProjectsOptions = {}): Projects {
       typeof body.parent === "string" && body.parent.trim() ? expandHome(body.parent.trim(), homeDir) : path.join(homeDir, "Documents", "Projects");
     if (!path.isAbsolute(requestedParent)) throw new ProjectsError(400, "parent must be absolute");
     const parent = path.resolve(requestedParent);
+    refuseBench(path.join(parent, name));
     try {
       fs.mkdirSync(parent, { recursive: true });
     } catch (error) {
@@ -289,6 +319,8 @@ export function createProjects(options: ProjectsOptions = {}): Projects {
     }
 
     const root = path.join(parentRoot, name);
+    refuseBench(root);
+    let created = false;
     if (fs.existsSync(root)) {
       if (!isDirectory(root)) throw new ProjectsError(400, `${root} exists and is not a folder.`);
       let contents: string[];
@@ -301,13 +333,30 @@ export function createProjects(options: ProjectsOptions = {}): Projects {
     } else {
       try {
         fs.mkdirSync(root);
+        created = true;
       } catch (error) {
         throw new ProjectsError(400, error instanceof Error ? error.message : String(error));
       }
     }
 
-    gitInit(root, env);
-    firstCommit(root, env);
+    try {
+      gitInit(root, env);
+      firstCommit(root, env);
+    } catch (error) {
+      // Leave nothing half made, so the same name works on the next try. A
+      // folder we made goes; an empty folder we adopted loses what we added.
+      try {
+        if (created) {
+          fs.rmSync(root, { recursive: true, force: true });
+        } else {
+          fs.rmSync(path.join(root, ".git"), { recursive: true, force: true });
+          fs.rmSync(path.join(root, ".gitignore"), { force: true });
+        }
+      } catch {
+        /* the git error below says more than a cleanup error */
+      }
+      throw error;
+    }
     ensureForemanIgnored(root, env);
     return register(root);
   }

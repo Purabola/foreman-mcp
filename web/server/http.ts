@@ -67,6 +67,12 @@ const ACTIVE_BUILDERS = new Set(["running", "starting", "queued", "reviewing"]);
 // may be read through /api/artifact: they are the one way into the file system.
 const ARTIFACT_TYPES = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
 
+// Ids from the URL end up in file paths, so their shape is checked first.
+// A project key is core.projectKey: 12 hex characters. A task id is core's
+// "t" + base36; a visual-review critic is "crit_" + the task id and rounds.
+const PROJECT_KEY = /^[0-9a-f]{12}$/;
+const TASK_ID = /^(?:t[0-9a-z]+|crit_[0-9a-z_]+)$/;
+
 export interface ServerOptions {
   port?: number;
   home?: string;
@@ -374,6 +380,15 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
     if (origin && !allowedOrigins().has(origin)) throw new HttpError(403, "origin not allowed");
   }
 
+  // The root of a project key from the request: 400 for a key that is not a
+  // key, 404 for one the snapshot does not list.
+  function projectRootOf(key: string): string {
+    if (!PROJECT_KEY.test(key)) throw new HttpError(400, "bad project key");
+    const root = store.snapshot().projects.find((project) => project.key === key)?.root;
+    if (!root) throw new HttpError(404, `unknown project ${key}`);
+    return root;
+  }
+
   // ops errors are the planner's own words; show them as a 400.
   async function runOp(fn: () => Promise<string>): Promise<OkResult> {
     try {
@@ -564,6 +579,7 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
       assertPost(req);
       const body = await readJson(req, MAX_UPLOAD_BODY, 413);
       const project = requiredText(body.project, "project");
+      projectRootOf(project);
       const name = requiredText(body.name, "name");
       const type = typeof body.type === "string" && body.type.trim() ? body.type.trim() : "application/octet-stream";
       const data = requiredText(body.data, "data");
@@ -595,8 +611,7 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
     // first message in that project. The key resolves through the snapshot,
     // like the Opus manager's project roots.
     if (area === "projects" && id && action === "rules" && parts.length === 4) {
-      const root = store.snapshot().projects.find((project) => project.key === id)?.root;
-      if (!root) throw new HttpError(404, `unknown project ${id}`);
+      const root = projectRootOf(id);
       if (method === "GET") {
         sendJson(res, 200, rules.readRules(root));
         return;
@@ -615,6 +630,7 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
 
     if (area === "projects" && id) {
       if (method !== "DELETE" || parts.length !== 3) throw new HttpError(404, "not found");
+      projectRootOf(id);
       const busy = store
         .snapshot()
         .builders.some((builder) => builder.project === id && ACTIVE_BUILDERS.has(builder.state));
@@ -632,6 +648,7 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
     }
 
     if (area === "tasks" && id) {
+      if (!TASK_ID.test(id)) throw new HttpError(400, "bad task id");
       if (method === "GET" && !action && parts.length === 3) {
         const detail = store.detail(id);
         if (!detail) throw new HttpError(404, `unknown task ${id}`);
@@ -639,6 +656,10 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
         return;
       }
       if (method === "GET" && action === "diff" && parts.length === 4) {
+        // Only a task the dashboard shows; its meta names the folders git runs in.
+        if (!store.snapshot().builders.some((builder) => builder.id === id)) {
+          throw new HttpError(404, `unknown task ${id}`);
+        }
         const diff = await store.taskDiff(id);
         if (!diff) throw new HttpError(404, `unknown task ${id}`);
         sendJson(res, 200, diff);
@@ -679,6 +700,7 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
     }
 
     if (area === "opus" && id) {
+      projectRootOf(id);
       if (method === "GET" && action === "sessions" && parts.length === 4) {
         sendJson(res, 200, opus.sessions(id));
         return;

@@ -6,11 +6,13 @@
 // mtime so an unchanged refresh is almost free, and compares each new
 // snapshot with the previous one to emit only what changed.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import * as C from "../../src/core.js";
 import type {
   Action,
   Builder,
+  FileDiff,
   OpusState,
   Plan,
   PlanStep,
@@ -40,6 +42,18 @@ import { createServiceStub } from "./services.ts";
 import type { ServiceBuilder, ServiceProvider } from "./services.ts";
 
 const BRANCH_TTL_MS = 10_000;
+// A failed refresh is logged at most once a minute: the 3 s timer would
+// otherwise fill web.log with the same line.
+const FAIL_LOG_EVERY_MS = 60_000;
+// The untracked side of a task diff: at most this many files, none bigger
+// than this, and this many git processes at a time.
+const UNTRACKED_MAX = 200;
+const UNTRACKED_FILE_MAX = 1024 * 1024;
+const UNTRACKED_CONCURRENCY = 4;
+// Git calls a file binary when its first 8000 bytes hold a NUL byte.
+const BINARY_SNIFF = 8000;
+// Times outside this range are bad data, not dates.
+const TIME_MAX = 253_402_300_799_999; // 9999-12-31
 // A branch that could not be read is not retried on every refresh: inside a
 // folder macOS blocks, each try would otherwise spawn a child every 3 s.
 const BRANCH_FAIL_TTL_MS = 60_000;
@@ -141,6 +155,27 @@ function parseJson(text: string): unknown {
   }
 }
 
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+// The local calendar day of a time, "YYYY-MM-DD", or null for a time that is
+// not a real date. Local, not UTC: "today" is the user's today.
+export function localDay(at: number): string | null {
+  if (!Number.isFinite(at) || at < 0 || at > TIME_MAX) return null;
+  const d = new Date(at);
+  return `${String(d.getFullYear())}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+// Files the dashboard server writes itself under the foreman home. A change
+// there must not trigger a refresh. `name` is relative to the home.
+export function isOwnFile(name: string | null | undefined): boolean {
+  if (!name) return false;
+  const rel = String(name).split(path.sep).join("/");
+  if (rel === "web.log") return true;
+  return ["attachments", "opus"].some((dir) => rel === dir || rel.startsWith(`${dir}/`));
+}
+
 function taskState(raw: string | undefined): TaskState {
   return raw && TASK_STATES.has(raw) ? (raw as TaskState) : "queued";
 }
@@ -149,9 +184,43 @@ function taskState(raw: string | undefined): TaskState {
 // folder must not hang the dashboard. Status is returned instead of thrown
 // because `git diff --no-index` exits 1 when the files differ, which is
 // success here.
-async function gitRead(cwd: string, args: string[], timeoutMs: number): Promise<{ status: number; out: string }> {
+//
+// The output is not trimmed. Diff bodies and NUL-separated file lists need
+// every byte: a trim cuts a last context line that is a single space, and a
+// file name that starts or ends with a space.
+async function gitReadRaw(cwd: string, args: string[], timeoutMs: number): Promise<{ status: number; out: string }> {
   const result = await gitAsync(cwd, args, { timeoutMs });
-  return { status: result.status, out: result.stdout.trim() };
+  return { status: result.status, out: result.stdout };
+}
+
+// What to do with one untracked file before any git runs: diff it, list it
+// as binary, or skip it (too big, gone, or not a plain file).
+function untrackedKind(file: string): "diff" | "binary" | "skip" {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(file);
+  } catch {
+    return "skip";
+  }
+  if (stat.isSymbolicLink()) return "diff";
+  if (!stat.isFile() || stat.size > UNTRACKED_FILE_MAX) return "skip";
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(file, "r");
+    const head = Buffer.alloc(Math.min(BINARY_SNIFF, stat.size));
+    const read = fs.readSync(fd, head, 0, head.length, 0);
+    return head.subarray(0, read).includes(0) ? "binary" : "diff";
+  } catch {
+    return "skip";
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* already closed */
+      }
+    }
+  }
 }
 
 // Same rule as src/snapshot.js: a running builder is stalled once its last
@@ -252,6 +321,10 @@ export interface StoreOptions {
   now?: () => number;
   /** Deadline for one git read; tests shorten it. Default 5 s. */
   gitTimeoutMs?: number;
+  /** One line for web.log. Default: append to <home>/web.log. */
+  log?: (line: string) => void;
+  /** The user's home, where the bench folders live. Tests replace it. */
+  benchHome?: string;
   /**
    * false: build the snapshot later with start(). The HTTP server listens
    * first and reads project data after, so a slow disk can never delay
@@ -329,6 +402,34 @@ export function createStore(options: StoreOptions = {}): Store {
   const branches = new Map<string, { at: number; value: string | null; ttl: number }>();
   const pendingBranches = new Set<string>();
   const sameHome = path.resolve(C.HOME) === home;
+  const benchHome = options.benchHome ?? os.homedir();
+  const isBench = (root: string): boolean => isBenchRoot(root, benchHome);
+  const log =
+    options.log ??
+    ((line: string): void => {
+      try {
+        fs.appendFileSync(path.join(home, "web.log"), `${line}\n`);
+      } catch {
+        /* the log is best effort */
+      }
+    });
+  let lastFailLogAt = -Infinity;
+  // One diff per task at a time: overlapping requests share it.
+  const diffsInFlight = new Map<string, Promise<TaskDiff | null>>();
+
+  // A refresh that throws keeps the last snapshot. Say so in web.log, once a
+  // minute at most.
+  function noteFailure(where: string, error: unknown): void {
+    const at = Date.now();
+    if (at - lastFailLogAt < FAIL_LOG_EVERY_MS) return;
+    lastFailLogAt = at;
+    const detail = error instanceof Error ? error.message : String(error);
+    try {
+      log(`${new Date(at).toISOString()} foreman web server: ${where} failed, keeping the last snapshot: ${detail}`);
+    } catch {
+      /* the log is best effort */
+    }
+  }
 
   let debounce: ReturnType<typeof setTimeout> | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -464,7 +565,8 @@ export function createStore(options: StoreOptions = {}): Store {
       const meta = metaOf(id);
       if (!meta) continue;
       metas.set(id, meta);
-      if (meta.project) projectOf.set(id, C.projectKey(meta.project));
+      const root = str(meta.project);
+      if (root) projectOf.set(id, C.projectKey(root));
     }
 
     // Parsing the log depends on which task belongs to which project.
@@ -473,34 +575,53 @@ export function createStore(options: StoreOptions = {}): Store {
     const parses = new Map<string, OpencodeParse>();
     const questions = new Map<string, Question[]>();
     const doneFiles = new Map<string, DoneFile>();
-    for (const [id, meta] of metas) {
-      const project = projectOf.get(id) ?? "";
-      const eventsFile = path.join(taskDir(id), "events.jsonl");
-      const cwd = str(meta.cwd);
-      const parsed = cache.read(eventsFile, `${project}\n${cwd}`, (text) =>
-        parseOpencode(text, { task: id, project, cwd }),
-      );
-      parses.set(id, parsed ?? emptyParse());
+    // One bad task file is skipped; it must not take the whole snapshot down.
+    const skip = (id: string): void => {
+      metas.delete(id);
+      parses.delete(id);
+      questions.delete(id);
+      doneFiles.delete(id);
+    };
+    for (const [id, meta] of [...metas]) {
+      try {
+        const project = projectOf.get(id) ?? "";
+        const eventsFile = path.join(taskDir(id), "events.jsonl");
+        const cwd = str(meta.cwd);
+        const parsed = cache.read(eventsFile, `${project}\n${cwd}`, (text) =>
+          parseOpencode(text, { task: id, project, cwd }),
+        );
+        parses.set(id, parsed ?? emptyParse());
 
-      questions.set(id, questionsOf(id, project, path.join(taskDir(id), "answers")));
+        questions.set(id, questionsOf(id, project, path.join(taskDir(id), "answers")));
 
-      const doneRaw = cache.read(path.join(taskDir(id), "done.json"), "", parseJson);
-      if (isRec(doneRaw)) doneFiles.set(id, doneRaw as DoneFile);
+        const doneRaw = cache.read(path.join(taskDir(id), "done.json"), "", parseJson);
+        if (isRec(doneRaw)) doneFiles.set(id, doneRaw as DoneFile);
+      } catch {
+        skip(id);
+      }
     }
 
-    const logActions =
-      cache.read(
-        path.join(home, "log.jsonl"),
-        projectSig,
-        (text) => parseForemanLog(text, (task) => projectOf.get(task) ?? null, (root) => C.projectKey(root)),
-      ) ?? [];
+    // The log's actions, and the same actions by task, made once per parse.
+    const parsedLog = cache.read(path.join(home, "log.jsonl"), projectSig, (text) => {
+      const list = parseForemanLog(text, (task) => projectOf.get(task) ?? null, (root) => C.projectKey(root));
+      const byTask = new Map<string, Action[]>();
+      for (const action of list) {
+        if (!action.task) continue;
+        const own = byTask.get(action.task);
+        if (own) own.push(action);
+        else byTask.set(action.task, [action]);
+      }
+      return { list, byTask };
+    });
+    const logActions = parsedLog?.list ?? [];
+    const logByTask = parsedLog?.byTask ?? new Map<string, Action[]>();
 
     const builders: Builder[] = [];
     const serviceBuilders: ServiceBuilder[] = [];
-    for (const [id, meta] of metas) {
+    const builderOf = (id: string, meta: TaskMeta): { builder: Builder; service: ServiceBuilder } => {
       const parsed = parses.get(id) ?? emptyParse();
       const project = projectOf.get(id) ?? "";
-      const ownLog = logActions.filter((a) => a.task === id);
+      const ownLog = logByTask.get(id) ?? [];
       const own = [...parsed.actions, ...ownLog].sort((a, b) => a.at - b.at);
 
       const taskQuestions = questions.get(id) ?? [];
@@ -539,7 +660,7 @@ export function createStore(options: StoreOptions = {}): Store {
       if (str(meta.plan_step)) builder.planStep = str(meta.plan_step);
       const session = str(meta.session);
       const worktree = str(meta.cwd) || undefined;
-      serviceBuilders.push(session ? { session, state: current, cwd: worktree } : { state: current });
+      const service: ServiceBuilder = session ? { session, state: current, cwd: worktree } : { state: current };
       if (session) {
         if (current === "running") {
           try {
@@ -571,7 +692,16 @@ export function createStore(options: StoreOptions = {}): Store {
       }
       const endedAt = parseTime(done?.t) ?? (TERMINAL_STATES.has(current) ? lastActivityAt ?? null : null);
       if (endedAt !== null) builder.endedAt = endedAt;
-      builders.push(builder);
+      return { builder, service };
+    };
+    for (const [id, meta] of [...metas]) {
+      try {
+        const { builder, service } = builderOf(id, meta);
+        builders.push(builder);
+        serviceBuilders.push(service);
+      } catch {
+        skip(id);
+      }
     }
     builders.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 
@@ -581,7 +711,8 @@ export function createStore(options: StoreOptions = {}): Store {
     // today/month spend totals (that money was really spent).
     const benchKeys = new Set<ProjectKey>();
     for (const meta of metas.values()) {
-      if (meta.project && isBenchRoot(meta.project)) benchKeys.add(C.projectKey(meta.project));
+      const root = str(meta.project);
+      if (root && isBench(root)) benchKeys.add(C.projectKey(root));
     }
     const shownBuilders = builders.filter((builder) => !benchKeys.has(builder.project));
 
@@ -600,7 +731,7 @@ export function createStore(options: StoreOptions = {}): Store {
       if (!isRec(raw)) continue;
       const plan = raw as PlanFile;
       const root = str(plan.project);
-      if (!root || isBenchRoot(root)) continue;
+      if (!root || isBench(root)) continue;
       planRoots.push(root);
       plans.push({
         project: C.projectKey(root),
@@ -611,10 +742,13 @@ export function createStore(options: StoreOptions = {}): Store {
     }
     plans.sort((a, b) => a.project.localeCompare(b.project));
 
-    const registered = readProjects(home).filter((entry) => !isBenchRoot(entry.root));
+    const registered = readProjects(home).filter((entry) => !isBench(entry.root));
     const registeredKeys = new Set(registered.map((entry) => C.projectKey(entry.root)));
     const roots = new Set<string>(planRoots);
-    for (const meta of metas.values()) if (meta.project && !isBenchRoot(meta.project)) roots.add(meta.project);
+    for (const meta of metas.values()) {
+      const root = str(meta.project);
+      if (root && !isBench(root)) roots.add(root);
+    }
     for (const entry of registered) roots.add(entry.root);
 
     const projects: Project[] = [];
@@ -664,7 +798,7 @@ export function createStore(options: StoreOptions = {}): Store {
     // tokens a step generated over the time the model spent generating them
     // (see speedOf in parse/opencode.ts); a step with no measurable generation
     // time adds neither.
-    const day = new Date(now).toISOString().slice(0, 10);
+    const day = localDay(now) ?? "";
     const month = day.slice(0, 7);
     const today = zeroBuilderBucket();
     const thisMonth = zeroBuilderBucket();
@@ -680,7 +814,9 @@ export function createStore(options: StoreOptions = {}): Store {
         addBucket(byProject[key], parsed.tokens, parsed.costUsd);
       }
       for (const step of parsed.steps) {
-        const stepDay = new Date(step.at).toISOString().slice(0, 10);
+        // A step with a time that is not a real date counts in no day.
+        const stepDay = localDay(step.at);
+        if (stepDay === null || !day) continue;
         if (stepDay === day) {
           addBucket(today, step.tokens, step.costUsd);
           if (step.genMs > 0) {
@@ -802,6 +938,25 @@ export function createStore(options: StoreOptions = {}): Store {
   function changed(prev: BuildState, next: BuildState): ServerEvent[] {
     const events: ServerEvent[] = [];
 
+    // There is no event for a removed project, builder or plan. When one goes,
+    // send the whole snapshot (the client replaces its state with it), then
+    // the new actions, which the snapshot does not carry.
+    const gone = <T>(before: T[], after: T[], keyOf: (item: T) => string): boolean => {
+      const kept = new Set(after.map(keyOf));
+      return before.some((item) => !kept.has(keyOf(item)));
+    };
+    if (
+      gone(prev.snap.projects, next.snap.projects, (p) => p.key) ||
+      gone(prev.snap.builders, next.snap.builders, (b) => b.id) ||
+      gone(prev.snap.plans, next.snap.plans, (p) => p.project)
+    ) {
+      events.push({ type: "snapshot", data: next.snap });
+      for (const action of next.actions) {
+        if (!prev.actionIds.has(action.id)) events.push({ type: "action", data: action });
+      }
+      return events;
+    }
+
     const prevProjects = new Map(prev.snap.projects.map((p) => [p.key, p]));
     for (const project of next.snap.projects) {
       const before = prevProjects.get(project.key);
@@ -858,7 +1013,13 @@ export function createStore(options: StoreOptions = {}): Store {
   function refresh(): void {
     if (closed) return;
     const previous = state;
-    const next = build();
+    let next: BuildState;
+    try {
+      next = build();
+    } catch (error) {
+      noteFailure("refresh", error);
+      return;
+    }
     state = next;
     emit(changed(previous, next));
     try {
@@ -880,7 +1041,12 @@ export function createStore(options: StoreOptions = {}): Store {
   function start(): void {
     if (started || closed) return;
     started = true;
-    state = build();
+    // A failed first build keeps the empty state; the timer tries again.
+    try {
+      state = build();
+    } catch (error) {
+      noteFailure("first load", error);
+    }
     try {
       unsubscribeOpus = opus.subscribe((event) => emit([event]));
     } catch {
@@ -899,7 +1065,11 @@ export function createStore(options: StoreOptions = {}): Store {
 
     if (options.watch !== false) {
       try {
-        watcher = fs.watch(home, { recursive: true }, () => schedule());
+        // The server's own writes (its log, uploads, Opus files) are not
+        // foreman state; reacting to them would refresh in a loop.
+        watcher = fs.watch(home, { recursive: true }, (_event, name) => {
+          if (!isOwnFile(name)) schedule();
+        });
         watcher.on("error", () => {});
         watcher.unref?.();
       } catch {
@@ -908,6 +1078,119 @@ export function createStore(options: StoreOptions = {}): Store {
       timer = setInterval(() => refresh(), 3000);
       timer.unref?.();
     }
+  }
+
+  // A diff text cut to DIFF_MAX at a line end.
+  function capped(raw: string): { text: string; truncated: boolean } {
+    if (raw.length <= DIFF_MAX) return { text: raw, truncated: false };
+    const cut = raw.lastIndexOf("\n", DIFF_MAX);
+    return { text: raw.slice(0, cut > 0 ? cut : DIFF_MAX), truncated: true };
+  }
+
+  // Every untracked, not-ignored file of a worktree as an added file. At most
+  // UNTRACKED_MAX files; a file over UNTRACKED_FILE_MAX is left out; a binary
+  // file is listed without running git; the rest run UNTRACKED_CONCURRENCY at
+  // a time. `used` is the diff size already spent on the tracked side.
+  async function untrackedDiffs(worktree: string, used: number): Promise<{ files: FileDiff[]; truncated: boolean }> {
+    const listed = await gitReadRaw(worktree, ["ls-files", "--others", "--exclude-standard", "-z"], gitTimeoutMs);
+    const all = listed.status === 0 ? listed.out.split("\0").filter(Boolean) : [];
+    let truncated = all.length > UNTRACKED_MAX;
+    const list = all.slice(0, UNTRACKED_MAX);
+    const results: (FileDiff[] | null)[] = list.map(() => null);
+    const sizes: number[] = list.map(() => 0);
+    let size = used;
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < list.length && size < DIFF_MAX) {
+        const index = next++;
+        const file = list[index];
+        const kind = untrackedKind(path.join(worktree, file));
+        if (kind === "skip") {
+          truncated = true;
+          continue;
+        }
+        if (kind === "binary") {
+          results[index] = [{ path: file, status: "added", additions: 0, deletions: 0, binary: true, hunks: [] }];
+          continue;
+        }
+        // --no-index exits 1 when the files differ, which is the normal
+        // case; anything else is a file git could not read.
+        const one = await gitReadRaw(worktree, ["diff", "--no-index", "--", DEV_NULL, file], gitTimeoutMs);
+        if (one.status !== 0 && one.status !== 1) {
+          truncated = true;
+          continue;
+        }
+        if (one.out) {
+          results[index] = parseUnifiedDiff(one.out);
+          sizes[index] = one.out.length;
+          size += one.out.length;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(UNTRACKED_CONCURRENCY, list.length) }, () => worker()));
+    if (next < list.length) truncated = true;
+
+    // In list order, and never past DIFF_MAX in all.
+    const files: FileDiff[] = [];
+    let total = used;
+    for (let index = 0; index < list.length; index++) {
+      const result = results[index];
+      if (!result) continue;
+      if (total >= DIFF_MAX) {
+        truncated = true;
+        break;
+      }
+      files.push(...result);
+      total += sizes[index];
+    }
+    return { files, truncated };
+  }
+
+  async function computeDiff(taskId: string): Promise<TaskDiff | null> {
+    const meta = metaOf(taskId);
+    if (!meta) return null;
+    const empty: TaskDiff = { task: taskId, files: [], truncated: false };
+    const project = str(meta.project);
+    const branch = str(meta.branch);
+    const base = str(meta.base);
+    const mergeCommit = str(meta.mergeCommit);
+    const current = taskState(meta.state);
+    const finish = (raw: string): TaskDiff => {
+      const { text, truncated } = capped(raw);
+      return { task: taskId, files: parseUnifiedDiff(text), truncated };
+    };
+    // A merged task has no branch left to diff; its merge commit is the task.
+    // ^1 is the first parent, so both a --no-ff merge and a squash merge give
+    // exactly the task's change.
+    if (project && current === "merged" && mergeCommit) {
+      const merged = await gitReadRaw(project, ["diff", `${mergeCommit}^1..${mergeCommit}`], gitTimeoutMs);
+      if (merged.status === 0) return finish(merged.out);
+      /* the commit is gone; fall back to the worktree or branch diff below */
+    }
+    // A live worktree is the task: its tracked changes against the base
+    // commit (committed or not) plus every untracked, not-ignored file. This
+    // path only reads, so a refresh of the Diffs pane cannot commit for a
+    // running builder or touch its index. A scout runs in the project itself
+    // and has no branch, so it keeps the empty diff it had before.
+    const worktree = str(meta.cwd);
+    const ownWorktree = worktree !== "" && (project === "" || path.resolve(worktree) !== path.resolve(project));
+    if (base && branch && ownWorktree && current !== "merged" && current !== "discarded" && isDirectory(worktree)) {
+      const tracked = await gitReadRaw(worktree, ["diff", base], gitTimeoutMs);
+      if (tracked.status === 0) {
+        const head = capped(tracked.out);
+        const files = parseUnifiedDiff(head.text);
+        if (head.truncated) return { task: taskId, files, truncated: true };
+        const rest = await untrackedDiffs(worktree, head.text.length);
+        return { task: taskId, files: [...files, ...rest.files], truncated: rest.truncated };
+      }
+    }
+    if (!project || !branch || !base) return empty;
+    // No worktree left (a merged or removed one): the branch still holds the
+    // committed work. base...HEAD is the old fallback for a deleted branch.
+    const committed = await gitReadRaw(project, ["diff", `${base}..${branch}`], gitTimeoutMs);
+    if (committed.status === 0) return finish(committed.out);
+    const reached = await gitReadRaw(project, ["diff", `${base}...HEAD`], gitTimeoutMs);
+    return reached.status === 0 ? finish(reached.out) : empty;
   }
 
   state = emptyState();
@@ -947,75 +1230,15 @@ export function createStore(options: StoreOptions = {}): Store {
       return list.slice(Math.max(0, list.length - limit));
     },
 
-    async taskDiff(taskId: string): Promise<TaskDiff | null> {
-      const meta = metaOf(taskId);
-      if (!meta) return null;
-      const empty: TaskDiff = { task: taskId, files: [], truncated: false };
-      const project = str(meta.project);
-      const branch = str(meta.branch);
-      const base = str(meta.base);
-      const mergeCommit = str(meta.mergeCommit);
-      const state = taskState(meta.state);
-      const finish = (raw: string, forcedTruncated = false): TaskDiff => {
-        let truncated = forcedTruncated;
-        let text = raw;
-        if (text.length > DIFF_MAX) {
-          truncated = true;
-          const cut = text.lastIndexOf("\n", DIFF_MAX);
-          text = text.slice(0, cut > 0 ? cut : DIFF_MAX);
-        }
-        return { task: taskId, files: parseUnifiedDiff(text), truncated };
-      };
-      // A merged task has no branch left to diff; its merge commit is the task.
-      // ^1 is the first parent, so both a --no-ff merge and a squash merge give
-      // exactly the task's change.
-      if (project && state === "merged" && mergeCommit) {
-        const merged = await gitRead(project, ["diff", `${mergeCommit}^1..${mergeCommit}`], gitTimeoutMs);
-        if (merged.status === 0) return finish(merged.out);
-        /* the commit is gone; fall back to the worktree or branch diff below */
-      }
-      // A live worktree is the task: its tracked changes against the base
-      // commit (committed or not) plus every untracked, not-ignored file. This
-      // path only reads, so a refresh of the Diffs pane cannot commit for a
-      // running builder or touch its index. A scout runs in the project itself
-      // and has no branch, so it keeps the empty diff it had before.
-      const worktree = str(meta.cwd);
-      const ownWorktree = worktree !== "" && (project === "" || path.resolve(worktree) !== path.resolve(project));
-      if (base && branch && ownWorktree && state !== "merged" && state !== "discarded" && isDirectory(worktree)) {
-        const tracked = await gitRead(worktree, ["diff", base], gitTimeoutMs);
-        if (tracked.status === 0) {
-          const parts = tracked.out ? [tracked.out] : [];
-          let size = tracked.out.length;
-          let truncated = false;
-          const listed = await gitRead(worktree, ["ls-files", "--others", "--exclude-standard", "-z"], gitTimeoutMs);
-          const untracked = listed.status === 0 ? listed.out.split("\0").filter(Boolean) : [];
-          for (const file of untracked) {
-            if (size >= DIFF_MAX) {
-              truncated = true;
-              break;
-            }
-            // --no-index exits 1 when the files differ, which is the normal
-            // case; anything else is a file too big to read.
-            const one = await gitRead(worktree, ["diff", "--no-index", "--", DEV_NULL, file], gitTimeoutMs);
-            if (one.status !== 0 && one.status !== 1) {
-              truncated = true;
-              continue;
-            }
-            if (one.out) {
-              parts.push(one.out);
-              size += one.out.length + 1;
-            }
-          }
-          return finish(parts.join("\n"), truncated);
-        }
-      }
-      if (!project || !branch || !base) return empty;
-      // No worktree left (a merged or removed one): the branch still holds the
-      // committed work. base...HEAD is the old fallback for a deleted branch.
-      const committed = await gitRead(project, ["diff", `${base}..${branch}`], gitTimeoutMs);
-      if (committed.status === 0) return finish(committed.out);
-      const reached = await gitRead(project, ["diff", `${base}...HEAD`], gitTimeoutMs);
-      return reached.status === 0 ? finish(reached.out) : empty;
+    taskDiff(taskId: string): Promise<TaskDiff | null> {
+      // Overlapping requests for one task share the git work already running.
+      const running = diffsInFlight.get(taskId);
+      if (running) return running;
+      const promise = computeDiff(taskId).finally(() => {
+        diffsInFlight.delete(taskId);
+      });
+      diffsInFlight.set(taskId, promise);
+      return promise;
     },
 
     refresh,

@@ -70,6 +70,20 @@ test("a project key with path parts is refused", () => {
   withHome((dir) => {
     const uploads = createUploads({ home: dir });
     assert.throws(() => uploads.save("../escape", "a.png", "image/png", PNG.toString("base64")), /bad project key/);
+    assert.throws(() => uploads.save("not-a-key", "a.png", "image/png", PNG.toString("base64")), /bad project key/);
+    assert.equal(fs.existsSync(path.join(dir, "attachments")), false, "nothing is written");
+
+    // An index outside the attachments folder must never be read through a
+    // key with path parts.
+    fs.mkdirSync(path.join(dir, "escape"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "escape", "secret.txt"), "secret\n");
+    fs.writeFileSync(
+      path.join(dir, "escape", "index.json"),
+      JSON.stringify({ files: [{ id: "abc", name: "secret.txt", type: "text/plain", size: 7, file: "secret.txt" }] }),
+    );
+    assert.throws(() => uploads.resolve("../escape", ["abc"]), /bad project key/);
+    assert.throws(() => uploads.resolve("../escape", []), /bad project key/);
+    assert.throws(() => uploads.get("../escape", "abc"), /bad project key/);
   });
 });
 

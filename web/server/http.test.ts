@@ -221,7 +221,7 @@ test("a known task action calls ops and returns ok", async () => {
 });
 
 test("an unknown task is a 400 with a message", async () => {
-  const res = await fetch(`${server.url}/api/tasks/nosuchtask/stop`, {
+  const res = await fetch(`${server.url}/api/tasks/tnosuchtask/stop`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: "{}",
@@ -292,14 +292,15 @@ test("POST /api/uploads stores the file and a message id resolves to it", async 
   assert.equal(last.attachments[0].id, attachment.id);
   assert.equal(last.attachments[0].path, attachment.path);
 
-  // The id belongs to one project: from another one it is unknown.
+  // A project the dashboard does not list is a 404 before any lookup. (That
+  // an id belongs to one project only is pinned in uploads.test.ts.)
   const elsewhere = await fetch(`${server.url}/api/opus/ffffffffffff/message`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ text: "look", attachments: [attachment.id] }),
   });
-  assert.equal(elsewhere.status, 400);
-  assert.match(((await elsewhere.json()) as { error: string }).error, /unknown attachment/);
+  assert.equal(elsewhere.status, 404);
+  assert.match(((await elsewhere.json()) as { error: string }).error, /unknown project/);
 
   const unknown = await fetch(`${server.url}/api/opus/${key}/message`, {
     method: "POST",
@@ -391,8 +392,46 @@ test("GET /api/tasks/:id returns the detail, unknown ids 404", async () => {
   assert.match(detail.spec, /Spec for thttp/);
   assert.equal(detail.questions.length, 1);
 
-  const missing = await fetch(`${server.url}/api/tasks/nosuchtask`);
+  const missing = await fetch(`${server.url}/api/tasks/tnosuchtask`);
   assert.equal(missing.status, 404);
+});
+
+test("ids from the URL are checked before they reach a file path: 400 for a bad shape, 404 for unknown", async () => {
+  const json = { "content-type": "application/json" };
+  const changesBefore = settingsChanges.length;
+  const sentBefore = sent.length;
+  const homeBefore = fs.readdirSync(home).sort();
+  const outside = path.join(path.dirname(home), "escape");
+
+  const cases: { url: string; init?: RequestInit; status: number }[] = [
+    { url: "/api/opus/..%2F..%2Fescape/settings", init: { method: "POST", headers: json, body: JSON.stringify({ effort: "low" }) }, status: 400 },
+    { url: "/api/opus/..%2F/sessions", status: 400 },
+    { url: "/api/opus/..%2F..%2Fescape/message", init: { method: "POST", headers: json, body: JSON.stringify({ text: "hi" }) }, status: 400 },
+    { url: "/api/opus/ffffffffffff/settings", init: { method: "POST", headers: json, body: JSON.stringify({ effort: "low" }) }, status: 404 },
+    { url: "/api/opus/ffffffffffff/new", init: { method: "POST", headers: json, body: "{}" }, status: 404 },
+    { url: "/api/projects/..%2F..%2Fescape/rules", status: 400 },
+    { url: "/api/projects/..%2F..%2Fescape/rules", init: { method: "POST", headers: json, body: JSON.stringify({ text: "x" }) }, status: 400 },
+    { url: "/api/projects/ffffffffffff/rules", init: { method: "POST", headers: json, body: JSON.stringify({ text: "x" }) }, status: 404 },
+    { url: "/api/projects/..%2F", init: { method: "DELETE" }, status: 400 },
+    { url: "/api/projects/ffffffffffff", init: { method: "DELETE" }, status: 404 },
+    { url: "/api/tasks/..%2F..%2Fescape", status: 400 },
+    { url: "/api/tasks/..%2F..%2Fescape/diff", status: 400 },
+    { url: "/api/tasks/tnosuchtask/diff", status: 404 },
+    { url: "/api/tasks/..%2Fx/stop", init: { method: "POST", headers: json, body: "{}" }, status: 400 },
+    { url: "/api/uploads", init: { method: "POST", headers: json, body: JSON.stringify({ project: "../escape", name: "a.txt", data: "aGk=" }) }, status: 400 },
+    { url: "/api/uploads", init: { method: "POST", headers: json, body: JSON.stringify({ project: "ffffffffffff", name: "a.txt", data: "aGk=" }) }, status: 404 },
+  ];
+  for (const item of cases) {
+    const res = await fetch(`${server.url}${item.url}`, item.init);
+    assert.equal(res.status, item.status, `${item.init?.method ?? "GET"} ${item.url}`);
+    await res.body?.cancel();
+  }
+
+  assert.equal(settingsChanges.length, changesBefore, "no settings reached the provider");
+  assert.equal(sent.length, sentBefore, "no message reached the provider");
+  assert.deepEqual(fs.readdirSync(home).sort(), homeBefore, "nothing new under the foreman home");
+  assert.equal(fs.existsSync(outside), false, "nothing outside the foreman home");
+  assert.equal(fs.existsSync(path.join(home, "attachments", "ffffffffffff")), false);
 });
 
 test("GET /api/actions filters and keeps the newest last", async () => {

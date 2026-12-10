@@ -338,9 +338,18 @@ function addBucket(target: UsageBucket, tokens: Tokens, costUsd: number): void {
   target.costUsd += costUsd;
 }
 
+// The local calendar day of a time, "YYYY-MM-DD": "today" is the user's
+// today, not UTC's. A time that is not a real date has no day ("").
 function dayOf(at: number): string {
-  return new Date(at).toISOString().slice(0, 10);
+  if (!Number.isFinite(at) || at < 0 || at > 253_402_300_799_999) return "";
+  const d = new Date(at);
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  return `${String(d.getFullYear())}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
+
+// A project key is 12 hex characters (core.projectKey). It names files under
+// ~/.foreman/opus, so nothing else may reach the file system.
+const PROJECT_KEY = /^[0-9a-f]{12}$/;
 
 // ── what the child process is allowed to see ──
 
@@ -577,6 +586,8 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
   }
 
   function persistState(rt: Runtime): void {
+    // Only a project the dashboard knows gets a state file.
+    if (!PROJECT_KEY.test(rt.project) || options.projectRoot(rt.project) === null) return;
     const sessions = [...rt.sessions.values()].sort((a, b) => b.lastAt - a.lastAt || a.id.localeCompare(b.id));
     try {
       fs.mkdirSync(dir, { recursive: true });
@@ -595,9 +606,16 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     }
   }
 
+  // A project's runtime. A key that is not a project key is refused before
+  // it can name a file. A key projectRoot() does not know gets a runtime that
+  // is read from disk but not kept, so a stray key never stays in memory and
+  // never writes (see persistState). A state lookup for a project the store
+  // has not published yet still works that way.
   function ensureRuntime(project: ProjectKey): Runtime {
+    if (!PROJECT_KEY.test(project)) throw new Error(`bad project key ${JSON.stringify(project)}`);
     const known = runtimes.get(project);
     if (known) return known;
+    const keep = options.projectRoot(project) !== null;
 
     const rt: Runtime = {
       project,
@@ -628,7 +646,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
       pending: new Map(),
       idleTimer: null,
     };
-    runtimes.set(project, rt);
+    if (keep) runtimes.set(project, rt);
 
     // The state file names the current session, remembers titles and holds the
     // model and effort the next process spawns with; the files on disk add any
@@ -692,6 +710,14 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
         });
       }
     }
+    return rt;
+  }
+
+  // The runtime of a project the dashboard knows, for a change that must be
+  // saved. An unknown project is an error, not a silent no-op.
+  function knownRuntime(project: ProjectKey): Runtime {
+    const rt = ensureRuntime(project);
+    if (options.projectRoot(project) === null) throw new Error(`unknown project ${project}`);
     return rt;
   }
 
@@ -1404,7 +1430,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
   // the process now so the next message resumes with the new flags. Mid-turn:
   // stop when the turn ends.
   async function setSettings(project: ProjectKey, settings: OpusSettings): Promise<string> {
-    const rt = ensureRuntime(project);
+    const rt = knownRuntime(project);
     if (settings.model === undefined && settings.effort === undefined && settings.permissionMode === undefined) {
       throw new Error("model, effort or permissionMode is required");
     }
@@ -1459,7 +1485,7 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
   }
 
   async function newSession(project: ProjectKey): Promise<string> {
-    const rt = ensureRuntime(project);
+    const rt = knownRuntime(project);
     killProcess(rt, "new");
     clearPending(rt);
     rt.current = null;
@@ -1609,12 +1635,13 @@ export function createOpusManager(options: OpusManagerOptions): OpusManager {
     for (const name of names) {
       if (!name.endsWith(".jsonl")) continue;
       const dot = name.indexOf(".");
-      if (dot > 0) keys.add(name.slice(0, dot));
+      if (dot > 0 && PROJECT_KEY.test(name.slice(0, dot))) keys.add(name.slice(0, dot));
     }
     return [...keys];
   }
 
   function actions(query: ActionQuery = {}): Action[] {
+    if (query.project !== undefined && !PROJECT_KEY.test(query.project)) return [];
     const projects = query.project ? [query.project] : knownProjects();
     const list: Action[] = [];
     for (const project of projects) {

@@ -999,6 +999,89 @@ test("the context window falls back to the model table when no result reports on
   }
 });
 
+test("a key that is not a project key is refused, and an unknown project never writes a state file", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-opus-keys-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-opus-keys-root-"));
+  const manager = createOpusManager({
+    home,
+    projectRoot: (project) => (project === KEY ? root : null),
+    claudePath: fakeCli,
+    idleMs: 0,
+  });
+  try {
+    const escape = "../../escape";
+    assert.throws(() => manager.sessions(escape), /bad project key/);
+    assert.throws(() => manager.states([escape]), /bad project key/);
+    await assert.rejects(manager.setSettings(escape, { effort: "low" }), /bad project key/);
+    await assert.rejects(manager.newSession(escape), /bad project key/);
+    await assert.rejects(manager.send(escape, "hi"), /bad project key/);
+    assert.deepEqual(manager.actions({ project: escape }), []);
+
+    const unknown = "ffffffffffff";
+    assert.equal(manager.states([unknown])[0].phase, "offline", "a state lookup still answers");
+    await assert.rejects(manager.setSettings(unknown, { effort: "low" }), /unknown project/);
+    await assert.rejects(manager.newSession(unknown), /unknown project/);
+    await assert.rejects(manager.send(unknown, "hi"), /unknown project/);
+
+    const written = fs.existsSync(path.join(home, "opus")) ? fs.readdirSync(path.join(home, "opus")) : [];
+    assert.deepEqual(written, [], "no state file for a stray key");
+    assert.equal(fs.existsSync(path.join(path.dirname(home), "escape.json")), false);
+
+    // The known project still saves its settings.
+    await manager.setSettings(KEY, { effort: "low" });
+    assert.ok(fs.existsSync(path.join(home, "opus", `${KEY}.json`)));
+  } finally {
+    await manager.close();
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Opus today and month are local days, not UTC days", async () => {
+  const savedTz = process.env.TZ;
+  // UTC+14 all year: local 13:00 is 23:00 UTC the day before.
+  process.env.TZ = "Pacific/Kiritimati";
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-opus-tz-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "foreman-opus-tz-root-"));
+  try {
+    const now = new Date(2026, 5, 15, 23, 0).getTime();
+    const at = new Date(2026, 5, 15, 13, 0).getTime();
+    assert.notEqual(new Date(now).toISOString().slice(0, 10), new Date(at).toISOString().slice(0, 10), "different UTC days");
+    fs.mkdirSync(path.join(home, "opus"), { recursive: true });
+    const line = (value: unknown): string => JSON.stringify(value) + "\n";
+    fs.writeFileSync(
+      path.join(home, "opus", `${KEY}.sess-tz.jsonl`),
+      line({ type: "system", subtype: "init", session_id: "sess-tz", model: "claude-opus-5-5", t: at - 2000 }) +
+        line({
+          type: "assistant",
+          t: at - 1000,
+          message: {
+            id: "msg_tz",
+            role: "assistant",
+            content: [{ type: "text", text: "hi" }],
+            usage: { input_tokens: 10, output_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+            stop_reason: "end_turn",
+          },
+        }) +
+        line({ type: "result", subtype: "success", t: at, total_cost_usd: 0.5 }),
+    );
+    const manager = createOpusManager({ home, projectRoot: () => root, claudePath: fakeCli, idleMs: 0, now: () => now });
+    try {
+      const usage = manager.usage();
+      assert.equal(usage.today.tokens.output, 2, "the message ran today in local time");
+      assert.equal(usage.today.costUsd, 0.5);
+      assert.equal(usage.month.costUsd, 0.5);
+    } finally {
+      await manager.close();
+    }
+  } finally {
+    if (savedTz === undefined) delete process.env.TZ;
+    else process.env.TZ = savedTz;
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("the idle timeout is 60 minutes unless FOREMAN_IDLE_MIN says otherwise", () => {
   assert.equal(idleMsFrom({}), 60 * 60_000);
   assert.equal(idleMsFrom({ FOREMAN_IDLE_MIN: "5" }), 5 * 60_000);
