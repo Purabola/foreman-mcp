@@ -493,13 +493,16 @@ async function flushWakes($: $): Promise<boolean> {
 
 // ── turning foreman mode on and off ──
 
-/** Owner mode for this session: claim the project, open the pane, start the watcher. */
-function activate($: $): Promise<boolean> {
+/** Owner mode for this session: claim the project, open the pane, start the watcher.
+ * `project` is the absolute project path a plan/delegate call names; without one the
+ * session's folder is claimed. A session in a folder that is no repo (~/Downloads)
+ * that delegates to another repo then still gets the plugin. */
+function activate($: $, project?: string): Promise<boolean> {
   if (activating) return activating
   activating = (async () => {
     const cur = await read($, mode)
     if (cur.role === 'owner') { await ensureWatcher($, cur); return true }
-    const cwd = await $.session.cwd()
+    const cwd = project || (await $.session.cwd())
     const session = await $.session.id()
     const now = await $.clock.now()
     // A claim here just failed (not a repo, say): no second try and no second toast yet.
@@ -756,7 +759,7 @@ export const register: Register = on => {
         }
         return ran
       }
-      if (!(await mayTurnOn($)) || !(await activate($))) return next(e)
+      if (!(await mayTurnOn($)) || !(await activate($, projectOf(e as unknown as Record<string, unknown>)))) return next(e)
       const before = (await read($, board))?.tasks.map(t => t.id) ?? null
       const ran = await next(e)
       if (!CARD_TOOLS.has(tool) || ran.deny !== undefined || ran.isError) return ran
@@ -923,6 +926,12 @@ function isScout(input: Record<string, unknown>) {
   if (input.mode === 'scout') return true
   const tasks = input.tasks
   return Array.isArray(tasks) && tasks.length > 0 && tasks.every(t => (t as { mode?: unknown } | null)?.mode === 'scout')
+}
+
+/** The absolute project path a plan/delegate call names, if any. */
+function projectOf(input: Record<string, unknown>): string | undefined {
+  const p = typeof input.project === 'string' ? trimSlash(input.project.trim()) : ''
+  return p.startsWith('/') ? p : undefined
 }
 
 /** The call names a project path outside this session's repo. */

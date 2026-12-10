@@ -765,3 +765,17 @@ test('the replay text is cut to the new events, keeps the open questions block, 
   // Parts that do not name their event's task: whole text.
   expect(eventsSubset(`${QUESTION_TEXT}\n\n---\n\n${DONE_TEXT}`, evs, new Set([1]))).toBe(`${QUESTION_TEXT}\n\n---\n\n${DONE_TEXT}`)
 })
+
+test('a session outside any repo claims the project a delegate call names', async ($, on) => {
+  const { rec, ctl } = engine(on)
+  // The session folder (/repo here, ~/Downloads in real use) is no repo; the named project is.
+  ctl.snap = argv => (argv.includes('own') && argv.includes('/repo') ? { ok: false, error: 'not a git repo' } : { ok: true })
+  on('tool.call', () => ({ result: {}, text: 'tsort0001  started  Cap the folder menu\nCall wait_any to get questions and results.' }))
+  const ran = await $.tool.call({ tool: 'mcp__foreman__delegate_batch', project: '/work/sorter/', tasks: [] } as never)
+  expect(rec.runs.some(r => r.includes('own') && r.includes('/work/sorter') && !r.includes('/work/sorter/'))).toBe(true)
+  expect(rec.runs.some(r => r.includes('own') && r.includes('/repo'))).toBe(false)
+  expect(rec.toasts.length).toBe(0)
+  expect(rec.watchers.length).toBe(1)
+  expect(JSON.stringify(rec.watchers[0])).toContain('/work/sorter')
+  expect(ran.context?.some(c => c.includes('Do not call wait_any'))).toBe(true)
+})
