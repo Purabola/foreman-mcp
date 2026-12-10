@@ -263,6 +263,10 @@ function textAction(
   return action;
 }
 
+// The fastest generation speed taken as real for one step. Builder models stream
+// at roughly 50-400 tok/s; anything far above that is a timing artefact.
+export const MAX_GEN_TOK_PER_SEC = 1000;
+
 export function parseOpencode(raw: string, ctx: { task: string; project: ProjectKey; cwd?: string }): OpencodeParse {
   const tokens: Tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
   const outputSamples: OpencodeParse["outputSamples"] = [];
@@ -305,7 +309,7 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
   };
 
   // Generation time of the step that just finished. speedOf documents why.
-  const generationMs = (finish: number): number => {
+  const generationMs = (finish: number, windowOnly = false): number => {
     const parts = [...stepParts.values()];
 
     // Old logs (no reasoning/text part times): the step window minus the short
@@ -336,7 +340,7 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
     // starting at the first reasoning/text part start. Prefill before the
     // first delta and the time a short tool ran are outside that union.
     const meaningful = parts.filter((part) => part.kind === "text");
-    if (!meaningful.length) return fallback();
+    if (windowOnly || !meaningful.length) return fallback();
     const start = Math.min(...meaningful.map((part) => part.start));
     const spans = parts
       .filter((part) => part.kind !== "short")
@@ -398,7 +402,9 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
     }
 
     if (type === "step_finish") {
-      const stepGenMs = generationMs(at);
+      let stepGenMs = generationMs(at);
+      const stepWindowMs = generationMs(at, true); // before the step's parts are reset below
+      const stepRawMs = stepStart === null ? 0 : Math.max(0, at - stepStart);
       stepStart = null;
       stepParts = new Map();
       const stepCost = num(part.cost);
@@ -418,6 +424,16 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
       tokens.cacheRead += stepTokens.cacheRead;
       tokens.cacheWrite += stepTokens.cacheWrite;
       const generated = stepTokens.output + stepTokens.reasoning;
+      // A provider that sends reasoning or text in one block leaves part windows
+      // of a few ms, so the part-based time gives rates like 500,000 tok/s. Then
+      // use the step's window minus tool time, else the whole step window; if
+      // even that is implausible, leave the step out of the speed figures (its
+      // tokens still count).
+      if (stepGenMs > 0 && generated > 0 && generated / (stepGenMs / 1000) > MAX_GEN_TOK_PER_SEC) {
+        const plausible = (ms: number) => ms > 0 && generated / (ms / 1000) <= MAX_GEN_TOK_PER_SEC;
+        // The step window minus tool time, else the whole step window (a lower bound on speed).
+        stepGenMs = plausible(stepWindowMs) ? stepWindowMs : plausible(stepRawMs) ? stepRawMs : 0;
+      }
       if (stepGenMs > 0 && generated > 0) {
         genMs += stepGenMs;
         genOutput += generated;

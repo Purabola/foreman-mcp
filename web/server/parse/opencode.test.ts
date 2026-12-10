@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { parseOpencode, speedOf } from "./opencode.ts";
+import { MAX_GEN_TOK_PER_SEC, parseOpencode, speedOf } from "./opencode.ts";
 import type { OpencodeParse } from "./opencode.ts";
 
 const CTX = { task: "tm1", project: "abcdef123456" };
@@ -469,4 +469,27 @@ test("the recorded fixture parses into every tool kind we found", () => {
   }
   const ats = parsed.actions.map((a) => a.at);
   assert.deepEqual(ats, [...ats].sort((x, y) => x - y), "oldest first");
+});
+
+test("a step whose text arrived in one block uses the step window, or is left out of the speed", () => {
+  // The provider sent 2000 tokens as one block: a 2 ms text window would read
+  // as 1,000,000 tok/s. The step's own window (10 s) gives 200 tok/s.
+  const step = (finish: number, output: number) =>
+    jsonl(
+      { type: "step_start", timestamp: 1000, part: { id: "s1" } },
+      { type: "text", timestamp: finish - 10, part: { id: "p1", text: "all at once", time: { start: finish - 12, end: finish - 10 } } },
+      { type: "step_finish", timestamp: finish, part: { cost: 0, tokens: { input: 10, output, reasoning: 0 } } },
+    );
+  const ok = parseOpencode(step(11_000, 2000), CTX);
+  assert.equal(ok.genMs, 10_000);
+  assert.equal(ok.outputSamples.length, 1);
+  assert.ok((speedOf(ok, 11_500).recentTokPerSec ?? 0) <= MAX_GEN_TOK_PER_SEC);
+
+  // Even the step window is implausible (5000 tokens in 1 s): no speed sample,
+  // but the tokens still count.
+  const bad = parseOpencode(step(2000, 5000), CTX);
+  assert.equal(bad.genMs, 0);
+  assert.equal(bad.outputSamples.length, 0);
+  assert.equal(bad.tokens.output, 5000);
+  assert.deepEqual(speedOf(bad, 2500), { avgTokPerSec: null, recentTokPerSec: null });
 });
