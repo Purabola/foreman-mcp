@@ -5,14 +5,15 @@
 import { atom, read, update } from 'claude-code'
 import type { Child, EngineInterface, Register, Timer } from 'claude-code'
 
-import type { Batch, Board, EditWarning, Finish, Mode, QuestionCard, Role } from '../types'
+import type { Batch, Board, EditWarning, Finish, Mode, QuestionCard, Role, Task } from '../types'
 import {
-  batchCard, compactCard, editWarning, eventRows, pane, questionCard, summaryLine, widget,
+  batchCard, compactCard, editWarning, eventRows, notHereLine, pane, questionCard, summaryLine, widget,
   type Ui,
 } from './draw'
 import {
-  AFTER_DELEGATE, NODE, PANE, SNAP, WAIT_MODE, WAKE_MS, WATCH, WEB, answerText, batchDone, eventLines,
-  isFinished, parseLine, relPath, rowId, runTasks, splitLines, statusText, summaryText, taskIdsFromResult, totalsOf, wakeText,
+  AFTER_DELEGATE, FINISH_QUIET_MS, NODE, ORPHAN_MS, PANE, SNAP, WAIT_MODE, WAKE_MS, WAKE_RETRY_MS, WATCH, WEB,
+  answerText, batchDone, batchOrphan, eventLines, hasPlan, isFinished, ownerFresh, parseLine, relPath, rowId,
+  runTasks, splitLines, statusText, summaryText, taskIdsFromResult, totalsOf, wakeText,
 } from './model'
 
 type $ = EngineInterface
@@ -34,20 +35,43 @@ const noteFor = atom({ plugin: 'foreman', key: 'noteFor' } as const, null as str
 const flash = atom({ plugin: 'foreman', key: 'flash' } as const, null as string | null)
 /** The watcher's last error, one line. */
 const error = atom({ plugin: 'foreman', key: 'error' } as const, null as string | null)
+/** Typed answers not sent yet, by card id: they outlive a reload. */
+const drafts = atom({ plugin: 'foreman', key: 'drafts' } as const, {} as Record<string, string>, { shape: 'drafts-1' })
 
 const START_TOOLS = new Set(['mcp__foreman__plan', 'mcp__foreman__delegate', 'mcp__foreman__delegate_batch'])
 const CARD_TOOLS = new Set(['mcp__foreman__delegate', 'mcp__foreman__delegate_batch'])
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit'])
 const MAX_RETRIES = 3
+/** A watcher that ran this long and sent a board counts as healthy: its retries start over. */
+const HEALTHY_MS = 30_000
+/** At most one new claim of the project in this time. */
+const CLAIM_GAP_MS = 30_000
+/** A failed claim is not tried again (and not toasted again) in this time. */
+const CLAIM_FAIL_MS = 10_000
+/** No 'Opus stopped' notice while the card's own notice is younger than this. */
+const NOTIFY_GAP_MS = 60_000
+const WAKE_ERROR = 'Could not wake Opus'
+/** Waits between looks for the new session id after /clear. */
+const REBIND_MS = 500
+const REBIND_TRIES = 20
+
+type Watcher = { token: Child; role: Role; startedAt: number }
 
 // ── module state (a reload starts it over; session.start re-attaches) ──
-let watcher: { token: Child; role: Role } | null = null
+let watcher: Watcher | null = null
 let activating: Promise<boolean> | null = null
 let lastBoardJson = ''
 let wakeTimer: Timer | null = null
+let wakeRetryTimer: Timer | null = null
+let wakeTries = 0
 let retryTimer: Timer | null = null
 let retries = 0
-const drafts = new Map<string, string>()
+let finishTimer: Timer | null = null
+let rebindTimer: Timer | null = null
+let lastClaim = 0
+let failedClaim: { cwd: string; at: number } | null = null
+/** Another session took the project from this one: the peer status says so. */
+let displaced = false
 
 type SnapResult = { ok: boolean; error?: string; [k: string]: unknown }
 
@@ -92,7 +116,7 @@ async function startWatcher($: $, m: Mode) {
   const argv = [NODE, WATCH, '--project', m.cwd, '--session', m.session, ...(m.role === 'owner' ? ['--consume'] : [])]
   try {
     const { token } = await $.process.open({ argv, cwd: m.cwd })
-    const w = { token, role: m.role }
+    const w: Watcher = { token, role: m.role, startedAt: await $.clock.now() }
     watcher = w
     void pump($, w)
   } catch (err) {
@@ -100,7 +124,7 @@ async function startWatcher($: $, m: Mode) {
   }
 }
 
-async function pump($: $, w: { token: Child; role: Role }) {
+async function pump($: $, w: Watcher) {
   let rest = ''
   for (;;) {
     let piece
@@ -111,7 +135,7 @@ async function pump($: $, w: { token: Child; role: Role }) {
     rest = split.rest
     for (const line of split.lines) {
       if (watcher !== w) return
-      try { await onLine($, w.role, line) } catch (err) { $.ui.log(`foreman: ${String(err)}`, { to: 'debug' }) }
+      try { await onLine($, w, line) } catch (err) { $.ui.log(`foreman: ${String(err)}`, { to: 'debug' }) }
     }
   }
   if (watcher !== w) return
@@ -128,13 +152,22 @@ async function pump($: $, w: { token: Child; role: Role }) {
 }
 
 /** One NDJSON line of the watcher. */
-async function onLine($: $, role: Role, line: string) {
+async function onLine($: $, w: Watcher, line: string) {
   const msg = parseLine(line)
   if (!msg) return
-  retries = 0
-  if (msg.type === 'board') await onBoard($, msg)
-  else if (msg.type === 'events') { if (role === 'owner') await queueWake($, msg.text) }
+  if (msg.type === 'board') {
+    // Only a board from a watcher that has run a while shows it is healthy; error lines never do.
+    if ((await $.clock.now()) - w.startedAt > HEALTHY_MS) retries = 0
+    await onBoard($, msg)
+  } else if (msg.type === 'events') { if (w.role === 'owner') await queueWake($, msg.text) }
   else await update($, error, () => msg.message)
+}
+
+/** Sets the status line unless foreman mode went off meanwhile. False when it is off. */
+async function setStatus($: $, text: string | undefined) {
+  if ((await read($, mode)).role === 'off') return false
+  $.ui.status(text)
+  return true
 }
 
 async function onBoard($: $, b: Board) {
@@ -145,10 +178,24 @@ async function onBoard($: $, b: Board) {
   }
   const m = await read($, mode)
   if (m.role === 'off') return
-  if ((await read($, error)) !== null) await update($, error, () => null)
-  if (m.role !== 'owner') {
-    $.ui.status(statusText(totalsOf(runOf(b, [])), m.role))
+  const err = await read($, error)
+  // A failed wake stays on show while its events still wait.
+  if (err !== null && !(err.startsWith(WAKE_ERROR) && (await read($, pending)).length)) await update($, error, () => null)
+  const now = await $.clock.now()
+  const fresh = ownerFresh(b.owner, now)
+
+  if (m.role === 'peer') {
+    // The owner is gone: nothing to watch for this session any more.
+    if (!fresh) { await leavePeer($); return }
+    const line = statusText(totalsOf(runOf(b, [])), 'peer')
+    await setStatus($, displaced ? `another session took foreman · ${line}` : line)
     return
+  }
+
+  // The owner file names someone else, or nobody watches it: take it back, or step aside.
+  if (!b.owner || b.owner.session !== m.session || !fresh) {
+    if (b.owner && b.owner.session !== m.session && fresh) { await yieldProject($, m); return }
+    await claimAgain($, m, now)
   }
 
   // A card whose ids the result did not name takes the tasks that appeared since the call.
@@ -163,7 +210,7 @@ async function onBoard($: $, b: Board) {
   }
 
   const run = runOf(b, await read($, batches))
-  $.ui.status(statusText(totalsOf(run), m.role))
+  if (!(await setStatus($, statusText(totalsOf(run), m.role)))) return
 
   await syncQuestions($, b)
 
@@ -172,35 +219,129 @@ async function onBoard($: $, b: Board) {
   const f = await read($, finish)
   if (!f.seen) await update($, finish, () => ({ seen: true, last, done: false }))
   else if (f.last !== last) {
-    await update($, finish, () => ({ seen: true, last, done: last }))
-    if (last) void $.ui.notify(`Plan finished. ${summaryText(b.projectName, run)}`, { title: 'Foreman', key: 'finished' }).catch(() => undefined)
+    if (!last) {
+      finishTimer?.cancel()
+      finishTimer = null
+      await update($, finish, () => ({ seen: true, last: false, done: false }))
+    } else if (hasPlan(b)) {
+      await update($, finish, () => ({ seen: true, last: true, done: true }))
+      notifyFinished($, b, run)
+    } else {
+      // No plan: more delegates may follow, so wait for a quiet time first.
+      await update($, finish, () => ({ seen: true, last: true, done: false }))
+      await armFinish($)
+    }
   }
 }
 
-/** A card per product question (forUser), once per qid; a card whose question closed says so. */
+function notifyFinished($: $, b: Board, run: Task[]) {
+  const head = hasPlan(b) ? 'Plan finished.' : 'Builders finished.'
+  void $.ui.notify(`${head} ${summaryText(b.projectName, run)}`, { title: 'Foreman', key: 'finished' }).catch(() => undefined)
+}
+
+const lastDelegateAt = async ($: $) => Math.max(0, ...(await read($, batches)).map(x => x.at))
+
+/** Confirms a finish without a plan FINISH_QUIET_MS after the last delegate. */
+async function armFinish($: $) {
+  finishTimer?.cancel()
+  finishTimer = null
+  const wait = (await lastDelegateAt($)) + FINISH_QUIET_MS - (await $.clock.now())
+  if (wait > 0) finishTimer = $.clock.after(wait, () => { finishTimer = null; void confirmFinish($) })
+  else await confirmFinish($)
+}
+
+async function confirmFinish($: $) {
+  if ((await read($, mode)).role !== 'owner') return
+  const b = await read($, board)
+  const f = await read($, finish)
+  if (!b || !f.last || f.done) return
+  const run = runOf(b, await read($, batches))
+  if (!isFinished(b, run)) return
+  if ((await $.clock.now()) - (await lastDelegateAt($)) < FINISH_QUIET_MS) { await armFinish($); return }
+  await update($, finish, () => ({ seen: true, last: true, done: true }))
+  notifyFinished($, b, run)
+}
+
+/** Claims the project again (owner file gone, stale, or another's that is stale); once per CLAIM_GAP_MS. */
+async function claimAgain($: $, m: Mode, now: number) {
+  if (now - lastClaim < CLAIM_GAP_MS) return
+  lastClaim = now
+  const r = await snap($, ['own', m.cwd, m.session])
+  if (!r.ok) await update($, error, () => `Could not claim this project again: ${r.error ?? 'unknown error'}`)
+}
+
+/** A fresh claim of another session took the project: send what waits, then watch read-only. */
+async function yieldProject($: $, m: Mode) {
+  await flushWakes($)
+  stopWatcher($)
+  stopTimers()
+  displaced = true
+  const peer: Mode = { ...m, role: 'peer', since: Date.now() }
+  await update($, mode, () => peer)
+  await update($, flash, () => 'Another session took foreman in this project. This view is read-only. Run /foreman to take it back.')
+  $.ui.status('foreman · another session took foreman · read-only')
+  $.ui.toast('foreman: another session took foreman in this project. This session is read-only now.')
+  retries = 0
+  await ensureWatcher($, peer)
+}
+
+/** Peer mode without a live owner: stop watching and go off. */
+async function leavePeer($: $) {
+  stopWatcher($)
+  displaced = false
+  await update($, mode, () => OFF)
+  $.ui.status(undefined)
+}
+
+function stopTimers() {
+  wakeTimer?.cancel()
+  wakeTimer = null
+  wakeRetryTimer?.cancel()
+  wakeRetryTimer = null
+  finishTimer?.cancel()
+  finishTimer = null
+  rebindTimer?.cancel()
+  rebindTimer = null
+}
+
+/** Both notices of a question card: its own, and the 'Opus stopped' one. */
+function cancelNotices($: $, id: string) {
+  void $.ui.cancelNotify(id).catch(() => undefined)
+  void $.ui.cancelNotify(`stopped-${id}`).catch(() => undefined)
+}
+
+/**
+ * A card per product question (forUser), once per qid; a card whose question closed says so,
+ * and a closed card whose question is open again opens again.
+ */
 async function syncQuestions($: $, b: Board) {
   const cards = await read($, questions)
+  const now = await $.clock.now()
   const open = b.tasks.filter(t => t.openQuestion?.forUser)
   const fresh: QuestionCard[] = []
+  const reopened: QuestionCard[] = []
   for (const t of open) {
     const q = t.openQuestion
     if (!q) continue
     const id = rowId('q', t.id, q.qid)
-    if (cards.some(c => c.id === id)) continue
-    fresh.push({
-      id, task: t.id, qid: q.qid, title: t.title, question: q.question, context: q.context ?? '',
-      choices: q.choices?.length ? q.choices : q.options, answer: null, isClosed: false, error: null,
-    })
+    const text = { title: t.title, question: q.question, context: q.context ?? '', choices: q.choices?.length ? q.choices : q.options }
+    const card = cards.find(c => c.id === id)
+    if (!card) {
+      fresh.push({ id, task: t.id, qid: q.qid, ...text, answer: null, isClosed: false, error: null, notifiedAt: now, stoppedAt: null })
+    } else if (card.isClosed && card.answer === null) {
+      reopened.push({ ...card, ...text, isClosed: false, error: null, sending: false, notifiedAt: now, stoppedAt: null })
+    }
   }
   const stillOpen = new Set(open.map(t => rowId('q', t.id, t.openQuestion?.qid ?? '')))
   const closing = cards.filter(c => c.answer === null && !c.isClosed && !stillOpen.has(c.id)).map(c => c.id)
-  if (!fresh.length && !closing.length) return
+  if (!fresh.length && !closing.length && !reopened.length) return
   await update($, questions, cur => [
-    ...cur.map(c => (closing.includes(c.id) ? { ...c, isClosed: true } : c)),
-    ...fresh,
+    ...cur.map(c => (closing.includes(c.id) ? { ...c, isClosed: true } : reopened.find(r => r.id === c.id) ?? c)),
+    ...fresh.filter(q => !cur.some(c => c.id === q.id)),
   ].slice(-50))
-  for (const q of fresh) {
-    await $.ui.place({ id: q.id })
+  for (const id of closing) cancelNotices($, id)
+  for (const q of fresh) await $.ui.place({ id: q.id })
+  for (const q of [...fresh, ...reopened]) {
     void $.ui.notify(`${q.title} asks: ${q.question}`, { title: 'Foreman: a product question for you', key: q.id }).catch(() => undefined)
   }
 }
@@ -212,17 +353,41 @@ async function queueWake($: $, text: string) {
   if (!wakeTimer) wakeTimer = $.clock.after(WAKE_MS, () => { wakeTimer = null; void flushWakes($) })
 }
 
-async function flushWakes($: $) {
-  const list = await read($, pending)
-  if (!list.length) return
-  await update($, pending, () => [])
-  if ((await read($, mode)).role !== 'owner') return
+/**
+ * Sends every waiting events text to Opus in one prompt. The list is taken in one
+ * step, so text that arrives meanwhile is never lost. A refused (drop) or failed
+ * submit puts the text back in front and tries again after 5 s, 15 s, then 60 s.
+ * True when nothing is left waiting.
+ */
+async function flushWakes($: $): Promise<boolean> {
+  if ((await read($, mode)).role !== 'owner') return false
+  let taken: string[] = []
+  await update($, pending, cur => { taken = cur; return [] })
+  if (!taken.length) return true
+  let failure: string | null = null
   try {
-    await $.prompt.submit({ text: wakeText(list), wait: false })
+    const r = await $.prompt.submit({ text: wakeText(taken), wait: false })
+    if (r.drop !== undefined) failure = r.drop || 'the prompt was dropped'
   } catch (err) {
-    await update($, pending, cur => [...list, ...cur])
-    await update($, error, () => `Could not wake Opus: ${String((err as Error)?.message ?? err).slice(0, 200)}`)
+    failure = String((err as Error)?.message ?? err) || 'unknown error'
   }
+  if (failure === null) {
+    wakeTries = 0
+    wakeRetryTimer?.cancel()
+    wakeRetryTimer = null
+    if ((await read($, error))?.startsWith(WAKE_ERROR)) await update($, error, () => null)
+    return true
+  }
+  const back = taken
+  const why = failure
+  await update($, pending, cur => [...back, ...cur])
+  await update($, error, () => `${WAKE_ERROR}: ${why.slice(0, 200)}. Trying again soon.`)
+  if (!wakeRetryTimer) {
+    const wait = WAKE_RETRY_MS[Math.min(wakeTries, WAKE_RETRY_MS.length - 1)] ?? 60_000
+    wakeTries += 1
+    wakeRetryTimer = $.clock.after(wait, () => { wakeRetryTimer = null; void flushWakes($) })
+  }
+  return false
 }
 
 // ── turning foreman mode on and off ──
@@ -235,16 +400,24 @@ function activate($: $): Promise<boolean> {
     if (cur.role === 'owner') { await ensureWatcher($, cur); return true }
     const cwd = await $.session.cwd()
     const session = await $.session.id()
+    const now = await $.clock.now()
+    // A claim here just failed (not a repo, say): no second try and no second toast yet.
+    if (failedClaim && failedClaim.cwd === cwd && now - failedClaim.at < CLAIM_FAIL_MS) return false
     const r = await snap($, ['own', cwd, session])
     if (!r.ok) {
+      failedClaim = { cwd, at: now }
       $.ui.toast(`foreman: could not claim this project: ${r.error ?? 'unknown error'}`)
       return false
     }
+    failedClaim = null
+    lastClaim = now
+    displaced = false
     stopWatcher($)
     const m: Mode = { role: 'owner', cwd, session, since: Date.now() }
     await update($, mode, () => m)
     await update($, finish, () => ({ seen: false, last: false, done: false }))
     await update($, error, () => null)
+    await update($, flash, () => null)
     retries = 0
     $.ui.status(statusText(undefined))
     void showPane($)
@@ -254,18 +427,26 @@ function activate($: $): Promise<boolean> {
   return activating
 }
 
-async function turnOff($: $) {
+/**
+ * Ends foreman mode here. Returns the mode it had and the events text that never
+ * reached Opus: the caller hands that to Opus (a command may not submit a prompt).
+ */
+async function turnOff($: $): Promise<{ m: Mode; left: string[] }> {
   const m = await read($, mode)
   stopWatcher($)
-  wakeTimer?.cancel()
-  wakeTimer = null
+  stopTimers()
+  wakeTries = 0
+  displaced = false
   await update($, mode, () => OFF)
-  await update($, pending, () => [])
+  let left: string[] = []
+  await update($, pending, cur => { left = cur; return [] })
   await update($, noteFor, () => null)
+  await update($, error, () => null)
+  await update($, flash, () => null)
   $.ui.status(undefined)
   await $.ui.close({ id: PANE }).catch(() => undefined)
   if (m.role === 'owner') await snap($, ['disown', m.cwd, m.session])
-  return m
+  return { m, left: m.role === 'owner' ? left : [] }
 }
 
 /** Another session owns this project: read the owner file, no process needed. */
@@ -286,6 +467,27 @@ async function ownerElsewhere($: $, cwd: string): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+/** After /clear: once the session id changed, claim (owner) and watch under the new id. */
+async function rebind($: $, oldId: string, tries: number) {
+  const m = await read($, mode)
+  if (m.role === 'off') return
+  const session = await $.session.id()
+  if (session === oldId) {
+    if (tries < REBIND_TRIES) rebindTimer = $.clock.after(REBIND_MS, () => { rebindTimer = null; void rebind($, oldId, tries + 1) })
+    return
+  }
+  stopWatcher($)
+  if (m.role === 'owner') {
+    const r = await snap($, ['own', m.cwd, session])
+    lastClaim = await $.clock.now()
+    if (!r.ok) await update($, error, () => `Could not claim this project for the new session: ${r.error ?? 'unknown error'}`)
+  }
+  const cur: Mode = { ...m, session }
+  await update($, mode, () => cur)
+  retries = 0
+  await ensureWatcher($, cur)
 }
 
 // ── hooks ──
@@ -312,10 +514,29 @@ export const register: Register = on => {
           await ensureWatcher($, peer)
         } else if (m.role === 'peer') {
           await update($, mode, () => OFF)
+          $.ui.status(undefined)
         }
       })().catch(() => undefined)
     }
     return started
+  })
+
+  // /clear or a resume: the process goes on under a new session id, and no session.start
+  // fires. Claim the project for the new id and restart the watcher. Any other end:
+  // drop the claim and stop the watcher (a restart claims again in session.start).
+  on('session.end', async ($, e, next) => {
+    const m = await read($, mode)
+    if (m.role !== 'off') {
+      if (e.reason === 'clear' || e.reason === 'resume') {
+        rebindTimer?.cancel()
+        rebindTimer = $.clock.after(REBIND_MS, () => { rebindTimer = null; void rebind($, e.sessionId, 0) })
+      } else {
+        stopWatcher($)
+        stopTimers()
+        if (m.role === 'owner') await snap($, ['disown', m.cwd, m.session])
+      }
+    }
+    return next(e)
   })
 
   // /foreman, typed or called by the model, turns foreman mode on.
@@ -339,26 +560,38 @@ export const register: Register = on => {
   on('tool.call', async ($, e, next) => {
     const tool = String(e.tool)
     if (START_TOOLS.has(tool)) {
+      // A subagent's call: it waits with wait_any itself; this session stays as it is.
+      if (e.agentId !== undefined) return next(e)
       if (!(await activate($))) return next(e)
       const before = (await read($, board))?.tasks.map(t => t.id) ?? null
       const ran = await next(e)
       if (!CARD_TOOLS.has(tool) || ran.deny !== undefined || ran.isError) return ran
+      const done = { ...ran, context: [...(ran.context ?? []), AFTER_DELEGATE] }
+      // Scouts and tasks of another repo never show on this board: no card for them.
+      const input = e as unknown as Record<string, unknown>
+      if (isScout(input) || (await isOtherRepo($, input))) return done
       const ids = taskIdsFromResult(ran.text ?? '')
       const id = rowId('b', e.tool_use_id)
+      const at = await $.clock.now()
       await update($, batches, list => [
         ...list.filter(x => x.id !== id),
-        { id, tool, taskIds: ids, known: ids.length ? null : (before ?? []), at: Date.now() },
+        { id, tool, taskIds: ids, known: ids.length ? null : (before ?? []), at },
       ].slice(-50))
       await $.ui.place({ id })
-      return { ...ran, context: [...(ran.context ?? []), AFTER_DELEGATE] }
+      // Draw it again once it may be an orphan (its tasks not on the board).
+      if (ids.length) $.clock.after(ORPHAN_MS + 500, () => { try { $.ui.invalidate('ui.render') } catch { /* drawn at the next board */ } })
+      return done
     }
     if (EDIT_TOOLS.has(tool)) {
       const ran = await next(e)
-      if (e.agentId !== undefined || ran.deny !== undefined) return ran
+      if (e.agentId !== undefined || ran.deny !== undefined || ran.isError) return ran
       const m = await read($, mode)
       if (m.role !== 'owner') return ran
       const input = e as unknown as Record<string, unknown>
       const path = String(input.file_path ?? input.notebook_path ?? 'a file')
+      // A file outside the project (notes, config) is not the builders' code.
+      const root = trimSlash((await read($, board))?.project ?? m.cwd)
+      if (path.startsWith('/') && !path.startsWith(`${root}/`)) return ran
       const id = rowId('edit', e.tool_use_id)
       await update($, edits, list => [...list.filter(x => x.id !== id), { id, path: relPath(path, m.cwd) }].slice(-100))
       await $.ui.place({ id })
@@ -367,14 +600,21 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  // Opus stopped while a builder waits on the user: tell them.
+  // Opus stopped: send events that still wait, and tell the user about each product
+  // question that waits on them (once per question, not right after its own notice).
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
     if (e.agentId !== undefined || (await read($, mode)).role !== 'owner') return r
-    const waiting = (await read($, questions)).filter(q => q.answer === null && !q.isClosed)
-    if (waiting.length) {
-      const q = waiting[0]!
-      void $.ui.notify(`Opus stopped. ${q.title} waits on your answer: ${q.question}`, { title: 'Foreman: waiting on you', key: `stopped-${q.id}` }).catch(() => undefined)
+    if ((await read($, pending)).length) void flushWakes($)
+    const now = await $.clock.now()
+    const due = (await read($, questions)).filter(q =>
+      q.answer === null && !q.isClosed && q.stoppedAt == null && now - (q.notifiedAt ?? 0) >= NOTIFY_GAP_MS)
+    if (due.length) {
+      const ids = due.map(q => q.id)
+      await update($, questions, list => list.map(q => (ids.includes(q.id) ? { ...q, stoppedAt: now } : q)))
+      for (const q of due) {
+        void $.ui.notify(`Opus stopped. ${q.title} waits on your answer: ${q.question}`, { title: 'Foreman: waiting on you', key: `stopped-${q.id}` }).catch(() => undefined)
+      }
     }
     return r
   })
@@ -388,8 +628,13 @@ export const register: Register = on => {
   }).catch(() => ({ text: 'Foreman pane: opening failed. Run /foreman-pane again.' }))
 
   on('command.run', { command: 'foreman-off' }, async $ => {
-    const m = await turnOff($)
-    return { text: m.role === 'off' ? 'Foreman mode was already off.' : 'Foreman mode is off in this session: no wakes, no edit warnings, no status line.' }
+    const { m, left } = await turnOff($)
+    if (m.role === 'off') return { text: 'Foreman mode was already off.' }
+    // Events taken from the inbox that never woke Opus go along with the note, so none is lost.
+    return {
+      text: 'Foreman mode is off in this session: no wakes, no edit warnings, no status line. Opus waits with wait_any again.',
+      context: [WAKE_MODE_ENDED, ...(left.length ? [wakeText(left)] : [])],
+    }
   }).catch(() => ({ text: 'Foreman mode: could not switch off cleanly. Run /foreman-off again.' }))
 
   // ── drawing ──
@@ -405,8 +650,10 @@ export const register: Register = on => {
       const all = b?.tasks ?? []
       const tasks = batch.taskIds.map(t => all.find(x => x.id === t)).filter(t => t !== undefined)
       const name = b?.projectName ?? 'Foreman'
+      const orphan = batchOrphan(batch, b ? all : null, await $.clock.now())
+      if (orphan) return notHereLine(ui)
       if (e.surface === 'mobile') return compactCard(ui, name, tasks)
-      if (batchDone(tasks, (await read($, finish)).done)) return summaryLine(ui, name, tasks)
+      if (batchDone(tasks, (await read($, finish)).done, orphan)) return summaryLine(ui, name, tasks)
       return batchCard(ui, name, tasks, all, { open: () => openWeb($), showPane: () => showPane($) })
     }
     if (id.startsWith('q-')) {
@@ -414,8 +661,8 @@ export const register: Register = on => {
       if (!q) return next(e)
       return questionCard(ui, q, {
         answer: text => sendAnswer($, q.id, text),
-        draft: text => { drafts.set(q.id, text) },
-        send: () => sendAnswer($, q.id, drafts.get(q.id) ?? ''),
+        draft: text => update($, drafts, d => ({ ...d, [q.id]: text })),
+        send: async () => sendAnswer($, q.id, (await read($, drafts))[q.id] ?? ''),
       }, e.surface !== 'mobile')
     }
     if (id.startsWith('edit-')) {
@@ -461,19 +708,51 @@ const runOf = (b: Board | null, list: Batch[]) => (b ? runTasks(b.tasks, list.fl
 
 const titleOf = (b: Board | null, id: string) => b?.tasks.find(t => t.id === id)?.title ?? id
 
+const trimSlash = (p: string) => (p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p)
+
+/** The /foreman-off note for Opus. */
+const WAKE_MODE_ENDED =
+  'Foreman plugin: wake mode ended in this session. No [foreman] messages will wake you any more. While builders run, call wait_any again to get their questions and results.'
+
+/** A delegate in scout mode, or a delegate_batch of scouts only. */
+function isScout(input: Record<string, unknown>) {
+  if (input.mode === 'scout') return true
+  const tasks = input.tasks
+  return Array.isArray(tasks) && tasks.length > 0 && tasks.every(t => (t as { mode?: unknown } | null)?.mode === 'scout')
+}
+
+/** The call names a project path outside this session's repo. */
+async function isOtherRepo($: $, input: Record<string, unknown>) {
+  const p = typeof input.project === 'string' ? trimSlash(input.project.trim()) : ''
+  if (!p.startsWith('/')) return false
+  const roots = [(await read($, mode)).cwd, (await read($, board))?.project ?? ''].filter(Boolean).map(trimSlash)
+  return !roots.some(r => p === r || p.startsWith(`${r}/`) || r.startsWith(`${p}/`))
+}
+
 /** The user's answer: to the builder with snapshot.js answer, then a [foreman] line for Opus. */
 async function sendAnswer($: $, cardId: string, raw: string) {
   const text = raw.trim()
   const card = (await read($, questions)).find(q => q.id === cardId)
-  if (!card || card.answer !== null || card.isClosed) return
+  if (!card || card.answer !== null || card.isClosed || card.sending) return
   if (!text) {
     await update($, questions, list => list.map(q => (q.id === cardId ? { ...q, error: 'type an answer or pick a choice first' } : q)))
     return
   }
+  // Mark it sending in one step: a second press while it sends does nothing.
+  let mine = false
+  await update($, questions, list => {
+    mine = false
+    return list.map(q => {
+      if (q.id !== cardId || q.sending || q.answer !== null || q.isClosed) return q
+      mine = true
+      return { ...q, sending: true, error: null }
+    })
+  })
+  if (!mine) return
   const r = await snap($, ['answer', card.task, card.qid, text])
-  await update($, questions, list => list.map(q => (q.id === cardId ? (r.ok ? { ...q, answer: text, error: null } : { ...q, error: r.error ?? 'unknown error' }) : q)))
+  await update($, questions, list => list.map(q => (q.id === cardId ? (r.ok ? { ...q, answer: text, error: null, sending: false } : { ...q, error: r.error ?? 'unknown error', sending: false }) : q)))
   if (!r.ok) return
-  drafts.delete(cardId)
-  void $.ui.cancelNotify(cardId).catch(() => undefined)
+  await update($, drafts, d => { const { [cardId]: _gone, ...rest } = d; return rest })
+  cancelNotices($, cardId)
   void $.prompt.submit({ text: answerText(card.task, card.title, card.qid, text), wait: false }).catch(() => undefined)
 }

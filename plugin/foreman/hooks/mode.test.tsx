@@ -1,10 +1,14 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { BATCH_RESULT, BOARD_LINE, COMMAND, COMPOSE, EVENTS_DONE, EVENTS_QUESTION, PANE_PROPS, SKILL, engine } from './fixtures'
+import {
+  BATCH_RESULT, BOARD, BOARD_LINE, COMMAND, COMPOSE, EVENTS_DONE, EVENTS_QUESTION, PANE_PROPS, SKILL, engine, line,
+} from './fixtures'
 import { WAIT_MODE } from './model'
 
 const PANE = { plugin: 'foreman', component: 'Pane' as const, requestId: 'foreman' }
 const EDIT = { tool: 'Edit', file_path: '/repo/src/daemon.ts', old_string: 'a', new_string: 'b' } as const
+const TURN = (turnId: string) => ({ answer: '', durationMs: 1, isAborted: false, turnId, usage: {} }) as never
+const END = (reason: string) => ({ reason, sessionId: 'ses-1', resume: { id: 'ses-1' } }) as never
 
 test('the pane: plan checklist, then builders grouped Asking / Building / To review / Merged', async ($, on) => {
   const { rec, push } = engine(on)
@@ -138,6 +142,9 @@ test('/foreman-off stops the watcher, disowns, closes the pane, clears the statu
   await push(EVENTS_DONE)
   const out = await $.command.run(COMMAND('foreman-off') as never)
   expect(out.text).toContain('off')
+  // Opus learns that wake mode ended, and gets the events that never woke it (a command may not submit).
+  expect(out.context?.some(c => c.includes('wake mode ended') && c.includes('wait_any'))).toBe(true)
+  expect(out.context?.some(c => c.includes('DONE tsched001'))).toBe(true)
   expect(rec.ended).toBe(1)
   expect(rec.runs.some(r => r.includes('disown') && r.includes('ses-1'))).toBe(true)
   expect(rec.closed).toContain('foreman')
@@ -150,16 +157,22 @@ test('/foreman-off stops the watcher, disowns, closes the pane, clears the statu
   expect(compose.sections.some(s => s.id === 'foreman:wait-mode')).toBe(false)
 })
 
-test('Opus stopping while a product question waits notifies the user', async ($, on) => {
-  const { rec, push } = engine(on)
+test('Opus stopping while a product question waits notifies the user once, not right after the card notice', async ($, on) => {
+  const { rec, clock, push } = engine(on)
   await $.skill.prompt(SKILL as never)
   await push(BOARD_LINE)
   const before = rec.notified.length
-  await $.turn.complete({ answer: 'Delegated.', durationMs: 1000, isAborted: false, turnId: 't1', usage: {} } as never)
+  await $.turn.complete(TURN('t0'))
+  expect(rec.notified.length).toBe(before) // the card's own notice is younger than 60 s
+  await clock.advance(60_000)
+  await $.turn.complete(TURN('t1'))
   expect(rec.notified.length).toBe(before + 1)
   expect(rec.notified.at(-1)?.text).toContain('Opus stopped')
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't2', agentId: 'sub-1', usage: {} } as never)
   expect(rec.notified.length).toBe(before + 1)
+  await clock.advance(60_000)
+  await $.turn.complete(TURN('t3'))
+  expect(rec.notified.length).toBe(before + 1) // once per question
 })
 
 test('a session that does not own the project gets a read-only status line, no wakes and no cards', async ($, on) => {
@@ -201,12 +214,11 @@ test('after a reload, an owner session claims again, re-attaches the watcher and
     mode: { shape: 'mode-1', value: { role: 'owner', cwd: '/repo', session: 'ses-1', since: 1 } },
     pending: { shape: 'pending-1', value: ['DONE tsched001 (Schedule math and persistence)'] },
   }
-  on('state.get', (_, e, next) => (e.key in seeded ? { value: { value: seeded[e.key], version: 1 } } : next(e)))
+  // Version 0 is where the real (empty) store stands, so the plugin's first write lands once.
+  on('state.get', (_, e, next) => (e.key in seeded ? { value: { value: seeded[e.key], version: 0 } } : next(e)))
   on('state.set', (_, e, next) => {
-    if (!(e.key in seeded)) return next(e)
     delete seeded[e.key]
-    const { ifVersion: _v, ...rest } = e as typeof e & { ifVersion?: number }
-    return next(rest as typeof e)
+    return next(e)
   })
   await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
   await clock.settle()
@@ -224,4 +236,209 @@ test('with foreman off, a session start runs no process, opens no pane and sets 
   expect(rec.watchers.length).toBe(0)
   expect(rec.opened.length).toBe(0)
   expect(rec.status.length).toBe(0)
+})
+
+// ── review fixes ──
+
+test('a refused wake keeps its events on show and tries again after 5 s and 15 s', async ($, on) => {
+  const { rec, clock, push, ctl } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  let tries = 0
+  ctl.submit = () => { tries += 1; return { drop: 'a Stop hook blocked it' } }
+  await push(EVENTS_DONE)
+  await clock.advance(2000)
+  expect(tries).toBe(1)
+  expect(rec.submitted.length).toBe(0)
+  await push(line({ ...BOARD, projectName: 'Ballast 2' })) // a new board does not hide the error while the events wait
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PANE_PROPS('dock') })
+  expect(await ui.find({ type: 'Text', text: /Could not wake Opus: a Stop hook blocked it/ })).toBeDefined()
+  await ui.unmount()
+  await clock.advance(5000)
+  expect(tries).toBe(2)
+  await clock.advance(14_000)
+  expect(tries).toBe(2) // the second wait is 15 s
+  ctl.submit = text => ({ text })
+  await clock.advance(1000)
+  expect(rec.submitted.length).toBe(1)
+  expect(rec.submitted[0]?.text).toContain('DONE tsched001')
+  const after = await $.ui.mount({ ...PANE, surface: 'desktop', props: PANE_PROPS('dock') })
+  expect(await after.find({ type: 'Text', text: /Could not wake Opus/ })).toBeUndefined()
+  await after.unmount()
+})
+
+test('a turn end sends events that still wait, without waiting for the retry', async ($, on) => {
+  const { rec, clock, push, ctl } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  ctl.submit = () => ({ drop: 'busy' })
+  await push(EVENTS_DONE)
+  await clock.advance(2000)
+  expect(rec.submitted.length).toBe(0)
+  ctl.submit = text => ({ text })
+  await $.turn.complete(TURN('t1'))
+  await clock.settle()
+  expect(rec.submitted.length).toBe(1)
+  await clock.advance(60_000)
+  expect(rec.submitted.length).toBe(1)
+})
+
+test('after /clear the owner claims again under the new session id and restarts its watcher', async ($, on) => {
+  const { rec, clock, push, ctl } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  expect(rec.watchers.length).toBe(1)
+  await $.session.end(END('clear'))
+  ctl.sessionId = 'ses-2'
+  await clock.advance(1000)
+  expect(rec.runs.some(r => r.includes('own') && r.includes('ses-2'))).toBe(true)
+  expect(rec.watchers.length).toBe(2)
+  expect(rec.watchers[1]).toContain('ses-2')
+  expect(rec.watchers[1]).toContain('--consume')
+  expect(rec.ended).toBe(1)
+})
+
+test('any other session end drops the claim and stops the watcher', async ($, on) => {
+  const { rec, push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  await $.session.end(END('prompt_input_exit'))
+  expect(rec.runs.some(r => r.includes('disown') && r.includes('ses-1'))).toBe(true)
+  expect(rec.ended).toBe(1)
+})
+
+test('an owner whose project another session took goes read-only and says so', async ($, on) => {
+  const { rec, clock, push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(line({ ...BOARD, owner: { session: 'ses-other', at: '2026-12-09T11:59:50.000Z' } }))
+  expect(rec.status.some(t => t?.includes('another session took foreman'))).toBe(true)
+  expect(rec.toasts.some(t => t.includes('another session took foreman'))).toBe(true)
+  expect(rec.watchers.length).toBe(2)
+  expect(rec.watchers[1]).not.toContain('--consume')
+  await push(EVENTS_DONE)
+  await clock.advance(5000)
+  expect(rec.submitted.length).toBe(0)
+})
+
+test('an owner claims again when the owner file is gone or stale', async ($, on) => {
+  const { rec, clock, push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  const claims = () => rec.runs.filter(r => r.includes('own')).length
+  expect(claims()).toBe(1)
+  await clock.advance(31_000)
+  await push(line({ ...BOARD, owner: null }))
+  expect(claims()).toBe(2)
+  await clock.advance(31_000)
+  await push(line({ ...BOARD, owner: { session: 'ses-other', at: '2026-12-09T11:50:00.000Z' } }))
+  expect(claims()).toBe(3)
+  expect(rec.watchers.length).toBe(1) // still the owner's watcher
+})
+
+test('a watcher that keeps failing starts again at most 3 times: error lines do not reset the count', async ($, on) => {
+  const { rec, clock, push, exit } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  for (let i = 0; i < 5; i++) {
+    await push(line({ type: 'error', message: 'board failed' }))
+    await push(BOARD_LINE) // a board right after the start does not show a healthy watcher
+    await exit()
+    await clock.advance(5000)
+  }
+  expect(rec.watchers.length).toBe(4)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PANE_PROPS('dock') })
+  expect(await ui.find({ type: 'Text', text: /The foreman watcher stopped/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a plan or delegate call from a subagent leaves this session alone', async ($, on) => {
+  const { rec } = engine(on)
+  on('tool.call', () => ({ result: {}, text: BATCH_RESULT }))
+  const ran = await $.tool.call({ tool: 'mcp__foreman__delegate_batch', tasks: [], agentId: 'sub-1' } as never)
+  expect(ran.context?.some(c => c.includes('Do not call wait_any')) ?? false).toBe(false)
+  await $.tool.call({ tool: 'mcp__foreman__plan', goal: 'x', steps: [], agentId: 'sub-1' } as never)
+  expect(rec.runs.length).toBe(0)
+  expect(rec.watchers.length).toBe(0)
+  expect(rec.placed.length).toBe(0)
+  const compose = await $.prompt.compose(COMPOSE as never)
+  expect(compose.sections.some(s => s.id === 'foreman:wait-mode')).toBe(false)
+})
+
+test('a peer stops watching and clears its status once the owner is gone', async ($, on) => {
+  const { rec, clock, push } = engine(on)
+  mock.env(on, { HOME: '/Users/me' })
+  on('vcs.detect', () => ({ vcs: 'git', root: '/repo', mainRoot: null, revision: null, branch: 'main', defaultBranch: 'main', remote: null }))
+  on('fs.stat', () => ({ value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: '/repo' } }))
+  on('fs.read', () => ({ value: JSON.stringify({ session: 'ses-other', at: '2026-12-09T11:59:30.000Z' }) }))
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  await push(BOARD_LINE)
+  expect(rec.status.at(-1)).toContain('read-only')
+  await push(line({ ...BOARD, owner: null }))
+  expect(rec.ended).toBe(1)
+  expect(rec.status.at(-1)).toBeUndefined()
+})
+
+test('after a reload, a peer whose owner is gone clears its status line', async ($, on) => {
+  const { rec, clock } = engine(on)
+  const seeded: Record<string, unknown> = { mode: { shape: 'mode-1', value: { role: 'peer', cwd: '/repo', session: 'ses-1', since: 1 } } }
+  on('state.get', (_, e, next) => (e.key in seeded ? { value: { value: seeded[e.key], version: 0 } } : next(e)))
+  on('state.set', (_, e, next) => { delete seeded[e.key]; return next(e) })
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  expect(rec.status.length).toBe(1)
+  expect(rec.status.at(-1)).toBeUndefined()
+  expect(rec.watchers.length).toBe(0)
+})
+
+test('/foreman-off clears the error and the last action line', async ($, on) => {
+  const { push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  await push(line({ type: 'error', message: 'heartbeat failed: disk full' }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PANE_PROPS('dock') })
+  await ui.press({ key: 'stop-tdaemon01' })
+  expect(await ui.find({ type: 'Text', text: /heartbeat failed/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Stopped Daemon core/ })).toBeDefined()
+  await ui.unmount()
+  await $.command.run(COMMAND('foreman-off') as never)
+  const off = await $.ui.mount({ ...PANE, surface: 'desktop', props: PANE_PROPS('dock') })
+  expect(await off.find({ type: 'Text', text: /heartbeat failed/ })).toBeUndefined()
+  expect(await off.find({ type: 'Text', text: /Stopped Daemon core/ })).toBeUndefined()
+  await off.unmount()
+})
+
+test('a failed claim is not tried or toasted again for 10 s', async ($, on) => {
+  const { rec, clock, ctl } = engine(on)
+  ctl.snap = argv => (argv.includes('own') ? { ok: false, error: 'not a git repo' } : { ok: true })
+  on('tool.call', () => ({ result: {}, text: 'Plan set.' }))
+  await $.tool.call({ tool: 'mcp__foreman__plan', goal: 'x', steps: [] } as never)
+  await $.tool.call({ tool: 'mcp__foreman__plan', goal: 'x', steps: [] } as never)
+  expect(rec.runs.filter(r => r.includes('own')).length).toBe(1)
+  expect(rec.toasts.length).toBe(1)
+  await clock.advance(11_000)
+  await $.tool.call({ tool: 'mcp__foreman__plan', goal: 'x', steps: [] } as never)
+  expect(rec.runs.filter(r => r.includes('own')).length).toBe(2)
+  expect(rec.toasts.length).toBe(2)
+})
+
+test('no edit warning for a failed edit or a file outside the project', async ($, on) => {
+  const { rec } = engine(on)
+  on('tool.call', (_, e) => ((e as unknown as { file_path?: string }).file_path === '/repo/src/bad.ts' ? { result: {}, isError: true, text: 'no match' } : { result: {} }))
+  await $.skill.prompt(SKILL as never)
+  await $.tool.call({ ...EDIT, file_path: '/repo/src/bad.ts' } as never)
+  await $.tool.call({ ...EDIT, file_path: '/Users/me/notes/todo.md' } as never)
+  expect(rec.placed.filter(id => id.startsWith('edit-')).length).toBe(0)
+  await $.tool.call(EDIT as never)
+  expect(rec.placed.filter(id => id.startsWith('edit-')).length).toBe(1)
+})
+
+test('event lines: a user action has a phrase, and a title may hold brackets', async ($, on) => {
+  engine(on)
+  const text = '[foreman] Builder events arrived.\n\nUSER ACTION on tcli00001 (Fix (wide) layout): stopped it\nDONE tsched001 (Schedule (v2) math)\nSummary: x'
+  const ui = await $.ui.mount({
+    plugin: 'foreman', component: 'UserMessage', requestId: 'm2', surface: 'desktop',
+    props: { text, origin: { kind: 'plugin', name: 'foreman' }, isExpanded: false },
+  })
+  expect(await ui.find({ type: 'Text', text: 'Fix (wide) layout you acted on it.' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Schedule (v2) math is done. Opus is reviewing it.' })).toBeDefined()
+  await ui.unmount()
 })
