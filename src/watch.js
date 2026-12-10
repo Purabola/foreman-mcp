@@ -2,8 +2,9 @@
 // Event and board stream for the Claude Code plugin. Prints NDJSON to stdout.
 //   node src/watch.js --project <dir> --session <sessionId> [--consume]
 // Every 1.5 s: settle builder exits (C.sweepExits), print the board when it
-// changed, and with --consume, while this session owns the project, take this
-// project's inbox events (as wait_any does) and print them as one line.
+// changed, and with --consume take the inbox events that belong to this session
+// (tasks whose plannerSession is ours; older tasks without one: this project's,
+// while we own it) and print them as one line, as wait_any would.
 // Exits when stdin ends or on SIGTERM. See docs/plugin-design.md, "Interfaces".
 import fs from "node:fs";
 import path from "node:path";
@@ -71,7 +72,16 @@ function printBoard() {
 }
 
 // Take this project's inbox files, delete them, print one events line.
-function consume() {
+// A task that records its planner session: only that session takes its events,
+// owner or not. An older task without one: this project's, while we own it.
+function takes(taskId, isOwner) {
+  const m = C.meta(taskId);
+  const match = C.eventSessionMatch(m, opts.session);
+  if (match !== null) return match;
+  return isOwner && ours(taskId);
+}
+
+function consume(isOwner) {
   let files = [];
   try { files = fs.readdirSync(C.INBOX).filter((f) => f.endsWith(".json")).sort(); } catch { return; }
   const evs = [];
@@ -79,7 +89,7 @@ function consume() {
     const file = path.join(C.INBOX, f);
     const e = C.readJSON(file, null);
     // wait_any takes unreadable files too, so they do not sit in the inbox forever.
-    if (e && !ours(e.task)) continue;
+    if (e && !takes(e.task, isOwner)) continue;
     try { fs.rmSync(file, { force: true }); } catch { continue; }
     if (e) evs.push(e);
   }
@@ -101,8 +111,8 @@ function tick() {
       try { O.refresh(project, opts.session); lastBeat = Date.now(); } catch (e) { error(`heartbeat failed: ${e.message || e}`); }
     }
     try { printBoard(); } catch (e) { error(`board failed: ${e.message || e}`); }
-    if (opts.consume && mine) {
-      try { consume(); } catch (e) { error(`events failed: ${e.message || e}`); }
+    if (opts.consume) {
+      try { consume(mine); } catch (e) { error(`events failed: ${e.message || e}`); }
     }
   } finally { busy = false; }
 }

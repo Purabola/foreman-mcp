@@ -238,7 +238,7 @@ function planner() {
       while (true) {
         C.sweepExits();
         const files = fs.readdirSync(C.INBOX).filter((f) => f.endsWith(".json")).sort()
-          .filter((f) => { const e = C.readJSON(path.join(C.INBOX, f), null); return !e || mine(e.task); });
+          .filter((f) => { const e = C.readJSON(path.join(C.INBOX, f), null); return !e || (mine(e.task) && C.eventSessionMatch(C.meta(e.task), C.plannerSession()) !== false); });
         const running = C.allTasks().filter((t) => ["running", "queued", "reviewing"].includes(t.state) && mine(t.id));
         const open = openQuestions(running.filter((t) => t.state === "running"));
         if (files.length) {
@@ -271,7 +271,8 @@ function planner() {
       const q = C.readJSON(qFile, null);
       if (!q) return fail(`No question ${question_id} on task ${task_id}.`);
       if (fs.existsSync(path.join(C.taskDir(task_id), "answers", `${question_id}.json`))) return fail(`Question ${question_id} on ${task_id} is already answered.`);
-      if (!O.ownerFresh(m.project)) {
+      const owner = O.readOwner(m.project);
+      if (!O.ownerFresh(m.project) || (m.plannerSession && owner?.session !== m.plannerSession)) {
         return fail(`Not passed on: no foreman plugin is watching this project, so the user would not see a card. Ask the user yourself with your own question dialog, then send their reply with answer(task_id="${task_id}", question_id="${question_id}", text=...).`);
       }
       C.writeJSON(qFile, { ...q, forUser: true, context, ...(choices?.length ? { choices } : {}), forUserAt: C.now() });
@@ -357,7 +358,7 @@ function planner() {
       if (m.files?.length) { const c = C.claimCheck(m.project, task_id, m.files); if (c.length) return fail(`Files busy: ${c.join(", ")}`); }
       C.git(m.project, "worktree", "add", "-q", "-b", branch, cwd, base);
       const linkedNodeModules = C.linkNodeModules(m.project, cwd);
-      C.setMeta(task_id, { round, base, branch, cwd, target: C.currentBranch(m.project), linkedNodeModules, stopReason: null, stallReported: null, budgetReported: null, started: C.now(), progress: `round ${round}`, review: null });
+      C.setMeta(task_id, { round, base, branch, cwd, target: C.currentBranch(m.project), linkedNodeModules, stopReason: null, stallReported: null, budgetReported: null, started: C.now(), progress: `round ${round}`, review: null, ...(C.plannerSession() ? { plannerSession: C.plannerSession() } : {}) });
       if (m.files?.length) C.claim(task_id, m.files);
       fs.rmSync(path.join(C.taskDir(task_id), "done.json"), { force: true });
       C.log("OPUS", task_id, "reply", `reopened (round ${round}): ${message}`);

@@ -782,6 +782,18 @@ export function kindFields({ kind = "other", skills = [], review_states = [], vi
     review_states: shots ? (states.length ? [...new Set(states)] : [...DEFAULT_REVIEW_STATES]) : states };
 }
 
+// The Claude Code session of the planner that runs this process: its events go
+// to that session only (wait_any, the plugin's watcher). Claude Code passes it to
+// every MCP server it starts. Null outside Claude Code.
+export const plannerSession = () => process.env.CLAUDE_CODE_SESSION_ID || null;
+// May `session` take this task's events? A task that records its planner session
+// belongs to that session alone; an older task without one is decided by the
+// caller's per-project rule (null here).
+export function eventSessionMatch(m, session) {
+  if (!m?.plannerSession) return null;
+  return m.plannerSession === session;
+}
+
 export function createTask({ title, spec, files = [], test_cmd, mode = "build", project, depends_on = [], plan_step, effort = null, max_minutes = null,
   kind = "other", skills = [], review_states = [], visual_review, model = null }) {
   if (effort && !BUILDER_EFFORTS.includes(effort)) throw new Error(`effort must be one of ${BUILDER_EFFORTS.join(", ")}`);
@@ -793,7 +805,8 @@ export function createTask({ title, spec, files = [], test_cmd, mode = "build", 
   writeJSON(path.join(dir, "meta.json"), { id, title, mode, files, test_cmd, project, depends_on, plan_step: plan_step || null,
     effort: effort || KIND_EFFORT[kinds.kind] || null, max_minutes: budget, ...kinds, review: null,
     session: "ses_foreman" + crypto.randomBytes(6).toString("hex"), agent: mode === "scout" ? "scout" : "builder",
-    created: now(), state: "queued", cwd: project, branch: null, base: null, ...(model ? { pinnedModel: model } : {}) });
+    created: now(), state: "queued", cwd: project, branch: null, base: null, ...(model ? { pinnedModel: model } : {}),
+    plannerSession: plannerSession() });
   log("OPUS", id, "spec", `${title}\n${spec}`, { mode, files, depends_on, kind: kinds.kind });
   return id;
 }

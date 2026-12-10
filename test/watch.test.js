@@ -139,3 +139,29 @@ test("missing arguments exit with a usage line", async () => {
   const code = await new Promise((r) => child.on("exit", r));
   assert.equal(code, 2);
 });
+
+test("events follow the task's planner session, not the project claim", async () => {
+  const mk = (id, session) => {
+    const dir = path.join(home, "tasks", id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify({ id, title: `task ${id}`, mode: "build", state: "done", project: a, created: "2026-12-09T10:00:00.000Z", plannerSession: session }));
+  };
+  for (const f of fs.readdirSync(path.join(home, "inbox"))) fs.rmSync(path.join(home, "inbox", f));
+  mk("tmine", "ses_me");
+  mk("tother", "ses_other");
+  event("s1", "tmine");
+  event("s2", "tother");
+  setOwner(a, "ses_me"); // we own the project, yet must not take ses_other's event
+  const w = watch(["--consume"]);
+  try {
+    const ev = await w.waitFor((l) => l.type === "events");
+    assert.deepEqual(ev.events.map((e) => e.task), ["tmine"]);
+    await sleep(400);
+    assert.deepEqual(inbox(), ["s2.json"], "the other session's event stays for its own planner");
+
+    setOwner(a, "ses_other"); // someone else owns the project: our own task's event still comes to us
+    event("s3", "tmine");
+    await w.waitFor((l) => l.type === "events" && l.events.some((e) => e.id === "s3"));
+    assert.deepEqual(inbox(), ["s2.json"]);
+  } finally { w.child.stdin.end(); await w.exited; }
+});
