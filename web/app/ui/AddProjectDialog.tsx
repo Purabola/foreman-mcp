@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import type { AddProjectRequest } from "../../shared/types.ts";
 import { addProject, ApiError } from "../api.ts";
 import { buildHash } from "../router.ts";
+import { dispatch } from "../store.ts";
 import { Button } from "./Button.tsx";
 import { IconX } from "./icons.tsx";
 import "./sidebar.css";
@@ -79,6 +80,12 @@ export function AddProjectDialog({ open, onClose }: AddProjectDialogProps) {
     setCanInit(false);
     try {
       const project = await addProject(body);
+      // Put the project in the store before the route names it, so App does
+      // not see an unknown key and send the user elsewhere.
+      dispatch({ type: "project", data: project });
+      setPath("");
+      setName("");
+      setParent(DEFAULT_PARENT);
       close();
       window.location.hash = buildHash({ kind: "pane", project: project.key, pane: "dashboard" });
     } catch (caught) {

@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { Project } from "../../shared/types.ts";
+import { sampleSnapshot } from "../dev/sample.ts";
+import { dispatch, getState } from "../store.ts";
 import { AddProjectDialog, DEFAULT_PARENT } from "./AddProjectDialog.tsx";
 
 const originalHash = window.location.hash;
@@ -98,6 +100,33 @@ describe("AddProjectDialog", () => {
 
     const submit = screen.getByRole("button", { name: "Add project" }) as HTMLButtonElement;
     expect(submit.disabled).toBe(false);
+  });
+
+  it("puts the project in the store before the route names it, and clears the fields", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(CREATED, 200)));
+    dispatch({ type: "snapshot", data: { ...sampleSnapshot, projects: [] } });
+    let knownAtRoute: boolean | null = null;
+    const onHash = () => {
+      knownAtRoute = getState().snapshot?.projects.some((project) => project.key === CREATED.key) ?? false;
+    };
+    window.addEventListener("hashchange", onHash);
+    const onClose = vi.fn();
+    const view = render(<AddProjectDialog open={false} onClose={onClose} />);
+    view.rerender(<AddProjectDialog open onClose={onClose} />);
+
+    fireEvent.change(screen.getByLabelText("Folder path"), { target: { value: "~/code/my-app" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+    await waitFor(() => expect(window.location.hash).toBe(`#/p/${CREATED.key}/dashboard`));
+    await waitFor(() => expect(knownAtRoute).toBe(true));
+    window.removeEventListener("hashchange", onHash);
+
+    // Opened again, the dialog starts empty in both modes.
+    view.rerender(<AddProjectDialog open={false} onClose={onClose} />);
+    view.rerender(<AddProjectDialog open onClose={onClose} />);
+    expect((screen.getByLabelText("Folder path") as HTMLInputElement).value).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "New project" }));
+    expect((screen.getByLabelText("Project name") as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText("Parent folder") as HTMLInputElement).value).toBe(DEFAULT_PARENT);
   });
 
   it("disables submit while the path is empty", () => {

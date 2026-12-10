@@ -24,6 +24,19 @@ export interface ProjectPickerProps {
   onToggle(key: string): void;
 }
 
+/** The folder that holds a project's root: "/a/b/app" gives "b". */
+export function parentFolder(root: string): string {
+  const parts = root.replace(/\/+$/, "").split("/");
+  return parts.length >= 2 && parts[parts.length - 2].length > 0 ? parts[parts.length - 2] : root;
+}
+
+/** Keys of projects whose name another project also has. */
+function sharedNames(projects: readonly Project[]): Set<string> {
+  const counts = new Map<string, number>();
+  for (const project of projects) counts.set(project.name, (counts.get(project.name) ?? 0) + 1);
+  return new Set(projects.filter((project) => (counts.get(project.name) ?? 0) > 1).map((project) => project.key));
+}
+
 /** The live line under the picked project's name. */
 function LiveLine({ builders, project }: { builders: Builder[]; project: string }) {
   const summary = summarize(builders, project);
@@ -64,11 +77,18 @@ export function ProjectPicker({ projects, builders, current, onScreen, onSwitch,
   const picked = projects.find((project) => project.key === current);
   const full = onScreen.length >= MAX_ON_SCREEN;
 
+  // Two projects with one name show their parent folder too, and search
+  // matches it, so they can be told apart.
+  const shared = useMemo(() => sharedNames(projects), [projects]);
+
   const matches = useMemo(() => {
     const needle = query.trim().toLowerCase();
     if (needle.length === 0) return projects;
-    return projects.filter((project) => project.name.toLowerCase().includes(needle));
-  }, [projects, query]);
+    return projects.filter((project) => {
+      if (project.name.toLowerCase().includes(needle)) return true;
+      return shared.has(project.key) && parentFolder(project.root).toLowerCase().includes(needle);
+    });
+  }, [projects, query, shared]);
 
   const activeProject = matches[Math.min(active, matches.length - 1)];
   const activeId = activeProject === undefined ? undefined : optionId(activeProject.key);
@@ -227,6 +247,9 @@ export function ProjectPicker({ projects, builders, current, onScreen, onSwitch,
         <span className="picker-text">
           <span className="sr-only">Project: </span>
           <span className="picker-name">{picked?.name ?? "No project"}</span>{" "}
+          {picked !== undefined && shared.has(picked.key) && (
+            <span className="picker-branch picker-parent">in {parentFolder(picked.root)}</span>
+          )}{" "}
           {picked !== undefined && <span className="picker-branch">{picked.branch ?? "detached"}</span>}
           {picked !== undefined && <LiveLine builders={builders} project={picked.key} />}
         </span>
@@ -300,7 +323,12 @@ export function ProjectPicker({ projects, builders, current, onScreen, onSwitch,
                   }}
                   onClick={(event) => onOptionClick(event, project, index)}
                 >
-                  <span className="picker-item-name">{project.name}</span>
+                  <span className="picker-item-name">
+                    {project.name}
+                    {shared.has(project.key) && (
+                      <span className="picker-branch picker-item-parent"> in {parentFolder(project.root)}</span>
+                    )}
+                  </span>
                   <span className={`picker-item-meta${running > 0 ? " is-run" : ""}`}>
                     {running > 0 ? `${running} building` : "idle"}
                   </span>

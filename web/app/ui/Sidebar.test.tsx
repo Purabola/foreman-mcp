@@ -362,3 +362,44 @@ describe("On screen list", () => {
     expect(props.onRemove).toHaveBeenCalledWith(BATTERY.key);
   });
 });
+
+describe("Saved sidebar order", () => {
+  it("is not written before the first snapshot", () => {
+    localStorage.setItem(ORDER_STORAGE_KEY, JSON.stringify([BLOG.key, SAIL.key]));
+    renderSidebar({ projects: [], loaded: false, route: { kind: "pane", project: null, pane: "dashboard" } });
+    expect(JSON.parse(localStorage.getItem(ORDER_STORAGE_KEY) ?? "null")).toEqual([BLOG.key, SAIL.key]);
+  });
+
+  it("keeps keys of projects it does not know, and shows only known ones", () => {
+    localStorage.setItem(ORDER_STORAGE_KEY, JSON.stringify(["gone00000000", SAIL.key]));
+    renderSidebar({ projects: [BATTERY, SAIL], loaded: true });
+    expect(JSON.parse(localStorage.getItem(ORDER_STORAGE_KEY) ?? "null")).toEqual([
+      "gone00000000",
+      SAIL.key,
+      BATTERY.key,
+    ]);
+    expect(optionNames(openPicker())).toEqual(["Sail", "Battery Monitor"]);
+  });
+});
+
+describe("Projects with one name", () => {
+  const WORK = makeProject("ffffffffffff", "app", { root: "/Users/purabola/work/app", lastActivityAt: AT + 10 });
+  const HOME = makeProject("gggggggggggg", "app", { root: "/Users/purabola/home/app", lastActivityAt: AT + 9 });
+
+  it("show the parent folder as text, and search matches it", () => {
+    renderSidebar({ projects: [WORK, HOME, SAIL], route: route(WORK.key), onScreen: [WORK.key] });
+    expect(pickerButton().textContent).toContain("in work");
+    const listbox = openPicker();
+    expect(optionNames(listbox)).toEqual(["app in work", "app in home", "Sail"]);
+
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "home" } });
+    expect(optionNames(listbox)).toEqual(["app in home"]);
+  });
+
+  it("leave a unique name alone", () => {
+    renderSidebar({ projects: [WORK, SAIL], route: route(WORK.key), onScreen: [WORK.key] });
+    expect(optionNames(openPicker())).toEqual(["app", "Sail"]);
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "work" } });
+    expect(screen.getByText(/No project matches/)).toBeTruthy();
+  });
+});

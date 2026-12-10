@@ -7,7 +7,7 @@ import type { Builder, Plan, Project, Snapshot } from "../shared/types.ts";
 import { App } from "./App.tsx";
 import { sampleBuilders, sampleSnapshot } from "./dev/sample.ts";
 import { PICKED_STORAGE_KEY, SCREEN_STORAGE_KEY } from "./screen.ts";
-import { dispatch } from "./store.ts";
+import { connect, dispatch } from "./store.ts";
 
 function memoryStorage(): Storage {
   const items = new Map<string, string>();
@@ -253,6 +253,54 @@ describe("projects on screen", () => {
     expect(note.textContent).toContain("Task nope not found");
     fireEvent.click(within(note).getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByText(/not found/)).toBeNull();
+  });
+
+  it("shows the dashboard, not an empty grid, with no projects and stale stored keys", () => {
+    localStorage.setItem(SCREEN_STORAGE_KEY, JSON.stringify([A.key, B.key]));
+    dispatch({ type: "snapshot", data: { ...SNAPSHOT, projects: [], builders: [], plans: [] } });
+    window.location.hash = "";
+    render(<App />);
+    expect(grid()).toBeNull();
+    expect(document.querySelector(".main .pane")).not.toBeNull();
+  });
+
+  it("fetches Talk history again when the event stream reopens after a drop", async () => {
+    class FakeSource {
+      static all: FakeSource[] = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((message: MessageEvent<string>) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        FakeSource.all.push(this);
+      }
+      close(): void {}
+    }
+    vi.stubGlobal("EventSource", FakeSource);
+    const actionCalls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith("/api/actions")) {
+          actionCalls.push(url);
+          return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Promise<Response>(() => {});
+      }),
+    );
+    window.location.hash = `#/p/${A.key}/talk`;
+    render(<App />);
+    await waitFor(() => expect(actionCalls).toHaveLength(1));
+
+    connect();
+    act(() => FakeSource.all.at(-1)?.onopen?.());
+    vi.useFakeTimers();
+    act(() => FakeSource.all.at(-1)?.onerror?.());
+    act(() => vi.advanceTimersByTime(1000));
+    vi.useRealTimers();
+    act(() => FakeSource.all.at(-1)?.onopen?.());
+
+    await waitFor(() => expect(actionCalls).toHaveLength(2));
   });
 
   it("shows the unknown-task note above the grid too", async () => {

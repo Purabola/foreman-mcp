@@ -1,8 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createElement, StrictMode } from "react";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import type { Builder, Project } from "../shared/types.ts";
 import { sampleBuilders } from "./dev/sample.ts";
 import {
   MAX_ON_SCREEN,
+  PICKED_STORAGE_KEY,
+  SCREEN_STORAGE_KEY,
+  useScreen,
   builderMark,
   cellStatus,
   formatUsd,
@@ -53,6 +58,77 @@ describe("on-screen list", () => {
     expect(gridClass(2)).toBe("screen-grid-2");
     expect(gridClass(3)).toBe("screen-grid-4");
     expect(gridClass(4)).toBe("screen-grid-4");
+  });
+});
+
+function memoryStorage(): Storage & { reads: string[] } {
+  const items = new Map<string, string>();
+  const reads: string[] = [];
+  return {
+    reads,
+    get length() {
+      return items.size;
+    },
+    clear: () => items.clear(),
+    getItem: (key) => {
+      reads.push(key);
+      return items.get(key) ?? null;
+    },
+    key: (index) => [...items.keys()][index] ?? null,
+    removeItem: (key) => void items.delete(key),
+    setItem: (key, value) => void items.set(key, String(value)),
+  };
+}
+
+function projects(...keys: string[]): Project[] {
+  return keys.map((key) => ({ key }) as Project);
+}
+
+describe("useScreen", () => {
+  let storage: ReturnType<typeof memoryStorage>;
+
+  beforeEach(() => {
+    storage = memoryStorage();
+    vi.stubGlobal("localStorage", storage);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("drops stale stored keys once the snapshot is loaded, even with no projects", () => {
+    storage.setItem(SCREEN_STORAGE_KEY, JSON.stringify(["x", "y"]));
+    const view = renderHook(({ list, loaded }) => useScreen(list, null, loaded), {
+      initialProps: { list: [] as Project[], loaded: false },
+    });
+    // Before the snapshot, the stored keys stand.
+    expect(view.result.current.on).toEqual(["x", "y"]);
+    view.rerender({ list: [], loaded: true });
+    expect(view.result.current.on).toEqual([]);
+  });
+
+  it("reads the last pick from storage once, not on every render", () => {
+    storage.setItem(PICKED_STORAGE_KEY, JSON.stringify("a"));
+    const view = renderHook(({ focused }) => useScreen(projects("a", "b"), focused), {
+      initialProps: { focused: "a" as string | null },
+    });
+    view.rerender({ focused: "a" });
+    view.rerender({ focused: "a" });
+    expect(storage.reads.filter((key) => key === PICKED_STORAGE_KEY)).toHaveLength(1);
+  });
+
+  it("replaces the picked project in StrictMode when a link names another one", () => {
+    storage.setItem(SCREEN_STORAGE_KEY, JSON.stringify(["a", "c"]));
+    storage.setItem(PICKED_STORAGE_KEY, JSON.stringify("a"));
+    const view = renderHook(({ focused }) => useScreen(projects("a", "b", "c", "d"), focused), {
+      initialProps: { focused: "b" as string | null },
+      wrapper: ({ children }) => createElement(StrictMode, null, children),
+    });
+    expect(view.result.current.on).toEqual(["b", "c"]);
+    act(() => view.rerender({ focused: "d" }));
+    expect(view.result.current.on).toEqual(["d", "c"]);
+    expect(JSON.parse(storage.getItem(SCREEN_STORAGE_KEY) ?? "[]")).toEqual(["d", "c"]);
   });
 });
 

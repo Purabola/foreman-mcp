@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ActionStatus, Builder, TaskDiff, TaskState } from "../../../shared/types.ts";
 import { getTaskDiff } from "../../api.ts";
 import { useRoute } from "../../router.ts";
@@ -34,6 +34,8 @@ const STATE_TAG: Record<string, TagTone> = {
 };
 
 interface DiffEntry {
+  /** The task this entry belongs to. Only the selected task keeps a body. */
+  id: string;
   /** Bumped by Refresh; a response for an older tick never overwrites a newer one. */
   tick: number;
   state: "loading" | "ok" | "error";
@@ -43,38 +45,53 @@ interface DiffEntry {
 }
 
 interface Totals {
-  additions: number;
-  deletions: number;
+  added: number;
+  deleted: number;
 }
+
+/** How many list-total requests may run at once. */
+const TOTALS_CONCURRENCY = 2;
 
 function isSampleMode(): boolean {
   if (typeof window === "undefined") return false;
   return new URLSearchParams(window.location.search).has("sample");
 }
 
-/**
- * The selected task comes from ?task=<id>, the link shape other panes use.
- * A ?task inside the hash is accepted too, because a link built from a hash
- * route can put the query after the "#".
- */
-function taskFromUrl(): string | null {
-  if (typeof window === "undefined") return null;
-  const direct = new URLSearchParams(window.location.search).get("task");
-  if (direct !== null && direct.length > 0) return direct;
-  const hash = window.location.hash;
+/** Splits a hash like "#/p/key/diffs?task=x" into its path and its query. */
+function splitHash(hash: string): { path: string; params: URLSearchParams } {
   const question = hash.indexOf("?");
-  if (question !== -1) {
-    const fromHash = new URLSearchParams(hash.slice(question + 1)).get("task");
-    if (fromHash !== null && fromHash.length > 0) return fromHash;
-  }
-  return null;
+  if (question === -1) return { path: hash, params: new URLSearchParams() };
+  return { path: hash.slice(0, question), params: new URLSearchParams(hash.slice(question + 1)) };
 }
 
-function writeTaskToUrl(id: string): void {
+/**
+ * The selected task lives only in the hash query: #/p/<key>/diffs?task=<id>,
+ * the link shape other panes build. A ?task in location.search is ignored.
+ */
+function taskFromHash(): string | null {
+  if (typeof window === "undefined") return null;
+  const id = splitHash(window.location.hash).params.get("task");
+  return id !== null && id.length > 0 ? id : null;
+}
+
+function writeTaskToHash(id: string): void {
   if (typeof window === "undefined") return;
   const url = new URL(window.location.href);
-  url.searchParams.set("task", id);
-  window.history.replaceState(null, "", url.toString());
+  url.searchParams.delete("task");
+  const { path, params } = splitHash(url.hash);
+  params.set("task", id);
+  // replaceState fires no hashchange, and the router ignores the query.
+  url.hash = `${path}?${params.toString()}`;
+  window.history.replaceState(window.history.state, "", url.toString());
+}
+
+/** Older builds wrote ?task to location.search. Drop it so it never wins. */
+function dropTaskFromSearch(): void {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("task")) return;
+  url.searchParams.delete("task");
+  window.history.replaceState(window.history.state, "", url.toString());
 }
 
 function errorMessage(error: unknown): string {
@@ -82,13 +99,13 @@ function errorMessage(error: unknown): string {
 }
 
 function totalsOf(diff: TaskDiff): Totals {
-  let additions = 0;
-  let deletions = 0;
+  let added = 0;
+  let deleted = 0;
   for (const file of diff.files) {
-    additions += file.additions;
-    deletions += file.deletions;
+    added += file.additions;
+    deleted += file.deletions;
   }
-  return { additions, deletions };
+  return { added, deleted };
 }
 
 function formatTime(at: number): string {
@@ -97,74 +114,147 @@ function formatTime(at: number): string {
   return `${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
 }
 
-function seedEntries(ids: string[]): Record<string, DiffEntry> {
-  const seeded: Record<string, DiffEntry> = {};
+function sampleTotals(ids: string[]): Record<string, Totals> {
+  const totals: Record<string, Totals> = {};
   for (const id of ids) {
     const diff = sampleTaskDiffs[id];
-    if (diff !== undefined) seeded[id] = { tick: 0, state: "ok", diff, fetchedAt: Date.now() };
+    if (diff !== undefined) totals[id] = totalsOf(diff);
   }
-  return seeded;
+  return totals;
 }
 
 /**
- * Loads a TaskDiff per task id. The first load of every listed task feeds the
- * "+A -D" totals in the task list; `tick` refetches the selected task, which is
- * what Refresh and the running-task timer do.
+ * Loads diffs for the pane. Only the selected task keeps its full diff, and
+ * `tick` refetches it (Refresh and the running-task timer). The other listed
+ * tasks are fetched in the background, at most TOTALS_CONCURRENCY at a time,
+ * after the selected one settles, and only their "+A -D" totals are kept.
+ * One request per id is in flight at a time.
  */
 function useTaskDiffs(
-  ids: string[],
-  idsKey: string,
+  listIds: string[],
+  listKey: string,
   selectedId: string | null,
   tick: number,
   sample: boolean,
-): Record<string, DiffEntry> {
-  const [entries, setEntries] = useState<Record<string, DiffEntry>>(() =>
-    sample ? seedEntries(ids) : {},
-  );
+): { entry: DiffEntry | undefined; totals: Record<string, Totals> } {
+  const [entry, setEntry] = useState<DiffEntry | undefined>(undefined);
+  const [totals, setTotals] = useState<Record<string, Totals>>({});
+  const totalsRef = useRef(totals);
+  totalsRef.current = totals;
 
-  useEffect(() => {
-    if (sample) return;
-    const jobs = ids
-      .map((id) => ({ id, tick: id === selectedId ? tick : 0 }))
-      .filter((job) => {
-        const current = entries[job.id];
-        return current === undefined || current.tick < job.tick;
-      });
-    if (jobs.length === 0) return;
+  const inflight = useRef(new Map<string, Promise<TaskDiff>>());
+  const queue = useRef<string[]>([]);
+  const running = useRef(0);
+  const failed = useRef(new Set<string>());
 
-    setEntries((previous) => {
-      const next = { ...previous };
-      for (const job of jobs) {
-        // Keep the last good diff visible while a refresh is in flight.
-        const last = previous[job.id];
-        next[job.id] = {
-          tick: job.tick,
-          state: "loading",
-          ...(last?.diff === undefined ? {} : { diff: last.diff }),
-          ...(last?.fetchedAt === undefined ? {} : { fetchedAt: last.fetchedAt }),
-        };
-      }
-      return next;
+  const load = useCallback((id: string): Promise<TaskDiff> => {
+    const existing = inflight.current.get(id);
+    if (existing !== undefined) return existing;
+    const request = getTaskDiff(id).finally(() => {
+      inflight.current.delete(id);
     });
+    inflight.current.set(id, request);
+    return request;
+  }, []);
 
-    for (const job of jobs) {
-      const accept = (update: Omit<DiffEntry, "tick">) => {
-        setEntries((previous) => {
-          const current = previous[job.id];
-          if (current !== undefined && current.tick > job.tick) return previous;
-          return { ...previous, [job.id]: { tick: job.tick, ...update } };
-        });
+  const keepTotals = useCallback((id: string, diff: TaskDiff) => {
+    const next = totalsOf(diff);
+    setTotals((previous) => {
+      const old = previous[id];
+      if (old !== undefined && old.added === next.added && old.deleted === next.deleted) return previous;
+      return { ...previous, [id]: next };
+    });
+  }, []);
+
+  // The selected task: a full diff. Moving the selection drops the old body.
+  useEffect(() => {
+    if (sample || selectedId === null) return;
+    const id = selectedId;
+    let live = true;
+    setEntry((previous) => {
+      // Keep the last good diff visible while a refresh is in flight.
+      const same = previous !== undefined && previous.id === id;
+      return {
+        id,
+        tick,
+        state: "loading",
+        ...(same && previous.diff !== undefined ? { diff: previous.diff } : {}),
+        ...(same && previous.fetchedAt !== undefined ? { fetchedAt: previous.fetchedAt } : {}),
       };
-      void getTaskDiff(job.id).then(
-        (diff) => accept({ state: "ok", diff, fetchedAt: Date.now() }),
-        (error: unknown) => accept({ state: "error", message: errorMessage(error) }),
-      );
-    }
-    // entries is read once per tick change; adding it would refetch on every response.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [idsKey, selectedId, tick, sample]);
+    });
+    load(id).then(
+      (diff) => {
+        failed.current.delete(id);
+        keepTotals(id, diff);
+        if (live) setEntry({ id, tick, state: "ok", diff, fetchedAt: Date.now() });
+      },
+      (error: unknown) => {
+        if (!live) return;
+        setEntry((previous) => ({
+          id,
+          tick,
+          state: "error",
+          message: errorMessage(error),
+          ...(previous?.id === id && previous.diff !== undefined ? { diff: previous.diff } : {}),
+          ...(previous?.id === id && previous.fetchedAt !== undefined ? { fetchedAt: previous.fetchedAt } : {}),
+        }));
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [selectedId, tick, sample, load, keepTotals]);
 
-  return entries;
+  const pump = useCallback(() => {
+    while (running.current < TOTALS_CONCURRENCY && queue.current.length > 0) {
+      const id = queue.current.shift() as string;
+      if (totalsRef.current[id] !== undefined || inflight.current.has(id)) continue;
+      running.current += 1;
+      load(id)
+        .then(
+          (diff) => keepTotals(id, diff),
+          () => {
+            // No retry loop: the row shows no counts until the task is opened.
+            failed.current.add(id);
+          },
+        )
+        .finally(() => {
+          running.current -= 1;
+          pump();
+        });
+    }
+  }, [load, keepTotals]);
+
+  const selectedSettled = selectedId === null || (entry?.id === selectedId && entry.state !== "loading");
+
+  // List totals for the other tasks, once the selected diff has settled.
+  useEffect(() => {
+    if (sample || !selectedSettled) return;
+    queue.current = listIds.filter(
+      (id) => id !== selectedId && totalsRef.current[id] === undefined && !failed.current.has(id),
+    );
+    pump();
+    return () => {
+      queue.current = [];
+    };
+    // listKey stands for listIds.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listKey, selectedId, selectedSettled, sample, pump]);
+
+  const sampleView = useMemo(() => {
+    if (!sample) return null;
+    const diff = selectedId === null ? undefined : sampleTaskDiffs[selectedId];
+    const sampleEntry: DiffEntry | undefined =
+      selectedId === null || diff === undefined
+        ? undefined
+        : { id: selectedId, tick: 0, state: "ok", diff, fetchedAt: Date.now() };
+    return { entry: sampleEntry, totals: sampleTotals(listIds) };
+    // listKey stands for listIds.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sample, selectedId, listKey]);
+
+  if (sampleView !== null) return sampleView;
+  return { entry: entry?.id === selectedId ? entry : undefined, totals };
 }
 
 function TaskRow({
@@ -194,8 +284,8 @@ function TaskRow({
           <span className="diffs-task-id">{builder.id}</span>
           {totals !== null && (
             <span className="diffs-task-counts">
-              <span className="diff-add-count">+{totals.additions}</span>
-              <span className="diff-del-count">-{totals.deletions}</span>
+              <span className="diff-add-count">+{totals.added}</span>
+              <span className="diff-del-count">-{totals.deleted}</span>
             </span>
           )}
         </span>
@@ -211,7 +301,7 @@ export function DiffsPane() {
   const sample = isSampleMode();
   const anchorBase = useId();
 
-  const [selectedId, setSelectedId] = useState<string | null>(() => taskFromUrl());
+  const [pickedId, setPickedId] = useState<string | null>(() => taskFromHash());
   const [tick, setTick] = useState(0);
 
   const projects = snapshot?.projects;
@@ -234,6 +324,14 @@ export function DiffsPane() {
       .sort((a, b) => b.createdAt - a.createdAt);
   }, [builders, activeKey]);
 
+  // A picked id only counts when it is a task of this project (in any state).
+  // An id from another project, or one the snapshot does not know, is ignored.
+  const selectedId = useMemo(() => {
+    if (pickedId === null || builders === undefined) return null;
+    const owned = builders.some((builder) => builder.id === pickedId && builder.project === activeKey);
+    return owned ? pickedId : null;
+  }, [pickedId, builders, activeKey]);
+
   const fallbackId = useMemo(() => {
     const done = tasks.find((task) => task.state === "done");
     if (done !== undefined) return done.id;
@@ -243,15 +341,10 @@ export function DiffsPane() {
 
   const activeId = selectedId ?? fallbackId;
 
-  const ids = useMemo(() => {
-    const list = tasks.map((task) => task.id);
-    if (activeId !== null && !list.includes(activeId)) list.push(activeId);
-    return list;
-  }, [tasks, activeId]);
-  const idsKey = ids.join(",");
+  const listIds = useMemo(() => tasks.map((task) => task.id), [tasks]);
+  const listKey = listIds.join(",");
 
-  const entries = useTaskDiffs(ids, idsKey, activeId, tick, sample);
-  const entry = activeId === null ? undefined : entries[activeId];
+  const { entry, totals: listTotals } = useTaskDiffs(listIds, listKey, activeId, tick, sample);
 
   const activeBuilder = useMemo(() => {
     if (activeId === null) return undefined;
@@ -266,15 +359,18 @@ export function DiffsPane() {
     return () => clearInterval(timer);
   }, [running, activeId]);
 
+  // The hash is the only home of the selection; a project switch or a link
+  // changes the hash, and with it the pick.
   useEffect(() => {
-    const sync = () => setSelectedId(taskFromUrl());
-    window.addEventListener("popstate", sync);
-    return () => window.removeEventListener("popstate", sync);
+    dropTaskFromSearch();
+    const sync = () => setPickedId(taskFromHash());
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
   }, []);
 
   const select = (id: string) => {
-    setSelectedId(id);
-    writeTaskToUrl(id);
+    setPickedId(id);
+    writeTaskToHash(id);
   };
 
   const jumpTo = (index: number) => {
@@ -306,19 +402,15 @@ export function DiffsPane() {
             </p>
           ) : (
             <ul className="diffs-task-list">
-              {tasks.map((task) => {
-                const taskEntry = entries[task.id];
-                const taskDiff = taskEntry?.diff;
-                return (
-                  <TaskRow
-                    key={task.id}
-                    builder={task}
-                    selected={task.id === activeId}
-                    totals={taskDiff === undefined ? null : totalsOf(taskDiff)}
-                    onSelect={select}
-                  />
-                );
-              })}
+              {tasks.map((task) => (
+                <TaskRow
+                  key={task.id}
+                  builder={task}
+                  selected={task.id === activeId}
+                  totals={listTotals[task.id] ?? null}
+                  onSelect={select}
+                />
+              ))}
             </ul>
           )}
         </aside>
@@ -342,8 +434,8 @@ export function DiffsPane() {
                         <span>
                           {files.length} {files.length === 1 ? "file" : "files"} changed
                         </span>
-                        <span className="diff-add-count">+{totals.additions}</span>
-                        <span className="diff-del-count">-{totals.deletions}</span>
+                        <span className="diff-add-count">+{totals.added}</span>
+                        <span className="diff-del-count">-{totals.deleted}</span>
                       </>
                     )}
                     {diff?.truncated === true && (

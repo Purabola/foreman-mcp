@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   Action,
   Builder,
@@ -10,7 +10,7 @@ import type {
   Snapshot,
   Usage,
 } from "../shared/types.ts";
-import { ACTION_CAP, applyEvent, createInitialState } from "./store.ts";
+import { ACTION_CAP, applyEvent, connect, createInitialState, getState } from "./store.ts";
 import type { State } from "./store.ts";
 
 const project: Project = {
@@ -415,5 +415,52 @@ describe("applyEvent", () => {
     });
     expect(state).toEqual(before);
     expect(next).not.toBe(state);
+  });
+});
+
+describe("reconnects", () => {
+  class FakeSource {
+    static all: FakeSource[] = [];
+    onopen: (() => void) | null = null;
+    onmessage: ((message: MessageEvent<string>) => void) | null = null;
+    onerror: (() => void) | null = null;
+    closed = false;
+    readonly url: string;
+    constructor(url: string) {
+      this.url = url;
+      FakeSource.all.push(this);
+    }
+    close(): void {
+      this.closed = true;
+    }
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("counts each reopen after a drop, not the first open", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", FakeSource);
+    const before = getState().reconnects;
+
+    connect();
+    FakeSource.all.at(-1)?.onopen?.();
+    expect(getState().connection).toBe("live");
+    expect(getState().reconnects).toBe(before);
+
+    FakeSource.all.at(-1)?.onerror?.();
+    expect(getState().connection).toBe("down");
+    vi.advanceTimersByTime(1000);
+    FakeSource.all.at(-1)?.onopen?.();
+    expect(getState().connection).toBe("live");
+    expect(getState().reconnects).toBe(before + 1);
+
+    // A snapshot after the reopen keeps the count.
+    FakeSource.all.at(-1)?.onmessage?.(
+      new MessageEvent("message", { data: JSON.stringify({ type: "snapshot", data: makeSnapshot() }) }),
+    );
+    expect(getState().reconnects).toBe(before + 1);
   });
 });

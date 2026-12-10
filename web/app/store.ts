@@ -26,6 +26,11 @@ export interface State {
   /** Streaming Opus reply text per project. */
   opusText: Record<ProjectKey, string>;
   connection: Connection;
+  /**
+   * How many times the stream has reopened after a drop. Panes that fetch
+   * history use it as a reload key, so events missed while down show up.
+   */
+  reconnects: number;
 }
 
 export const ACTION_CAP = 500;
@@ -36,6 +41,7 @@ export function createInitialState(): State {
     actions: {},
     opusText: {},
     connection: "connecting",
+    reconnects: 0,
   };
 }
 
@@ -255,6 +261,8 @@ const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000];
 let source: EventSource | null = null;
 let retryCount = 0;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
+// True after the stream drops, until it opens again.
+let dropped = false;
 
 function setConnection(connection: Connection): void {
   if (state.connection === connection) return;
@@ -284,6 +292,13 @@ export function connect(): void {
 
   events.onopen = () => {
     retryCount = 0;
+    if (dropped) {
+      // A reopen after a drop: bump the counter so panes refetch history.
+      dropped = false;
+      state = { ...state, connection: "live", reconnects: state.reconnects + 1 };
+      emit();
+      return;
+    }
     setConnection("live");
   };
 
@@ -298,6 +313,7 @@ export function connect(): void {
   };
 
   events.onerror = () => {
+    dropped = true;
     events.close();
     if (source === events) source = null;
     setConnection("down");
@@ -317,6 +333,7 @@ function loadSample(): void {
     actions: groupActions(sampleActions),
     opusText: { ...sampleOpusText },
     connection: "live",
+    reconnects: 0,
   };
   emit();
 }

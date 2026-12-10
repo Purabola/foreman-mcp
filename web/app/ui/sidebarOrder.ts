@@ -9,10 +9,21 @@ function byActivity(a: Project, b: Project): number {
   return (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0);
 }
 
-/** Saved keys that still exist, in saved order, then unseen projects by activity. */
+/**
+ * The display order: saved keys that still exist, in saved order, then unseen
+ * projects by activity. Use keptOrder for what to save.
+ */
 export function mergeOrder(saved: readonly string[], projects: readonly Project[]): string[] {
   const exists = new Set(projects.map((project) => project.key));
-  const kept = saved.filter((key, index) => exists.has(key) && saved.indexOf(key) === index);
+  return keptOrder(saved, projects).filter((key) => exists.has(key));
+}
+
+/**
+ * The order to save: every saved key, unknown ones too, then unseen projects
+ * by activity. A project missing from one snapshot keeps its place.
+ */
+export function keptOrder(saved: readonly string[], projects: readonly Project[]): string[] {
+  const kept = saved.filter((key, index) => saved.indexOf(key) === index);
   const seen = new Set(kept);
   const added = projects
     .filter((project) => !seen.has(project.key))
