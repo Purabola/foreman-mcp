@@ -90,3 +90,60 @@ test("waitingLine keeps the queued reason for queued tasks", () => {
   const running = [{ id: "t8", title: "waiting task", state: "queued", waiting: "files busy: a.js" }];
   assert.match(wait.waitingLine(running, []), /queued: files busy: a\.js/);
 });
+
+// ── inbox claims and who takes an event (src/events.js) ──
+const E = await import("../src/events.js");
+const O = await import("../src/owner.js");
+
+test("claimEvents: only one reader wins a file; release and drop do what they say", () => {
+  const box = fs.mkdtempSync(path.join(home, "box-"));
+  const f1 = path.join(box, "1-a.json");
+  const f2 = path.join(box, "2-b.json");
+  fs.writeFileSync(f1, JSON.stringify({ id: "1-a", task: TASK, kind: "done" }));
+  fs.writeFileSync(f2, "{not json");
+  const first = E.claimEvents([f1, f2]);
+  assert.equal(first.length, 2);
+  assert.equal(first[0].e.kind, "done");
+  assert.equal(first[1].e, null, "unreadable files are claimed too, with e null");
+  assert.deepEqual(E.claimEvents([f1, f2]), [], "a second reader gets nothing");
+  assert.deepEqual(fs.readdirSync(box).filter((f) => f.endsWith(".json")), [], "claimed files leave every *.json listing");
+  E.releaseClaims(first.slice(0, 1));
+  assert.ok(fs.existsSync(f1), "released back to the inbox");
+  E.dropClaims(first.slice(1));
+  assert.deepEqual(fs.readdirSync(box).sort(), ["1-a.json"]);
+});
+
+test("recoverStaleClaims puts back claims older than 5 minutes only", () => {
+  const box = fs.mkdtempSync(path.join(home, "box-"));
+  const stale = path.join(box, "3-c.json.4242.claim");
+  const fresh = path.join(box, "4-d.json.4242.claim");
+  fs.writeFileSync(stale, "{}");
+  fs.writeFileSync(fresh, "{}");
+  const old = new Date(Date.now() - 6 * 60_000);
+  fs.utimesSync(stale, old, old);
+  assert.deepEqual(E.recoverStaleClaims(box), ["3-c.json"]);
+  assert.deepEqual(fs.readdirSync(box).sort(), ["3-c.json", "4-d.json.4242.claim"]);
+});
+
+test("mayTake: own session yes, no session by the caller's rule, another session only when orphaned", () => {
+  const proj = fs.mkdtempSync(path.join(home, "proj-"));
+  const m = { id: "tx", project: proj, plannerSession: "ses_A" };
+  const old = { t: new Date(Date.now() - 2 * 60_000).toISOString() };
+  const fresh = { t: new Date().toISOString() };
+  assert.equal(E.mayTake(fresh, m, "ses_A"), true);
+  assert.equal(E.mayTake(fresh, { id: "ty", project: proj }, "ses_B", { isOwner: true }), true);
+  assert.equal(E.mayTake(fresh, { id: "ty", project: proj }, "ses_B", { isOwner: false }), false);
+  // Session A ended: B, a planner of the same project, takes the old event, never the fresh one.
+  assert.equal(E.mayTake(old, m, "ses_B", { root: proj, anyPlanner: true }), true);
+  assert.equal(E.mayTake(fresh, m, "ses_B", { root: proj, anyPlanner: true }), false);
+  assert.equal(E.mayTake(old, m, "ses_B", { root: home, anyPlanner: true }), false, "another project's planner never");
+  // The age also comes from the file name when the event has no t.
+  assert.equal(E.mayTake({}, m, "ses_B", { root: proj, anyPlanner: true, file: `${Date.now() - 120_000}-abc.json` }), true);
+  // A watcher takes it only as the fresh owner.
+  assert.equal(E.mayTake(old, m, "ses_B", { root: proj }), false);
+  O.claim(proj, "ses_B");
+  assert.equal(E.mayTake(old, m, "ses_B", { root: proj }), true);
+  // Session A's plugin still owns the project: A is alive, leave it.
+  O.claim(proj, "ses_A");
+  assert.equal(E.mayTake(old, m, "ses_B", { root: proj, anyPlanner: true }), false);
+});

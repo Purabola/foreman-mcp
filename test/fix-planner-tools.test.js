@@ -134,7 +134,7 @@ test("result says when foreman committed the worktree and shows the API-equivale
   const status = await call("status");
   assert.match(status.text, /^ta .*\(Go plan; ≈\$0\.0360 at API prices\)/m);
   const board = await call("board");
-  assert.match(board.text, /Builder cost for this project: \$0\.0000 \(\+ Go plan runs ≈\$0\.0360 at API prices\)/);
+  assert.match(board.text, /Builder cost for this project: \$0\.0000 \(\+ API-price estimate for \$0 runs ≈\$0\.0360\)/);
 });
 
 test("wait_any recommends 120-180 s and defaults to 150; tasks take effort and max_minutes", async () => {
@@ -150,7 +150,7 @@ test("wait_any recommends 120-180 s and defaults to 150; tasks take effort and m
   const batch = tools.find((t) => t.name === "delegate_batch");
   assert.ok(batch.inputSchema.properties.tasks.items.properties.effort);
 
-  const r = await call("delegate", { title: "look", spec: "read it", mode: "scout", effort: "low", depends_on: ["tnever"] });
+  const r = await call("delegate", { title: "look", spec: "read it", mode: "scout", effort: "low", depends_on: ["ta"] });
   const id = r.text.match(/^(t\w+)/m)[1];
   const meta = JSON.parse(fs.readFileSync(path.join(home, "tasks", id, "meta.json"), "utf8"));
   assert.equal(meta.effort, "low");
