@@ -16,6 +16,7 @@ import * as R from "./rules.js";
 import * as RV from "./review.js";
 import * as O from "./owner.js";
 import * as S from "./sessions.js";
+import * as RT from "./retro.js";
 import { reviewingLabel, openQuestions, openQuestionsText, waitingLine, eventsText, mayTake,
   claimEvents, releaseClaims, dropClaims, recoverStaleClaims } from "./events.js";
 
@@ -288,7 +289,7 @@ function planner() {
       const st = plan.steps.find((s) => s.id === id); if (!st) return fail(`No step ${id}.`);
       st.status = status; if (note !== undefined) st.note = note;
       C.writePlan(proj, plan); C.log("OPUS", "PLAN", "plan_step", `${id} → ${status}${note ? `: ${note}` : ""}`, { project: proj });
-      return ok("Updated.");
+      return ok(`Updated.${RT.retroPrompt(proj)}`);
     }));
 
   server.tool("board", "One compact overview of the current project: plan, every open task (running, queued with reason, waiting on you, done awaiting review), and builder cost.",
@@ -498,7 +499,21 @@ function planner() {
   server.tool("merge", "Merge one or more reviewed tasks into the branch checked out at their project path (the folder you delegated from; a linked git worktree is its own project), in the order given, removing their worktrees. With test_cmd, runs it after each merge and stops at the first failure. Starts any queued tasks that were waiting on these.",
     { task_ids: z.array(z.string()).min(1), test_cmd: z.string().optional().describe("Project test command to run after each merge"),
       squash: z.boolean().default(false).describe("One commit per task, titled with the task title, instead of the branch commit plus a merge commit") },
-    wrap(async ({ task_ids, test_cmd, squash }) => { task_ids.forEach(ownOnly); return ok(await ops.merge({ taskIds: task_ids, squash, testCmd: test_cmd, by: "OPUS" })); }));
+    wrap(async ({ task_ids, test_cmd, squash }) => {
+      task_ids.forEach(ownOnly);
+      const text = await ops.merge({ taskIds: task_ids, squash, testCmd: test_cmd, by: "OPUS" });
+      return ok(`${text}${RT.retroPrompt(C.meta(task_ids[0])?.project)}`);
+    }));
+
+  server.tool("retro", "Save your review of a finished foreman project (asked for once, when every plan step is done and every builder task is merged): a few honest, specific sentences on each topic. Saved to ~/.foreman/reviews/.",
+    { builders: z.string().describe("Builder behaviour: did they loop? Quality and speed? Major complaints?"),
+      foreman: z.string().describe("Friction in foreman itself: delegating, managing builders, setting rules and specs"),
+      all_opus: z.string().describe("Hypothetical: how much faster or better Opus alone would have done it; time and cost saved or lost because of foreman, with numbers"),
+      project: z.string().optional() },
+    wrap(async ({ builders, foreman, all_opus, project }) => {
+      const file = RT.writeRetro(root(project), { builders, foreman, all_opus }, C.plannerSession());
+      return ok(`Review saved to ${file}. Thank you; now report to the user.`);
+    }));
 
   server.tool("discard", "Throw away a task: stop it, delete its worktree and branch.",
     { task_id: z.string() },
