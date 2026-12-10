@@ -1130,9 +1130,47 @@ test("a refresh that throws keeps the last snapshot and logs one line per minute
   }
 });
 
+test("a slow snapshot build writes one line to web.log, once a minute at most", () => {
+  const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-slow-")));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "foreman-store-slow-root-")));
+  writeTask(other, "tslow1", { project: root, cwd: root });
+  writeTask(other, "tslow2", { project: root, cwd: root });
+  const saved = process.env.FOREMAN_SLOW_BUILD_MS;
+  const lines: string[] = [];
+  const fast: string[] = [];
+  let slow: ReturnType<typeof createStore> | null = null;
+  let quick: ReturnType<typeof createStore> | null = null;
+  try {
+    // Every build is "slow" at a 0 ms limit.
+    process.env.FOREMAN_SLOW_BUILD_MS = "0";
+    slow = createStore({ home: other, watch: false, log: (line) => lines.push(line) });
+    slow.refresh();
+    slow.refresh();
+    assert.equal(lines.length, 1, "rate-limited to one line a minute");
+    assert.match(lines[0], /^\d{4}-\d\d-\d\dT[\d:.]+Z foreman web server: slow first load: snapshot built in \d+ ms \(2 tasks, \d+\.\d KB\)$/);
+    const kb = Number(/, ([\d.]+) KB/.exec(lines[0])?.[1]);
+    const real = Buffer.byteLength(JSON.stringify(slow.snapshot())) / 1024;
+    assert.ok(Math.abs(kb - real) < 1, `size ${kb} KB is about the snapshot's ${real.toFixed(1)} KB`);
+
+    // A build under the limit writes nothing.
+    process.env.FOREMAN_SLOW_BUILD_MS = "600000";
+    quick = createStore({ home: other, watch: false, log: (line) => fast.push(line) });
+    quick.refresh();
+    assert.deepEqual(fast, []);
+  } finally {
+    if (saved === undefined) delete process.env.FOREMAN_SLOW_BUILD_MS;
+    else process.env.FOREMAN_SLOW_BUILD_MS = saved;
+    slow?.close();
+    quick?.close();
+    fs.rmSync(other, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("the watcher ignores the server's own files: web.log, attachments/ and opus/", () => {
   assert.equal(isOwnFile("web.log"), true);
   assert.equal(isOwnFile(path.join("attachments", "abcdef123456", "index.json")), true);
+  assert.equal(isOwnFile(path.join("taken", "1-a.json")), true);
   assert.equal(isOwnFile("attachments"), true);
   assert.equal(isOwnFile(path.join("opus", "abcdef123456.json")), true);
   assert.equal(isOwnFile(path.join("tasks", "t1", "meta.json")), false);

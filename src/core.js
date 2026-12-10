@@ -311,13 +311,78 @@ export const taskDir = (id) => path.join(String(id).startsWith("crit_") ? CRITIC
 export const meta = (id) => readJSON(path.join(taskDir(id), "meta.json"));
 // Patch a task's meta. A task without a meta.json is an error: writing the
 // patch alone made a broken task out of nothing.
+// Every patch is a short critical section under tasks/<id>/meta.lock: the
+// newest meta is read inside the lock, so a builder's report_progress can no
+// longer write an older copy over a planner's change (a lost stopReason).
 export const setMeta = (id, patch) => {
-  const old = meta(id);
-  if (!old) throw new Error(`unknown task ${id}`);
-  const m = { ...old, ...patch };
-  writeJSON(path.join(taskDir(id), "meta.json"), m);
-  return m;
+  const file = path.join(taskDir(id), "meta.json");
+  const lock = takeMetaLock(taskDir(id));
+  try {
+    const old = meta(id);
+    if (!old) throw new Error(`unknown task ${id}`);
+    const m = { ...old, ...patch };
+    writeJSON(file, m);
+    return m;
+  } finally { if (lock) releaseMetaLock(lock); }
 };
+
+// The meta lock. A separate name from settle/start/queue locks, held only
+// inside setMeta (which never calls itself), so it cannot deadlock with them.
+// A lock older than META_LOCK_STALE_MS, or whose holder pid is dead, is taken
+// over. Waiting is a short synchronous backoff; setMeta stays synchronous.
+const META_LOCK_STALE_MS = Number(process.env.FOREMAN_META_LOCK_STALE_MS) > 0 ? Number(process.env.FOREMAN_META_LOCK_STALE_MS) : 5000;
+const sleepSync = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch {} };
+
+// Returns { file, token } when taken, or null when no lock can be made (a
+// missing task folder, no permission): then setMeta behaves as it did before.
+function takeMetaLock(dir) {
+  const file = path.join(dir, "meta.lock");
+  const token = `${process.pid} ${crypto.randomBytes(6).toString("hex")}`;
+  const end = Date.now() + META_LOCK_STALE_MS * 2 + 1000;
+  let wait = 2;
+  for (;;) {
+    let fd;
+    try { fd = fs.openSync(file, "wx"); }
+    catch (e) {
+      if (e.code !== "EEXIST") return null;
+      if (takeOverStaleMetaLock(file)) continue;
+      if (Date.now() >= end) return null; // never wait forever: write unlocked
+      sleepSync(wait);
+      wait = Math.min(wait * 2, 50);
+      continue;
+    }
+    try { fs.writeSync(fd, token); } catch {} finally { fs.closeSync(fd); }
+    return { file, token };
+  }
+}
+
+// Remove a stale meta lock. The lock is renamed to a private name first, so
+// two waiters cannot both remove it; when the rename caught a newer lock than
+// the one judged stale, it is put back. Returns true when the caller may retry.
+function takeOverStaleMetaLock(file) {
+  let st, text;
+  try { st = fs.statSync(file); text = fs.readFileSync(file, "utf8").trim(); }
+  catch (e) { return e.code === "ENOENT"; }
+  const age = Date.now() - st.mtimeMs;
+  const pid = Number(text.split(" ")[0]);
+  const deadHolder = Number.isInteger(pid) && pid > 0 && pid !== process.pid && !pidAlive(pid);
+  if (age < META_LOCK_STALE_MS && !deadHolder) return false;
+  const aside = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.stale`;
+  try { fs.renameSync(file, aside); } catch { return true; } // someone else moved it
+  try {
+    if (fs.statSync(aside).ino !== st.ino) {
+      try { fs.linkSync(aside, file); } catch {}
+    }
+  } catch {}
+  fs.rmSync(aside, { force: true });
+  return true;
+}
+
+// Release only our own lock: a slow holder whose lock was taken over must not
+// remove the new holder's.
+function releaseMetaLock({ file, token }) {
+  try { if (fs.readFileSync(file, "utf8").trim() === token) fs.rmSync(file, { force: true }); } catch {}
+}
 export const allTasks = () => fs.readdirSync(TASKS).map(meta).filter(Boolean);
 
 export function git(cwd, ...args) {

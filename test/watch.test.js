@@ -47,9 +47,9 @@ task("tb", b);
 test.after(() => fs.rmSync(base, { recursive: true, force: true }));
 
 // Start the watcher; collect its NDJSON lines.
-function watch(extra = []) {
-  const child = spawn(process.execPath, [WATCH, "--project", a, "--session", "ses_me", ...extra], {
-    env: { ...process.env, FOREMAN_HOME: home, FOREMAN_OPENCODE: "/bin/true", FOREMAN_WATCH_MS: "150" },
+function watch(extra = [], { session = "ses_me", env = {} } = {}) {
+  const child = spawn(process.execPath, [WATCH, "--project", a, "--session", session, ...extra], {
+    env: { ...process.env, FOREMAN_HOME: home, FOREMAN_OPENCODE: "/bin/true", FOREMAN_WATCH_MS: "150", ...env },
     stdio: ["pipe", "pipe", "pipe"],
   });
   const lines = [];
@@ -301,4 +301,105 @@ test("a board is printed again when the owner's claim goes stale, though nothing
     await sleep(500);
     assert.equal(boards(), 2, "printed once, not every tick");
   } finally { w.child.stdin.end(); await w.exited; }
+});
+
+// ── taken events and replay ──
+const takenDir = path.join(home, "taken");
+const taken = () => { try { return fs.readdirSync(takenDir).filter((f) => f.endsWith(".json")).sort(); } catch { return []; } };
+const clearTaken = () => fs.rmSync(takenDir, { recursive: true, force: true });
+function takenFile(id, taskId, takenBy, takenAt) {
+  fs.mkdirSync(takenDir, { recursive: true });
+  fs.writeFileSync(path.join(takenDir, `${id}.json`), JSON.stringify({ id, task: taskId, kind: "done", summary: `done ${taskId}`, takenAt, takenBy }));
+}
+
+test("taken events move to taken/ with takenAt and takenBy, and a restarted watcher replays them", async () => {
+  clearInbox(); clearTaken();
+  writeMeta("ttake", { state: "done", plannerSession: "ses_me" });
+  setOwner(a, "ses_me");
+  event("tk1", "ttake");
+  const before = Date.now();
+  let w = watch(["--consume"]);
+  try {
+    await w.waitFor((l) => l.type === "events" && l.events.some((e) => e.id === "tk1"));
+    assert.equal(w.lines.filter((l) => l.type === "replay").length, 0, "nothing to replay at first start");
+    assert.deepEqual(inbox(), []);
+    assert.deepEqual(taken(), ["tk1.json"]);
+    const kept = JSON.parse(fs.readFileSync(path.join(takenDir, "tk1.json"), "utf8"));
+    assert.equal(kept.id, "tk1");
+    assert.equal(kept.summary, "done ttake");
+    assert.equal(kept.takenBy, "ses_me");
+    assert.match(kept.takenAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+    assert.ok(Date.parse(kept.takenAt) >= before - 1000);
+  } finally { w.child.stdin.end(); await w.exited; }
+
+  w = watch(["--consume"]);
+  try {
+    const rp = await w.waitFor((l) => l.type === "replay");
+    assert.equal(w.lines[0].type, "replay", "the replay line comes first");
+    assert.deepEqual(rp.events.map((e) => e.id), ["tk1"]);
+    assert.match(rp.text, /^DONE ttake \(task ttake\)\nSummary: done ttake/);
+    await w.waitFor((l) => l.type === "board");
+    await sleep(400);
+    assert.equal(w.lines.filter((l) => l.type === "replay").length, 1, "one replay line, only at start");
+    assert.equal(w.lines.filter((l) => l.type === "events").length, 0, "a replay is not an events line");
+  } finally {
+    w.child.stdin.end(); await w.exited;
+    fs.rmSync(path.join(home, "tasks", "ttake"), { recursive: true, force: true });
+  }
+});
+
+test("replay holds exactly this session's (and its aliases') recent events, oldest first", async () => {
+  clearInbox(); clearTaken();
+  writeMeta("trp", { state: "done", plannerSession: "ses_me" });
+  setOwner(a, "ses_me");
+  const ago = (ms) => new Date(Date.now() - ms).toISOString();
+  takenFile("r_new", "trp", "ses_me", ago(1_000));
+  takenFile("r_old", "trp", "ses_me", ago(60_000));
+  takenFile("r_alias", "trp", "ses_before_clear", ago(30_000));
+  takenFile("r_other", "trp", "ses_other", ago(1_000));
+  takenFile("r_expired", "trp", "ses_me", ago(11 * 60_000));
+  const w = watch(["--alias", "ses_before_clear", "--consume"]);
+  try {
+    const rp = await w.waitFor((l) => l.type === "replay");
+    assert.deepEqual(rp.events.map((e) => e.id), ["r_old", "r_alias", "r_new"]);
+    assert.equal(rp.events[0].takenBy, "ses_me");
+    assert.equal(rp.text.split("\n\n---\n\n").length, 3);
+    await w.waitFor((l) => l.type === "board");
+    assert.ok(!taken().includes("r_expired.json"), "the expired file is pruned");
+    assert.ok(taken().includes("r_other.json"), "another session's recent file stays");
+  } finally { w.child.stdin.end(); await w.exited; }
+
+  // Another session's watcher replays only its own; a session with none prints no line.
+  const o = watch(["--consume"], { session: "ses_other" });
+  const n = watch(["--consume"], { session: "ses_nobody" });
+  const r = watch([]); // no --consume: never a replay
+  try {
+    const rp = await o.waitFor((l) => l.type === "replay");
+    assert.deepEqual(rp.events.map((e) => e.id), ["r_other"]);
+    await n.waitFor((l) => l.type === "board");
+    await r.waitFor((l) => l.type === "board");
+    await sleep(400);
+    assert.equal(n.lines.filter((l) => l.type === "replay").length, 0);
+    assert.equal(r.lines.filter((l) => l.type === "replay").length, 0);
+  } finally {
+    for (const x of [o, n, r]) { x.child.stdin.end(); await x.exited; }
+    fs.rmSync(path.join(home, "tasks", "trp"), { recursive: true, force: true });
+    clearTaken();
+  }
+});
+
+test("taken files older than FOREMAN_TAKEN_MS are pruned every tick", async () => {
+  clearInbox(); clearTaken();
+  takenFile("p_now", "ta", "ses_other", new Date().toISOString());
+  fs.writeFileSync(path.join(takenDir, "p_bad.json"), "{nope");
+  const old = new Date(Date.now() - 5_000);
+  fs.utimesSync(path.join(takenDir, "p_bad.json"), old, old);
+  const w = watch([], { env: { FOREMAN_TAKEN_MS: "500" } });
+  try {
+    await w.waitFor((l) => l.type === "board");
+    assert.deepEqual(taken(), ["p_now.json"], "an unreadable old file goes at once; a fresh one stays");
+    const end = Date.now() + 3000;
+    while (taken().length && Date.now() < end) await sleep(50);
+    assert.deepEqual(taken(), [], "pruned once older than FOREMAN_TAKEN_MS");
+  } finally { w.child.stdin.end(); await w.exited; clearTaken(); }
 });

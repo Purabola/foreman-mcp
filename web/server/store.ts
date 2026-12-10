@@ -46,6 +46,10 @@ const BRANCH_TTL_MS = 10_000;
 // A failed refresh is logged at most once a minute: the 3 s timer would
 // otherwise fill web.log with the same line.
 const FAIL_LOG_EVERY_MS = 60_000;
+// A full snapshot build slower than this is logged to web.log, once a minute
+// at most. FOREMAN_SLOW_BUILD_MS overrides it (read when a store is made).
+const SLOW_BUILD_MS = 200;
+const SLOW_LOG_EVERY_MS = 60_000;
 // The untracked side of a task diff: at most this many files, none bigger
 // than this, and this many git processes at a time.
 const UNTRACKED_MAX = 200;
@@ -174,7 +178,7 @@ export function isOwnFile(name: string | null | undefined): boolean {
   if (!name) return false;
   const rel = String(name).split(path.sep).join("/");
   if (rel === "web.log") return true;
-  return ["attachments", "opus"].some((dir) => rel === dir || rel.startsWith(`${dir}/`));
+  return ["attachments", "opus", "taken"].some((dir) => rel === dir || rel.startsWith(`${dir}/`));
 }
 
 function taskState(raw: string | undefined): TaskState {
@@ -417,6 +421,9 @@ export function createStore(options: StoreOptions = {}): Store {
       }
     });
   let lastFailLogAt = -Infinity;
+  const slowEnv = Number(process.env.FOREMAN_SLOW_BUILD_MS);
+  const slowBuildMs = process.env.FOREMAN_SLOW_BUILD_MS && Number.isFinite(slowEnv) && slowEnv >= 0 ? slowEnv : SLOW_BUILD_MS;
+  let lastSlowLogAt = -Infinity;
   // One diff per task at a time: overlapping requests share it.
   const diffsInFlight = new Map<string, Promise<TaskDiff | null>>();
   const statsInFlight = new Map<string, Promise<TaskDiffStat | null>>();
@@ -433,6 +440,31 @@ export function createStore(options: StoreOptions = {}): Store {
     } catch {
       /* the log is best effort */
     }
+  }
+
+  // build(), timed. A build slower than slowBuildMs writes one line to
+  // web.log (duration, task count, snapshot size), once a minute at most, so a
+  // growing ~/.foreman that makes every 3 s refresh heavy shows up there.
+  function timedBuild(where: string): BuildState {
+    const t0 = performance.now();
+    const next = build();
+    const ms = performance.now() - t0;
+    if (ms > slowBuildMs) {
+      const at = Date.now();
+      if (at - lastSlowLogAt >= SLOW_LOG_EVERY_MS) {
+        lastSlowLogAt = at;
+        try {
+          const kb = Buffer.byteLength(JSON.stringify(next.snap)) / 1024;
+          log(
+            `${new Date(at).toISOString()} foreman web server: slow ${where}: snapshot built in ${Math.round(ms)} ms ` +
+              `(${next.snap.builders.length} tasks, ${kb.toFixed(1)} KB)`,
+          );
+        } catch {
+          /* the log is best effort */
+        }
+      }
+    }
+    return next;
   }
 
   let debounce: ReturnType<typeof setTimeout> | null = null;
@@ -1019,7 +1051,7 @@ export function createStore(options: StoreOptions = {}): Store {
     const previous = state;
     let next: BuildState;
     try {
-      next = build();
+      next = timedBuild("refresh");
     } catch (error) {
       noteFailure("refresh", error);
       return;
@@ -1047,7 +1079,7 @@ export function createStore(options: StoreOptions = {}): Store {
     started = true;
     // A failed first build keeps the empty state; the timer tries again.
     try {
-      state = build();
+      state = timedBuild("first load");
     } catch (error) {
       noteFailure("first load", error);
     }

@@ -10,6 +10,9 @@
 // see events.js mayTake) and print them as one line, as wait_any would. Tasks
 // a subagent delegated (meta.plannerAgent) are left to that subagent's wait_any.
 // A watcher that does not own the project takes only its own session's events.
+// Printed events are kept in ~/.foreman/taken/ for 10 minutes; a restarted
+// --consume watcher prints its session's recent ones first as one
+// {"type":"replay",...} line (see keepTaken/replay below).
 // Exits when stdin ends or on SIGTERM. See docs/plugin-design.md, "Interfaces".
 import fs from "node:fs";
 import path from "node:path";
@@ -87,7 +90,8 @@ function printBoard() {
   print(board);
 }
 
-// Take this project's inbox files, print one events line, then delete them.
+// Take this project's inbox files, print one events line, then move them to
+// taken/ (keepTaken).
 // A task that records its planner session: only that session takes its events,
 // owner or not (or an orphaned event, see events.js mayTake). An older task
 // without one: this project's, while we own it. A subagent's task: never (its
@@ -125,8 +129,68 @@ function consume(isOwner) {
     const running = C.allTasks().filter((t) => t.state === "running" && takesTask(t, isOwner));
     text = eventsText(evs, openQuestions(running));
   } catch (err) { releaseClaims(claims); throw err; }
+  keepTaken(claims);
   print({ type: "events", text, events: evs });
   dropClaims(claims);
+}
+
+// ── taken events, for replay ──
+// The watcher does not delete the inbox files it prints: it moves each to
+// ~/.foreman/taken/<same file name> with takenAt and takenBy (this --session).
+// A restarted watcher of the same session (or of an --alias id) prints the
+// recent ones once as a "replay" line, so events printed to a plugin that died
+// before handling them are not lost; the plugin drops ids it already has.
+// Files older than TAKEN_MS are pruned every tick. wait_any (src/server.js)
+// still deletes what it takes: it has no replay consumer.
+const TAKEN = path.join(C.HOME, "taken");
+const TAKEN_MS = Number(process.env.FOREMAN_TAKEN_MS) > 0 ? Number(process.env.FOREMAN_TAKEN_MS) : 10 * 60_000;
+
+function keepTaken(claims) {
+  const takenAt = new Date().toISOString();
+  try { fs.mkdirSync(TAKEN, { recursive: true }); } catch {}
+  for (const c of claims) {
+    if (!c.e || typeof c.e !== "object") continue;
+    try { C.writeJSON(path.join(TAKEN, path.basename(c.file)), { ...c.e, takenAt, takenBy: opts.session }); }
+    catch (err) { error(`keeping taken event failed: ${err.message || err}`); }
+  }
+}
+
+// When a taken file was taken: its takenAt, else the file's mtime.
+function takenTime(e, file) {
+  const t = Date.parse(e?.takenAt);
+  if (Number.isFinite(t)) return t;
+  try { return fs.statSync(file).mtimeMs; } catch { return NaN; }
+}
+
+// Every taken file as { file, e, at }, unreadable ones with e null.
+function readTaken() {
+  let names = [];
+  try { names = fs.readdirSync(TAKEN).filter((f) => f.endsWith(".json")); } catch { return []; }
+  return names.map((f) => {
+    const file = path.join(TAKEN, f);
+    const e = C.readJSON(file, null);
+    return { file, name: f, e, at: takenTime(e, file) };
+  });
+}
+
+function pruneTaken(at = Date.now()) {
+  for (const t of readTaken()) {
+    if (Number.isFinite(t.at) && at - t.at <= TAKEN_MS) continue;
+    try { fs.rmSync(t.file, { force: true }); } catch {}
+  }
+}
+
+// The replay line at start: this session's taken events younger than
+// TAKEN_MS, oldest first. No line when there are none.
+function replay(isOwner) {
+  const at = Date.now();
+  const mine = readTaken()
+    .filter((t) => t.e && typeof t.e === "object" && ids.includes(t.e.takenBy) && Number.isFinite(t.at) && at - t.at <= TAKEN_MS)
+    .sort((x, y) => x.at - y.at || x.name.localeCompare(y.name));
+  if (!mine.length) return;
+  const evs = mine.map((t) => t.e);
+  const running = C.allTasks().filter((t) => t.state === "running" && takesTask(t, isOwner));
+  print({ type: "replay", text: eventsText(evs, openQuestions(running)), events: evs });
 }
 
 let lastBeat = 0;
@@ -149,6 +213,7 @@ function tick() {
     if (opts.consume) {
       try { consume(mine); } catch (e) { error(`events failed: ${e.message || e}`); }
     }
+    try { pruneTaken(); } catch (e) { error(`pruning taken events failed: ${e.message || e}`); }
   } finally {
     busy = false;
     // A tick with no error: the next failure is news again, even the same one.
@@ -158,6 +223,13 @@ function tick() {
 
 // Claims left by a reader that died go back to the inbox.
 if (opts.consume) { try { recoverStaleClaims(); } catch {} }
+// Events this session took before a restart, once, before anything else.
+if (opts.consume) {
+  try { pruneTaken(); } catch {}
+  let mine = false;
+  try { mine = owns(); } catch {}
+  try { replay(mine); } catch (e) { error(`replay failed: ${e.message || e}`); }
+}
 
 const timer = setInterval(tick, TICK_MS);
 tick();
