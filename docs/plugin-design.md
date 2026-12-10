@@ -42,6 +42,9 @@ dashboard becomes the detailed view of the builders.
   No pane.
 - **Commands:** `/foreman-pane` reopens the pane. `/foreman-off` ends foreman mode
   in the session (no wakes, no warnings, the pane closes).
+- **After `/foreman-off`**, a plan or delegate call asks the user with a popup
+  ("Turn foreman back on for this session?": Turn on / Keep off). Keep off is
+  remembered until the next `/foreman-off`. The tool call always goes ahead.
 
 ## Look
 
@@ -101,9 +104,14 @@ those tasks as its own too.
   planner session that has ended go to another planner of the project after a
   minute; a session is alive while its MCP server runs (heartbeat
   `~/.foreman/sessions/<session>.json`, see `src/sessions.js`) or its plugin owns
-  the project, so a busy session never loses its events. The watcher removes the
-  inbox files it prints, exactly as `wait_any` does, so no event is delivered
-  twice.
+  the project, so a busy session never loses its events. The watcher moves each
+  event it prints from the inbox to `~/.foreman/taken/` (adding `takenAt` and
+  `takenBy`), so no event is delivered twice, and prunes taken files after 10
+  minutes.
+- `{"type":"replay","text":"...","events":[...]}`: printed first at startup with
+  `--consume` when this session (or an `--alias`) took events in the last 10
+  minutes. The plugin submits only ids it has not submitted yet, so a plugin
+  reload or crash loses no wake.
 - `{"type":"error","message":"..."}` for a failure it survives.
 
 It exits when stdin closes (the plugin ends the loop).

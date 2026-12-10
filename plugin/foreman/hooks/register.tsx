@@ -5,15 +5,16 @@
 import { atom, read, update } from 'claude-code'
 import type { Child, EngineInterface, Register, Timer } from 'claude-code'
 
-import type { Batch, Board, EditWarning, Finish, Mode, QuestionCard, Role, Task } from '../types'
+import type { Batch, Board, EditWarning, Finish, Mode, OffPeriod, PendingWake, QuestionCard, Role, SentEvent, Task } from '../types'
 import {
   batchCard, compactCard, editWarning, eventRows, notHereLine, pane, questionCard, summaryLine, widget,
   type Ui,
 } from './draw'
 import {
-  AFTER_DELEGATE, FINISH_QUIET_MS, NODE, ORPHAN_MS, PANE, SNAP, WAIT_MODE, WAKE_MS, WAKE_RETRY_MS, WATCH, WEB,
-  answerText, batchDone, batchOrphan, eventLines, hasPlan, isFinished, ownerFresh, parseLine, relPath, rowId,
-  runTasks, splitLines, statusText, summaryText, taskIdsFromResult, totalsOf, wakeText,
+  AFTER_DELEGATE, ASK_MS, ASK_ON, FINISH_QUIET_MS, KEEP_OFF, MAX_SENT, NODE, ORPHAN_MS, PANE, SENT_MS, SNAP, TURN_ON,
+  WAIT_MODE, WAKE_MS, WAKE_RETRY_MS, WATCH, WEB,
+  answerText, batchDone, batchOrphan, eventIds, eventLines, eventsSubset, hasPlan, isFinished, ownerFresh, parseLine,
+  relPath, rowId, runTasks, splitLines, statusText, summaryText, taskIdsFromResult, totalsOf, wakeText,
 } from './model'
 
 type $ = EngineInterface
@@ -26,8 +27,12 @@ const board = atom({ plugin: 'foreman', key: 'board' } as const, null as Board |
 const batches = atom({ plugin: 'foreman', key: 'batches' } as const, [] as Batch[], { shape: 'batches-1' })
 const questions = atom({ plugin: 'foreman', key: 'questions' } as const, [] as QuestionCard[], { shape: 'questions-1' })
 const edits = atom({ plugin: 'foreman', key: 'edits' } as const, [] as EditWarning[], { shape: 'edits-1' })
-/** Events text the watcher printed that has not reached Opus yet. */
-const pending = atom({ plugin: 'foreman', key: 'pending' } as const, [] as string[], { shape: 'pending-1' })
+/** Events text the watcher printed that has not reached Opus yet, with its event ids. */
+const pending = atom({ plugin: 'foreman', key: 'pending' } as const, [] as PendingWake[], { shape: 'pending-2' })
+/** Ids of the events that reached Opus in the last SENT_MS: a replay line skips them. */
+const sent = atom({ plugin: 'foreman', key: 'sent' } as const, [] as SentEvent[], { shape: 'sent-1' })
+/** Set by /foreman-off: a plan or delegate call then asks before it turns foreman on again. */
+const offPeriod = atom({ plugin: 'foreman', key: 'offPeriod' } as const, null as OffPeriod | null, { shape: 'off-period-1' })
 const finish = atom({ plugin: 'foreman', key: 'finish' } as const, { seen: false, last: false, done: false } as Finish, { shape: 'finish-2' })
 /** The task whose note field is open in the pane. */
 const noteFor = atom({ plugin: 'foreman', key: 'noteFor' } as const, null as string | null)
@@ -77,6 +82,12 @@ let finishTimer: Timer | null = null
 let rebindTimer: Timer | null = null
 let lastClaim = 0
 let failedClaim: { cwd: string; at: number } | null = null
+/** The 'turn foreman back on' question while a call waits for it: later calls share the answer. */
+let asking: Promise<boolean> | null = null
+/** The dialog is still up (its call stopped waiting): no second dialog meanwhile. */
+let dialogOpen = false
+/** Event ids of the wake that prompt.submit is sending now: a replay meanwhile skips them. */
+let sending: string[] = []
 
 type SnapResult = { ok: boolean; error?: string; [k: string]: unknown }
 
@@ -171,8 +182,15 @@ async function onLine($: $, w: Watcher, line: string) {
     // Only a board from a watcher that has run a while shows it is healthy; error lines never do.
     if ((await $.clock.now()) - w.startedAt > HEALTHY_MS) retries = 0
     await onBoard($, msg)
-  } else if (msg.type === 'events') { if (w.consume) await queueWake($, msg.text) }
-  else await update($, error, () => msg.message)
+  } else if (msg.type === 'error') {
+    await update($, error, () => msg.message)
+  } else if (!w.consume) {
+    // A read-only watcher takes no events.
+  } else if (msg.type === 'events') {
+    await queueWake($, { text: msg.text, ids: eventIds(msg.events).filter(x => x !== null) })
+  } else {
+    await queueReplay($, msg.text, msg.events)
+  }
 }
 
 /** Sets the status line unless foreman mode went off meanwhile. False when it is off. */
@@ -311,11 +329,13 @@ async function reclaim($: $, m: Mode) {
   const r = await snap($, ['own', m.cwd, m.session, ...(m.aliases ?? [])])
   if (!r.ok) {
     // Wakes end here: tell Opus, which still waits for them, and hand it what waited.
-    let left: string[] = []
+    let left: PendingWake[] = []
     await update($, pending, cur => { left = cur; return [] })
     await leavePeer($)
     $.ui.toast(`foreman: could not take this project back: ${r.error ?? 'unknown error'}`)
-    void $.prompt.submit({ text: [WAKE_MODE_ENDED, ...(left.length ? [wakeText(left)] : [])].join('\n\n'), wait: false }).catch(() => undefined)
+    const text = [WAKE_MODE_ENDED, ...(left.length ? [wakeText(left.map(c => c.text))] : [])].join('\n\n')
+    void $.prompt.submit({ text, wait: false })
+      .then(async r => { if (r.drop === undefined) await markSent($, left) }).catch(() => undefined)
     return
   }
   lastClaim = await $.clock.now()
@@ -367,7 +387,7 @@ async function syncQuestions($: $, b: Board) {
     const q = t.openQuestion
     if (!q) continue
     const id = rowId('q', t.id, q.qid)
-    const text = { title: t.title, question: q.question, context: q.context ?? '', choices: q.choices?.length ? q.choices : q.options }
+    const text = { title: t.title, question: q.question, context: q.context ?? '', choices: q.choices?.length ? q.choices : q.options, myDefault: q.my_default ?? '' }
     const card = cards.find(c => c.id === id)
     if (!card) {
       fresh.push({ id, task: t.id, qid: q.qid, ...text, answer: null, isClosed: false, error: null, notifiedAt: now, stoppedAt: null })
@@ -391,9 +411,39 @@ async function syncQuestions($: $, b: Board) {
 
 // ── wakes ──
 
-async function queueWake($: $, text: string) {
-  await update($, pending, list => [...list, text])
+async function queueWake($: $, chunk: PendingWake) {
+  await update($, pending, list => [...list, chunk])
   if (!wakeTimer) wakeTimer = $.clock.after(WAKE_MS, () => { wakeTimer = null; void flushWakes($) })
+}
+
+/**
+ * A replay line: events this session's watcher took in the last minutes, printed again at its
+ * start (a reload or a crash may have lost them before they reached Opus). Only the events that
+ * neither reached Opus nor wait to go are queued, with the text of just those events.
+ */
+async function queueReplay($: $, text: string, events: unknown[]) {
+  const ids = eventIds(events)
+  const now = await $.clock.now()
+  const known = new Set([
+    ...(await read($, sent)).filter(x => now - x.at < SENT_MS).map(x => x.id),
+    ...(await read($, pending)).flatMap(c => c.ids),
+    ...sending,
+  ])
+  // An event without an id cannot be matched: it counts as new.
+  const keep = new Set(ids.flatMap((id, i) => (id === null || !known.has(id) ? [i] : [])))
+  if (!keep.size) return
+  await queueWake($, { text: eventsSubset(text, events, keep), ids: [...keep].flatMap(i => ids[i] ?? []) })
+}
+
+/** Remembers the events of these wakes as sent to Opus: the newest MAX_SENT of the last SENT_MS. */
+async function markSent($: $, chunks: PendingWake[]) {
+  const ids = chunks.flatMap(c => c.ids)
+  if (!ids.length) return
+  const now = await $.clock.now()
+  await update($, sent, cur => [
+    ...cur.filter(x => now - x.at < SENT_MS && !ids.includes(x.id)),
+    ...ids.map(id => ({ id, at: now })),
+  ].slice(-MAX_SENT))
 }
 
 /**
@@ -404,15 +454,23 @@ async function queueWake($: $, text: string) {
  */
 async function flushWakes($: $): Promise<boolean> {
   if (!wakesHere(await read($, mode))) return false
-  let taken: string[] = []
+  let taken: PendingWake[] = []
   await update($, pending, cur => { taken = cur; return [] })
   if (!taken.length) return true
   let failure: string | null = null
+  const ids = taken.flatMap(c => c.ids)
+  sending = [...sending, ...ids]
   try {
-    const r = await $.prompt.submit({ text: wakeText(taken), wait: false })
+    const r = await $.prompt.submit({ text: wakeText(taken.map(c => c.text)), wait: false })
     if (r.drop !== undefined) failure = r.drop || 'the prompt was dropped'
   } catch (err) {
     failure = String((err as Error)?.message ?? err) || 'unknown error'
+  }
+  // Ids count as sent only once the prompt went in: a reload before that replays them.
+  try {
+    if (failure === null) await markSent($, taken)
+  } finally {
+    sending = sending.filter(id => !ids.includes(id))
   }
   if (failure === null) {
     wakeTries = 0
@@ -459,6 +517,8 @@ function activate($: $): Promise<boolean> {
     stopWatcher($)
     const m: Mode = { role: 'owner', cwd, session, since: Date.now(), ...(aliases.length ? { aliases } : {}) }
     await update($, mode, () => m)
+    // Foreman is on again: a later /foreman-off starts a new off period.
+    await update($, offPeriod, () => null)
     await update($, finish, () => ({ seen: false, last: false, done: false }))
     await update($, error, () => null)
     await update($, flash, () => null)
@@ -481,7 +541,12 @@ async function turnOff($: $): Promise<{ m: Mode; left: string[] }> {
   stopTimers()
   wakeTries = 0
   await update($, mode, () => OFF)
-  let left: string[] = []
+  // A new off period: the next plan or delegate call asks before turning foreman on again
+  // (a /foreman-off while off renews it only if foreman was turned off before).
+  if (m.role !== 'off' || (await read($, offPeriod))) {
+    await update($, offPeriod, cur => ({ n: (cur?.n ?? 0) + 1, declined: false }))
+  }
+  let left: PendingWake[] = []
   await update($, pending, cur => { left = cur; return [] })
   await update($, noteFor, () => null)
   await update($, error, () => null)
@@ -489,7 +554,65 @@ async function turnOff($: $): Promise<{ m: Mode; left: string[] }> {
   $.ui.status(undefined)
   await $.ui.close({ id: PANE }).catch(() => undefined)
   if (m.role === 'owner') await snap($, ['disown', m.cwd, m.session])
-  return { m, left: wakesHere(m) ? left : [] }
+  if (!wakesHere(m)) return { m, left: [] }
+  // They go to Opus with the command's answer.
+  await markSent($, left)
+  return { m, left: left.map(c => c.text) }
+}
+
+/**
+ * True when a plan or delegate call may turn foreman mode on. Silent unless the user ran
+ * /foreman-off in this session: then it asks once per off period (a Keep off holds until
+ * the next /foreman-off). The call itself goes on either way.
+ */
+async function mayTurnOn($: $): Promise<boolean> {
+  if ((await read($, mode)).role === 'owner') return true
+  const off = await read($, offPeriod)
+  if (!off) return true
+  if (off.declined) return false
+  return askTurnOn($, off.n)
+}
+
+/**
+ * Asks 'Turn foreman back on for this session?' in the engine's own question dialog.
+ * Calls made while it is up wait for the same answer. With no answer in ASK_MS the call
+ * goes on with foreman off; the dialog stays up, and its later answer still counts.
+ */
+function askTurnOn($: $, n: number): Promise<boolean> {
+  if (asking) return asking
+  if (dialogOpen) return Promise.resolve(false)
+  dialogOpen = true
+  // A dismissed dialog, or a run with nobody to ask (-p), rejects: off for now, not remembered.
+  const reply: Promise<'on' | 'off' | 'none'> = $.ui.ask(ASK_ON, { options: [TURN_ON, KEEP_OFF], header: 'Foreman' })
+    .then(a => (a.trim().toLowerCase() === TURN_ON.toLowerCase() ? 'on' as const : 'off' as const), () => 'none' as const)
+    .finally(() => { dialogOpen = false })
+  let timer: Timer | null = null
+  const timeout = new Promise<'timeout'>(res => { timer = $.clock.after(ASK_MS, () => res('timeout')) })
+  asking = Promise.race([reply, timeout]).then(async r => {
+    timer?.cancel()
+    asking = null
+    if (r === 'timeout') {
+      $.ui.toast('foreman: no answer, so foreman stays off for now. Answer the question to turn it back on.')
+      void reply.then(late => lateAnswer($, n, late)).catch(() => undefined)
+      return false
+    }
+    if (r === 'off') await decline($, n)
+    return r === 'on'
+  })
+  return asking
+}
+
+/** Keep off: no more questions until the next /foreman-off. */
+async function decline($: $, n: number) {
+  await update($, offPeriod, cur => (cur && cur.n === n ? { ...cur, declined: true } : cur))
+}
+
+/** An answer that came after its call stopped waiting, in the same off period: act on it now. */
+async function lateAnswer($: $, n: number, r: 'on' | 'off' | 'none') {
+  const off = await read($, offPeriod)
+  if (!off || off.n !== n || (await read($, mode)).role === 'owner') return
+  if (r === 'off') await decline($, n)
+  else if (r === 'on') await activate($)
 }
 
 /** Another session owns this project: read the owner file, no process needed. */
@@ -633,7 +756,7 @@ export const register: Register = on => {
         }
         return ran
       }
-      if (!(await activate($))) return next(e)
+      if (!(await mayTurnOn($)) || !(await activate($))) return next(e)
       const before = (await read($, board))?.tasks.map(t => t.id) ?? null
       const ran = await next(e)
       if (!CARD_TOOLS.has(tool) || ran.deny !== undefined || ran.isError) return ran
@@ -735,8 +858,11 @@ export const register: Register = on => {
       return batchCard(ui, name, tasks, all, { open: () => openWeb($), showPane: () => showPane($) })
     }
     if (id.startsWith('q-')) {
-      const q = (await read($, questions)).find(x => x.id === id)
-      if (!q) return next(e)
+      const card = (await read($, questions)).find(x => x.id === id)
+      if (!card) return next(e)
+      // A card kept from before myDefault existed reads it from the board.
+      const asked = card.myDefault === undefined ? (await read($, board))?.tasks.find(t => t.id === card.task)?.openQuestion : null
+      const q = asked && asked.qid === card.qid ? { ...card, myDefault: asked.my_default ?? '' } : card
       return questionCard(ui, q, {
         answer: text => sendAnswer($, q.id, text),
         draft: text => update($, drafts, d => ({ ...d, [q.id]: text })),

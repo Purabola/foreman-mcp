@@ -18,6 +18,15 @@ export const FRESH_MS = 2 * 60_000
 export const ORPHAN_MS = 20_000
 /** Without a plan, the run counts as finished only this long after the last delegate. */
 export const FINISH_QUIET_MS = 30_000
+/** Ids of events sent to Opus are kept this long (the watcher replays the last 10 minutes)... */
+export const SENT_MS = 15 * 60_000
+/** ...and at most this many. */
+export const MAX_SENT = 300
+/** How long a plan or delegate call waits for the 'turn foreman back on' answer. */
+export const ASK_MS = 60_000
+export const ASK_ON = 'Turn foreman back on for this session?'
+export const TURN_ON = 'Turn on'
+export const KEEP_OFF = 'Keep off'
 
 /** The marks and theme keys of each state: colour is never the only signal. */
 export const MARK: Record<UiState, string> = {
@@ -80,7 +89,7 @@ export function splitLines(rest: string, chunk: string): { lines: string[]; rest
 
 export type WatchLine =
   | Board
-  | { type: 'events'; text: string; events: unknown[] }
+  | { type: 'events' | 'replay'; text: string; events: unknown[] }
   | { type: 'error'; message: string }
 
 export function parseLine(line: string): WatchLine | null {
@@ -89,9 +98,40 @@ export function parseLine(line: string): WatchLine | null {
   if (!v || typeof v !== 'object') return null
   const o = v as Record<string, unknown>
   if (o.type === 'board' && Array.isArray(o.tasks)) return o as unknown as Board
-  if (o.type === 'events' && typeof o.text === 'string') return { type: 'events', text: o.text, events: Array.isArray(o.events) ? o.events : [] }
+  if ((o.type === 'events' || o.type === 'replay') && typeof o.text === 'string') return { type: o.type, text: o.text, events: Array.isArray(o.events) ? o.events : [] }
   if (o.type === 'error') return { type: 'error', message: String(o.message ?? 'unknown error') }
   return null
+}
+
+/** The id of each event of an events or replay line; null where it has none. */
+export function eventIds(events: unknown[]): (string | null)[] {
+  return events.map(e => {
+    const id = e && typeof e === 'object' ? (e as { id?: unknown }).id : undefined
+    return typeof id === 'string' && id ? id : typeof id === 'number' ? String(id) : null
+  })
+}
+
+const EVENT_SEP = '\n\n---\n\n'
+/** Where the open questions block starts after the events (src/events.js openQuestionsText). */
+const QUESTIONS_BLOCK = /\n\n(?=OPEN QUESTIONS \(not answered yet\):\n|WAITING FOR THE USER \(do not answer\):\n)/
+
+/**
+ * The events text of only the events at `keep`, in the wait_any format (src/events.js
+ * eventsText: the events joined by `---`, then the open questions block). The text is
+ * split only when it holds exactly one part per event and each part's first line names
+ * that event's task; otherwise the whole text comes back.
+ */
+export function eventsSubset(text: string, events: unknown[], keep: ReadonlySet<number>): string {
+  if (keep.size >= events.length) return text
+  const at = QUESTIONS_BLOCK.exec(text)
+  const head = at ? text.slice(0, at.index) : text
+  const block = at ? text.slice(at.index + 2) : ''
+  const parts = head.split(EVENT_SEP)
+  if (parts.length !== events.length) return text
+  const taskOf = (e: unknown) => (e && typeof e === 'object' ? String((e as { task?: unknown }).task ?? '') : '')
+  if (!parts.every((p, i) => { const task = taskOf(events[i]); return task !== '' && (p.split('\n')[0] ?? '').includes(task) })) return text
+  const kept = parts.filter((_, i) => keep.has(i))
+  return [kept.join(EVENT_SEP), block].filter(Boolean).join('\n\n')
 }
 
 /** Task ids in a delegate or delegate_batch result ("key → tmxe55zuh", "tmxe55zuh  started  Title"). */

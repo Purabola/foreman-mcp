@@ -1,9 +1,11 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+import type { On } from 'claude-code'
+
 import {
   BATCH_RESULT, BOARD, BOARD_LINE, COMMAND, COMPOSE, EVENTS_DONE, EVENTS_QUESTION, PANE_PROPS, SKILL, engine, line,
 } from './fixtures'
-import { WAIT_MODE } from './model'
+import { WAIT_MODE, eventsSubset } from './model'
 
 const PANE = { plugin: 'foreman', component: 'Pane' as const, requestId: 'foreman' }
 const EDIT = { tool: 'Edit', file_path: '/repo/src/daemon.ts', old_string: 'a', new_string: 'b' } as const
@@ -212,7 +214,7 @@ test('after a reload, an owner session claims again, re-attaches the watcher and
   // What the code before the reload stored stays in $.state: answer it until the plugin writes its own.
   const seeded: Record<string, unknown> = {
     mode: { shape: 'mode-1', value: { role: 'owner', cwd: '/repo', session: 'ses-1', since: 1 } },
-    pending: { shape: 'pending-1', value: ['DONE tsched001 (Schedule math and persistence)'] },
+    pending: { shape: 'pending-2', value: [{ text: 'DONE tsched001 (Schedule math and persistence)', ids: ['e1'] }] },
   }
   // Version 0 is where the real (empty) store stands, so the plugin's first write lands once.
   on('state.get', (_, e, next) => (e.key in seeded ? { value: { value: seeded[e.key], version: 0 } } : next(e)))
@@ -297,7 +299,7 @@ test('after /clear the owner claims again under the new session id and restarts 
   expect(own?.slice(-2)).toEqual(['ses-2', 'ses-1'])
   expect(rec.watchers.length).toBe(2)
   expect(rec.watchers[1]).toContain('ses-2')
-  expect(rec.watchers[1].join(' ')).toContain('--alias ses-1')
+  expect(rec.watchers[1]?.join(' ')).toContain('--alias ses-1')
   expect(rec.watchers[1]).toContain('--consume')
   expect(rec.ended).toBe(1)
 })
@@ -309,7 +311,7 @@ test('a /clear while foreman is off is remembered: a later /foreman claims the o
   await $.skill.prompt(SKILL as never)
   const own = rec.runs.find(r => r.includes('own'))
   expect(own?.slice(-2)).toEqual(['ses-2', 'ses-1'])
-  expect(rec.watchers[0].join(' ')).toContain('--session ses-2 --alias ses-1')
+  expect(rec.watchers[0]?.join(' ')).toContain('--session ses-2 --alias ses-1')
 })
 
 test('any other session end drops the claim and stops the watcher', async ($, on) => {
@@ -503,4 +505,263 @@ test('event lines: a user action has a phrase, and a title may hold brackets', a
   expect(await ui.find({ type: 'Text', text: 'Fix (wide) layout you acted on it.' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'Schedule (v2) math is done. Opus is reviewing it.' })).toBeDefined()
   await ui.unmount()
+})
+
+// ── asking before foreman turns on again ──
+
+const DELEGATE = { tool: 'mcp__foreman__delegate', title: 'x', spec: 'y' } as const
+const DELEGATE_TEXT = 'tdaemon01  started  Daemon core and entry point\nCall wait_any to get questions and results.'
+
+/**
+ * The engine's tools: a delegate answers DELEGATE_TEXT; the AskUserQuestion dialog that
+ * $.ui.ask opens answers what `reply` gives (null: dismissed). Returns the dialogs asked.
+ */
+function tools(on: On, reply: () => string | null | Promise<string | null>) {
+  const asked: { question: string; options: string[] }[] = []
+  on('tool.call', async (_, e) => {
+    if (e.tool !== 'AskUserQuestion') return { result: {}, text: DELEGATE_TEXT }
+    const q = (e as unknown as { questions: { question: string; options: { label: string }[] }[] }).questions[0]!
+    asked.push({ question: q.question, options: q.options.map(o => o.label) })
+    const a = await reply()
+    return (a === null ? { deny: 'dismissed' } : { result: { questions: [], answers: { [q.question]: a } } }) as never
+  })
+  return asked
+}
+
+test('after /foreman-off, a delegate asks once; Turn on turns foreman on again and the call goes on', async ($, on) => {
+  const { rec } = engine(on)
+  const asked = tools(on, () => 'Turn on')
+  await $.skill.prompt(SKILL as never)
+  await $.command.run(COMMAND('foreman-off') as never)
+  expect(rec.watchers.length).toBe(1)
+  const ran = await $.tool.call(DELEGATE as never)
+  expect(asked).toEqual([{ question: 'Turn foreman back on for this session?', options: ['Turn on', 'Keep off'] }])
+  expect(ran.deny).toBeUndefined()
+  expect(ran.context?.some(c => c.includes('Do not call wait_any'))).toBe(true)
+  expect(rec.watchers.length).toBe(2)
+  expect(rec.placed.filter(id => id.startsWith('b-')).length).toBe(1)
+  const compose = await $.prompt.compose(COMPOSE as never)
+  expect(compose.sections.some(s => s.id === 'foreman:wait-mode')).toBe(true)
+  // On again: no more questions.
+  await $.tool.call(DELEGATE as never)
+  expect(asked.length).toBe(1)
+  // A fresh /foreman-off asks again.
+  await $.command.run(COMMAND('foreman-off') as never)
+  await $.tool.call({ tool: 'mcp__foreman__plan', goal: 'x', steps: [] } as never)
+  expect(asked.length).toBe(2)
+})
+
+test('Keep off leaves foreman off for the call, does not ask on the next delegate, and asks again after a fresh /foreman-off', async ($, on) => {
+  const { rec } = engine(on)
+  const asked = tools(on, () => 'Keep off')
+  await $.skill.prompt(SKILL as never)
+  await $.command.run(COMMAND('foreman-off') as never)
+  const ran = await $.tool.call(DELEGATE as never)
+  expect(asked.length).toBe(1)
+  expect(ran.deny).toBeUndefined()
+  expect(ran.text).toBe(DELEGATE_TEXT)
+  expect(ran.context?.some(c => c.includes('Do not call wait_any')) ?? false).toBe(false)
+  expect(rec.watchers.length).toBe(1)
+  expect(rec.runs.filter(r => r.includes('own')).length).toBe(1)
+  expect(rec.placed.length).toBe(0)
+  await $.tool.call(DELEGATE as never)
+  await $.tool.call({ tool: 'mcp__foreman__delegate_batch', tasks: [] } as never)
+  expect(asked.length).toBe(1)
+  expect(rec.watchers.length).toBe(1)
+  await $.command.run(COMMAND('foreman-off') as never)
+  await $.tool.call(DELEGATE as never)
+  expect(asked.length).toBe(2)
+  // /foreman turns it on without a question and ends the off period.
+  await $.skill.prompt(SKILL as never)
+  expect(rec.watchers.length).toBe(2)
+})
+
+test('a fresh session\'s first delegate does not ask, nor one after a /foreman-off while foreman was never on', async ($, on) => {
+  const { rec } = engine(on)
+  const asked = tools(on, () => 'Keep off')
+  await $.command.run(COMMAND('foreman-off') as never)
+  const ran = await $.tool.call(DELEGATE as never)
+  expect(asked.length).toBe(0)
+  expect(ran.context?.some(c => c.includes('Do not call wait_any'))).toBe(true)
+  expect(rec.watchers.length).toBe(1)
+})
+
+test('with no answer in 60 s the call goes on with foreman off; the late answer still counts', async ($, on) => {
+  const { rec, clock } = engine(on)
+  let answer: (a: string | null) => void = () => undefined
+  const asked = tools(on, () => new Promise<string | null>(r => { answer = r }))
+  await $.skill.prompt(SKILL as never)
+  await $.command.run(COMMAND('foreman-off') as never)
+  const first = $.tool.call(DELEGATE as never)
+  await clock.settle()
+  // A call made while the dialog is up waits for the same answer: no second dialog.
+  const second = $.tool.call(DELEGATE as never)
+  await clock.settle()
+  expect(asked.length).toBe(1)
+  await clock.advance(60_000)
+  const [a, b] = await Promise.all([first, second])
+  expect(a.deny).toBeUndefined()
+  expect(a.text).toBe(DELEGATE_TEXT)
+  expect(b.deny).toBeUndefined()
+  expect(rec.watchers.length).toBe(1)
+  expect(rec.toasts.some(t => t.includes('no answer'))).toBe(true)
+  // The dialog is still up: the next call does not open another one, and does not wait.
+  await $.tool.call(DELEGATE as never)
+  expect(asked.length).toBe(1)
+  answer('Turn on')
+  await clock.settle()
+  expect(rec.watchers.length).toBe(2)
+  const compose = await $.prompt.compose(COMPOSE as never)
+  expect(compose.sections.some(s => s.id === 'foreman:wait-mode')).toBe(true)
+})
+
+test('a dismissed question keeps foreman off for the call and asks again next time', async ($, on) => {
+  const { rec } = engine(on)
+  const asked = tools(on, () => null)
+  await $.skill.prompt(SKILL as never)
+  await $.command.run(COMMAND('foreman-off') as never)
+  const ran = await $.tool.call(DELEGATE as never)
+  expect(ran.deny).toBeUndefined()
+  expect(rec.watchers.length).toBe(1)
+  await $.tool.call(DELEGATE as never)
+  expect(asked.length).toBe(2)
+})
+
+// ── replay ──
+
+const NOW = Date.parse('2026-12-09T12:00:00.000Z')
+const DONE_TEXT = 'DONE tsched001 (Schedule math and persistence)\nSummary: schedule math done'
+const QUESTION_TEXT = 'QUESTION from tcli00001 (Client server, device client, CLI) — question_id q1\nShould `ballast hold 101` clamp to 100?'
+const REPLAY = (ids: string[]) => {
+  const all = [
+    { e: { id: 'e1', task: 'tsched001', kind: 'done' }, text: DONE_TEXT },
+    { e: { id: 'e2', task: 'tcli00001', kind: 'question', qid: 'q1' }, text: QUESTION_TEXT },
+  ].filter(x => ids.includes(x.e.id))
+  return line({ type: 'replay', events: all.map(x => x.e), text: all.map(x => x.text).join('\n\n---\n\n') })
+}
+
+/** An owner session after a reload, with what the code before it stored in $.state. */
+function reloaded(on: On, stored: Record<string, unknown>) {
+  const seeded: Record<string, unknown> = {
+    mode: { shape: 'mode-1', value: { role: 'owner', cwd: '/repo', session: 'ses-1', since: 1 } },
+    ...stored,
+  }
+  const writes: Record<string, unknown[]> = {}
+  on('state.get', (_, e, next) => (e.key in seeded ? { value: { value: seeded[e.key], version: 0 } } : next(e)))
+  on('state.set', (_, e, next) => {
+    delete seeded[e.key]
+    ;(writes[e.key] ??= []).push(e.value)
+    return next(e)
+  })
+  return writes
+}
+
+test('a replay line sends only events Opus has not had, with the text of just those events', async ($, on) => {
+  const { rec, clock, push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  await push(EVENTS_DONE)
+  await clock.advance(2000)
+  expect(rec.submitted.length).toBe(1)
+  // Every id known: nothing goes out.
+  await push(REPLAY(['e1']))
+  await clock.advance(5000)
+  expect(rec.submitted.length).toBe(1)
+  // One new id: one wake, with only that event.
+  await push(REPLAY(['e1', 'e2']))
+  await clock.advance(2000)
+  expect(rec.submitted.length).toBe(2)
+  expect(rec.submitted[1]?.text).toContain('QUESTION from tcli00001')
+  expect(rec.submitted[1]?.text).not.toContain('DONE tsched001')
+  await push(REPLAY(['e1', 'e2']))
+  await clock.advance(5000)
+  expect(rec.submitted.length).toBe(2)
+})
+
+test('a replay of events that still wait to go is not sent twice', async ($, on) => {
+  const { rec, clock, push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  await push(EVENTS_DONE)
+  await push(REPLAY(['e1']))
+  await clock.advance(2000)
+  expect(rec.submitted.length).toBe(1)
+  expect(rec.submitted[0]?.text.split('DONE tsched001').length).toBe(2)
+})
+
+test('a refused wake does not mark its events sent: a replay meanwhile skips them, and the retry sends them', async ($, on) => {
+  const { rec, clock, push, ctl } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  ctl.submit = () => ({ drop: 'busy' })
+  await push(EVENTS_DONE)
+  await clock.advance(2000)
+  await push(REPLAY(['e1']))
+  ctl.submit = text => ({ text })
+  await clock.advance(5000)
+  expect(rec.submitted.length).toBe(1)
+  await push(REPLAY(['e1']))
+  await clock.advance(5000)
+  expect(rec.submitted.length).toBe(1)
+})
+
+test('sent ids survive a reload: the restarted watcher\'s replay sends only the new event', async ($, on) => {
+  const { rec, clock, push } = engine(on)
+  reloaded(on, { sent: { shape: 'sent-1', value: [{ id: 'e1', at: NOW - 60_000 }] } })
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  expect(rec.watchers[0]).toContain('--consume')
+  await push(REPLAY(['e1']))
+  await clock.advance(5000)
+  expect(rec.submitted.length).toBe(0)
+  await push(REPLAY(['e1', 'e2']))
+  await clock.advance(2000)
+  expect(rec.submitted.length).toBe(1)
+  expect(rec.submitted[0]?.text).toContain('QUESTION from tcli00001')
+  expect(rec.submitted[0]?.text).not.toContain('DONE tsched001')
+})
+
+test('ids older than 15 minutes are pruned, and at most 300 are kept', async ($, on) => {
+  const { rec, clock, push } = engine(on)
+  const many = Array.from({ length: 300 }, (_, i) => ({ id: `x${i}`, at: NOW - 60_000 }))
+  const writes = reloaded(on, { sent: { shape: 'sent-1', value: [{ id: 'e1', at: NOW - 16 * 60_000 }, ...many] } })
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  // e1 is too old to count: its replay goes out again.
+  await push(REPLAY(['e1']))
+  await clock.advance(2000)
+  expect(rec.submitted.length).toBe(1)
+  const kept = (writes.sent?.at(-1) as { value: { id: string }[] } | { id: string }[] | undefined)
+  const list = Array.isArray(kept) ? kept : kept?.value ?? []
+  expect(list.length).toBe(300)
+  expect(list.at(-1)?.id).toBe('e1')
+  expect(list.filter(x => x.id === 'e1').length).toBe(1)
+  expect(list.some(x => x.id === 'x0')).toBe(false)
+})
+
+test('events handed to Opus by /foreman-off count as sent: a later replay skips them', async ($, on) => {
+  const { rec, clock, push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  await push(EVENTS_DONE)
+  const off = await $.command.run(COMMAND('foreman-off') as never)
+  expect(off.context?.some(c => c.includes('DONE tsched001'))).toBe(true)
+  await $.skill.prompt(SKILL as never)
+  await push(REPLAY(['e1']))
+  await clock.advance(5000)
+  expect(rec.submitted.length).toBe(0)
+})
+
+test('the replay text is cut to the new events, keeps the open questions block, and stays whole when it cannot be split', () => {
+  const evs = [{ id: 'e1', task: 'tsched001' }, { id: 'e2', task: 'tcli00001' }]
+  const block = 'OPEN QUESTIONS (not answered yet):\n\nQUESTION from tdaemon01 (Daemon) — question_id q2\nWhich port?'
+  const text = `${DONE_TEXT}\n\n---\n\n${QUESTION_TEXT}\n\n${block}`
+  expect(eventsSubset(text, evs, new Set([1]))).toBe(`${QUESTION_TEXT}\n\n${block}`)
+  expect(eventsSubset(text, evs, new Set([0]))).toBe(`${DONE_TEXT}\n\n${block}`)
+  expect(eventsSubset(text, evs, new Set([0, 1]))).toBe(text)
+  // A summary holding the separator: the parts do not match the events, so the whole text goes.
+  const odd = `DONE tsched001 (x)\nSummary: a\n\n---\n\nb\n\n---\n\n${QUESTION_TEXT}`
+  expect(eventsSubset(odd, evs, new Set([1]))).toBe(odd)
+  // Parts that do not name their event's task: whole text.
+  expect(eventsSubset(`${QUESTION_TEXT}\n\n---\n\n${DONE_TEXT}`, evs, new Set([1]))).toBe(`${QUESTION_TEXT}\n\n---\n\n${DONE_TEXT}`)
 })

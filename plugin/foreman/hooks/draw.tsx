@@ -149,8 +149,13 @@ export function questionCard(ui: Ui, q: QuestionCard, acts: AskActs, canType: bo
           <Button key="send" variant="primary" label="Send to builder" onPress={acts.send} />
         </Box>,
       )
-    } else {
+    } else if (q.choices.length) {
       body.push(<Text dimColor size="footnote">Or type your answer in the chat.</Text>)
+    } else {
+      // The phone has no text field: offer the builder's default, else only the chat.
+      const fallback = (q.myDefault ?? '').trim()
+      if (fallback) body.push(<Button key="default" label={`Use the builder's default (${fallback})`} onPress={() => acts.answer(fallback)} />)
+      body.push(<Text dimColor size="footnote">Or reply in the chat and Opus passes it on.</Text>)
     }
     if (q.error) body.push(<Text color="error">{MARK.failed} Not sent: {q.error}</Text>)
   }

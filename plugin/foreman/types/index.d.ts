@@ -78,6 +78,8 @@ export type QuestionCard = {
   question: string
   context: string
   choices: string[]
+  /** The builder's default answer ('' or absent when it gave none). */
+  myDefault?: string
   /** What the user sent, once sent. */
   answer: string | null
   /** The question closed without the user (Opus answered, or the builder stopped). */
@@ -93,6 +95,19 @@ export type QuestionCard = {
 
 export type EditWarning = { id: string; path: string }
 
+/** Events text the watcher printed that has not reached Opus yet, and the ids of its events. */
+export type PendingWake = { text: string; ids: string[] }
+
+/** An event that reached Opus, and when (clock ms): a replay line skips it. */
+export type SentEvent = { id: string; at: number }
+
+/**
+ * Set by /foreman-off. While set, a plan or delegate call asks before it turns foreman on
+ * again. n: counts the /foreman-offs (a late answer to an older ask is ignored). declined:
+ * the user chose Keep off in this off period, so later calls do not ask again.
+ */
+export type OffPeriod = { n: number; declined: boolean }
+
 /**
  * seen: a board arrived since activation. last: the plan was finished at the last board.
  * done: the plan finished while this session watched (not a plan that was already finished).
@@ -107,7 +122,10 @@ declare module 'claude-code' {
       batches: Shaped<Batch[]>
       questions: Shaped<QuestionCard[]>
       edits: Shaped<EditWarning[]>
-      pending: Shaped<string[]>
+      pending: Shaped<PendingWake[]>
+      /** Events that reached Opus in the last SENT_MS, so a replay sends only new ones. */
+      sent: Shaped<SentEvent[]>
+      offPeriod: Shaped<OffPeriod | null>
       finish: Shaped<Finish>
       noteFor: string | null
       /** Typed answers not sent yet, by card id. */

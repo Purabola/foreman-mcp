@@ -210,7 +210,9 @@ test('a second press while the answer is sending does nothing', async ($, on) =>
   const ui = await $.ui.mount({ ...placedRow('q-tcli00001-q1'), surface: 'desktop' })
   const first = ui.press({ key: 'choice-1' })
   const second = ui.press({ key: 'choice-0' })
-  await new Promise(r => setTimeout(r, 20))
+  // The hooks environment has setTimeout at run time; its typings leave it out.
+  const later = (globalThis as unknown as { setTimeout: (f: () => void, ms: number) => unknown }).setTimeout
+  await new Promise<void>(r => { later(r, 20) })
   release()
   await Promise.all([first, second])
   expect(rec.runs.filter(r => r.includes('answer')).length).toBe(1)
@@ -228,4 +230,53 @@ test('a typed answer is kept in session state, so a reload does not lose it', as
   await ui.input({ key: 'answer', text: 'Refuse, and say the range', kind: 'change' })
   expect(JSON.stringify(kept)).toContain('Refuse, and say the range')
   await ui.unmount()
+})
+
+// ── a product question with no choices, on the phone ──
+
+const OPEN_QUESTION = (myDefault: string) => line(boardOf(BATCH_TASKS.map(t => (t.id === 'tcli00001' && t.openQuestion
+  ? { ...t, openQuestion: { ...t.openQuestion, options: [], my_default: myDefault } }
+  : t))))
+const DEFAULT_LABEL = "Use the builder's default (Refuse with E_BAD_ARGS)"
+
+test('on the phone, a question with no choices offers the builder\'s default, which goes out as the answer', async ($, on) => {
+  const { rec, push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(OPEN_QUESTION('Refuse with E_BAD_ARGS'))
+  const card = 'q-tcli00001-q1'
+  const phone = await $.ui.mount({ ...placedRow(card), surface: 'mobile' })
+  expect(await phone.find({ type: 'Button', key: 'default', text: DEFAULT_LABEL })).toBeDefined()
+  expect(await phone.find({ type: 'Text', text: 'Or reply in the chat and Opus passes it on.' })).toBeDefined()
+  expect(await phone.find({ type: 'Input' })).toBeUndefined()
+  // The desktop card is as before: a text field, no default button.
+  const desk = await $.ui.mount({ ...placedRow(card), surface: 'desktop' })
+  expect(await desk.find({ type: 'Input', key: 'answer' })).toBeDefined()
+  expect(await desk.find({ type: 'Button', key: 'default' })).toBeUndefined()
+  await desk.unmount()
+  await phone.press({ key: 'default' })
+  expect(rec.runs.some(r => r.at(-4) === 'answer' && r.at(-3) === 'tcli00001' && r.at(-2) === 'q1' && r.at(-1) === 'Refuse with E_BAD_ARGS')).toBe(true)
+  expect(rec.submitted.at(-1)?.text).toContain('[foreman] The user answered product question q1')
+  expect(await phone.find({ type: 'Text', text: /Sent to the builder: Refuse with E_BAD_ARGS/ })).toBeDefined()
+  await phone.unmount()
+})
+
+test('on the phone, a question with no choices and no default shows only the chat line', async ($, on) => {
+  const { push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(OPEN_QUESTION(''))
+  const phone = await $.ui.mount({ ...placedRow('q-tcli00001-q1'), surface: 'mobile' })
+  expect(await phone.find({ type: 'Button' })).toBeUndefined()
+  expect(await phone.find({ type: 'Text', text: 'Or reply in the chat and Opus passes it on.' })).toBeDefined()
+  await phone.unmount()
+})
+
+test('on the phone, a question with choices keeps its choice buttons and no default button', async ($, on) => {
+  const { push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  const phone = await $.ui.mount({ ...placedRow('q-tcli00001-q1'), surface: 'mobile' })
+  expect(await phone.find({ type: 'Button', key: 'choice-1' })).toBeDefined()
+  expect(await phone.find({ type: 'Button', key: 'default' })).toBeUndefined()
+  expect(await phone.find({ type: 'Text', text: 'Or type your answer in the chat.' })).toBeDefined()
+  await phone.unmount()
 })
