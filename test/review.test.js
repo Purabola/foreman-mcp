@@ -549,3 +549,76 @@ test("resume: a `starting` critic for this same parent/round/attempt is reused a
   assert.equal(logLines().filter((l) => l.to === id && l.text.startsWith("critic id collision:")).length, 0, "no collision logged");
   assert.equal(fs.readFileSync(path.join(dir, "spec.md"), "utf8"), "pre-existing critic spec\n");
 });
+
+// A review left "reviewing" with no critic (a process died between steps).
+function stickReview(id, patch = {}) {
+  const m = C.meta(id);
+  const review = { ...m.review, activeCritic: null, ...patch, updatedAt: new Date(Date.now() - 2 * RV.STUCK_REVIEW_MS).toISOString() };
+  C.setMeta(id, { state: "reviewing", review });
+}
+
+test("recovery: a review stuck with no active critic restarts the critic for its round", async () => {
+  const proj = repo();
+  const id = await startVisual(proj);
+  await builderDone(id, ["menu", "game over"]);
+  const c1 = C.meta(id).review.activeCritic;
+  await until(() => exitDone(c1), "first critic ended");
+  C.setMeta(c1, { state: "stopped", exitReported: true });
+  stickReview(id);
+  C.sweepExits();
+  const m = C.meta(id);
+  assert.equal(m.state, "reviewing");
+  const c2 = m.review.activeCritic;
+  assert.ok(c2 && c2 !== c1, "a fresh critic is active");
+  assert.equal(m.review.round, 1, "same round");
+  assert.match(await runN(c2, 1), /--agent critic/);
+  assert.ok(logLines().some((l) => l.to === id && /review stuck with no live critic/.test(l.text)));
+});
+
+test("recovery: a recent review is left alone; an old one whose active critic was settled restarts", async () => {
+  const proj = repo();
+  const id = await startVisual(proj);
+  await builderDone(id, ["menu", "game over"]);
+  const c1 = C.meta(id).review.activeCritic;
+  await until(() => exitDone(c1), "first critic ended");
+  // Settled, but the parent never heard: recent, so not touched yet.
+  C.setMeta(c1, { state: "stopped", exitReported: true });
+  C.setMeta(id, { review: { ...C.meta(id).review, updatedAt: C.now() } });
+  RV.recoverReviews();
+  assert.equal(C.meta(id).review.activeCritic, c1, "a recent review is not restarted");
+  stickReview(id, { activeCritic: c1 });
+  RV.recoverReviews();
+  assert.notEqual(C.meta(id).review.activeCritic, c1, "an old one is");
+});
+
+test("recovery: a review stuck while fixing sends the issues to the builder again", async () => {
+  const proj = repo();
+  const id = await startVisual(proj);
+  await builderDone(id, ["menu", "game over"]);
+  const c1 = C.meta(id).review.activeCritic;
+  await until(() => exitDone(c1), "first critic ended");
+  C.setMeta(c1, { state: "done", exitReported: true });
+  const before = runsOf(id).length;
+  stickReview(id, { status: "fixing", lastIssues: "1. The score is unreadable." });
+  RV.recoverReviews();
+  assert.equal(C.meta(id).state, "running");
+  assert.match(await runN(id, before + 1), /The score is unreadable\./);
+});
+
+test("cancelReview waits for the review lock and re-reads the task inside it", async () => {
+  const proj = repo();
+  const id = await startVisual(proj);
+  await builderDone(id, ["menu", "game over"]);
+  const lock = path.join(C.taskDir(id), "review.lock");
+  assert.ok(C.takeLock(lock));
+  const p = RV.cancelReview(id, "test", "stopped");
+  await sleep(250);
+  assert.equal(C.meta(id).state, "reviewing", "nothing changes while another process holds the lock");
+  fs.rmSync(lock);
+  assert.equal(await p, true);
+  const m = C.meta(id);
+  assert.equal(m.state, "stopped");
+  assert.equal(m.review.status, "cancelled");
+  // A second cancel finds nothing to cancel.
+  assert.equal(await RV.cancelReview(id, "again"), false);
+});

@@ -35,6 +35,12 @@ function makeTask(title = `task ${++counter}`) {
   });
 }
 
+// A builder question on task t, as ask_architect writes it.
+function ask(t, qid) {
+  fs.mkdirSync(path.join(C.taskDir(t), "questions"), { recursive: true });
+  C.writeJSON(path.join(C.taskDir(t), "questions", `${qid}.json`), { question: "?", options: [], my_default: "a", t: C.now() });
+}
+
 function readLog() {
   return fs.readFileSync(C.LOG, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
 }
@@ -47,6 +53,7 @@ function inboxEvents(task) {
 
 test("answer() writes the answer file with by and logs from USER", async () => {
   const t = makeTask();
+  ask(t, "q123");
   const result = await ops.answer({ task: t, questionId: "q123", text: "keep non-ASCII", by: "USER" });
   assert.equal(result, "Answer sent.");
 
@@ -64,6 +71,7 @@ test("answer() writes the answer file with by and logs from USER", async () => {
 
 test("answer() by USER adds a user_action inbox event", async () => {
   const t = makeTask();
+  ask(t, "q9");
   await ops.answer({ task: t, questionId: "q9", text: "use the default", by: "USER" });
   const ev = inboxEvents(t).find((e) => e.kind === "user_action");
   assert.ok(ev, "user_action event exists");
@@ -72,9 +80,23 @@ test("answer() by USER adds a user_action inbox event", async () => {
 
 test("answer() by OPUS does not add a user_action event", async () => {
   const t = makeTask();
+  ask(t, "q1");
   await ops.answer({ task: t, questionId: "q1", text: "opus answer", by: "OPUS" });
   const ev = inboxEvents(t).find((e) => e.kind === "user_action");
   assert.equal(ev, undefined);
+});
+
+test("answer() with notify: false logs it but adds no user_action event", async () => {
+  const t = makeTask();
+  ask(t, "q5");
+  assert.equal(await ops.answer({ task: t, questionId: "q5", text: "from the card", by: "USER", notify: false }), "Answer sent.");
+  assert.ok(readLog().some((l) => l.to === t && l.kind === "answer" && l.qid === "q5"));
+  assert.equal(inboxEvents(t).find((e) => e.kind === "user_action"), undefined);
+});
+
+test("answer() refuses a question the task does not have", async () => {
+  const t = makeTask();
+  await assert.rejects(() => ops.answer({ task: t, questionId: "q404", text: "x", by: "USER" }), { message: `No question q404 on ${t}` });
 });
 
 test("note() on a queued task throws the not-running message", async () => {
