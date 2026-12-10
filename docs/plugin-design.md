@@ -1,0 +1,123 @@
+# Foreman plugin for Claude Code: design decisions
+
+Decided with the user on 2026-12-09. Opus stays in the Claude desktop app. The
+plugin (`plugin/foreman`) shows the builders there and wakes Opus. The foreman web
+dashboard becomes the detailed view of the builders.
+
+## Behaviour
+
+- **Owner.** The session that runs `/foreman` owns that project. Other sessions in
+  the same project get a read-only status line, no wakes and no cards.
+- **Wakes.** Every foreman event (DONE, question, STALLED, failure) wakes Opus at
+  once. If a turn is running, the event enters it at its next step
+  (`prompt.submit` with `wait: false`). The message tells Opus to handle the event,
+  then go back to what the user asked. Events that arrive close together go in one
+  message.
+- **Waiting.** With the plugin loaded, Opus ends its turn after delegating and waits
+  for a wake. Without it (bench, `claude -p`), Opus uses `wait_any` as before. The
+  plugin tells the skill which mode applies.
+- **Builder questions.** Opus answers technical questions. A question Opus marks as
+  a product question goes to the user as an answer card in the chat (and in the
+  pane). The user's answer goes straight to the builder, and Opus sees it.
+- **Edit guard.** Warn only: when Opus edits a file in foreman mode, the chat shows a
+  warning line. Nothing is blocked.
+- **Notifications.** Only when the user is needed: a product question passed to the
+  user, Opus stopped while builders wait on a user decision, and the plan finished.
+- **Finish.** When the plan finishes, the chat card collapses to one summary line
+  (tasks merged, builder cost, time) and the pane shows "done" until the next
+  `/foreman`.
+
+## What shows where
+
+- **Chat card.** One live card per `delegate_batch`, a row per builder: state, time,
+  cost, last step. It updates in place until all its tasks merge.
+- **Pane.** Opens docked on `/foreman`. Top: the plan checklist with progress. Below:
+  builders grouped by state (asking, building, to review, merged). Actions per
+  builder: Stop, Open in foreman, Send a note. No merge or discard.
+- **Widget** (minimized pane): a minimal plan progress bar with counts by state.
+- **Status line:** counts and builder cost, for example
+  `3 building · 1 asking · 2 to review · $0.14`.
+- **Costs:** builder dollars only. Opus usage stays in the app's own usage view.
+- **Phone** (Remote Control): compact cards with counts, and a working answer card.
+  No pane.
+- **Commands:** `/foreman-pane` reopens the pane. `/foreman-off` ends foreman mode
+  in the session (no wakes, no warnings, the pane closes).
+
+## Look
+
+- Follow the app theme: the app's own text, border and surface colours, light and
+  dark. Only states get their own hue, through theme keys (`warning` asking,
+  `claude` building, `suggestion` to review, `success` merged, `error` failed), and
+  every state also has its own mark, so colour is never the only signal.
+
+## Install
+
+- Loaded from `~/code/foreman-mcp/plugin/foreman` through `CLAUDE_CODE_PLUGIN_DIRS`.
+- Replaces `plugin/foreman-dash`: reuse its data reads, then delete it.
+
+## Web dashboard changes (same round)
+
+- Hide the Opus chat pane; keep its code.
+- One project picker at the top of the sidebar replaces the duplicate per-project
+  buttons. The sidebar shows one set of pane buttons for the picked project.
+- Several projects on screen split the whole window as a grid: two side by side,
+  three or four in a 2 x 2 grid.
+
+## Interfaces (the contract between the back end and the plugin)
+
+### Event and board stream: `src/watch.js`
+
+`node src/watch.js --project <dir> --session <sessionId> [--consume]`
+
+A long-running process. Every 1.5 s it runs `C.sweepExits()` (so exits, queued
+starts and stall checks happen while Opus is idle) and prints NDJSON to stdout:
+
+- `{"type":"board", ...}` at start and whenever the board changes:
+  ```
+  { "type": "board", "project": "/abs/root", "projectName": "Ballast",
+    "plan": { "goal": "...", "steps": [{ "id": "s1", "title": "...", "status": "todo|doing|done|blocked|dropped" }] } | null,
+    "tasks": [{ "id", "title", "state", "kind", "mode", "plan_step", "depends_on": [],
+                "startedAt", "endedAt", "minutes", "cost", "progress", "lastStep",
+                "ui": "asking|building|review|merged|queued|failed",
+                "openQuestion": { "qid", "question", "options": [], "my_default", "forUser": bool, "context" } | null,
+                "stalled": bool, "mergeCommit": "abc1234" | null }],
+    "totals": { "asking", "building", "review", "merged", "queued", "failed", "cost" },
+    "owner": { "session": "...", "at": "..." } | null }
+  ```
+  Only build tasks of this project; scouts are left out. `ui` maps: an open
+  question → asking; running/starting → building; done/reviewing → review;
+  merged → merged; queued → queued; stopped/failed/stalled → failed.
+- `{"type":"events","text":"<the same text wait_any returns>","events":[...]}`:
+  only with `--consume`, only while this session owns the project. The watcher
+  removes the inbox files it prints, exactly as `wait_any` does, so no event is
+  delivered twice.
+- `{"type":"error","message":"..."}` for a failure it survives.
+
+It exits when stdin closes (the plugin ends the loop).
+
+### Actions: `src/snapshot.js`
+
+- `snapshot.js own <dir> <sessionId>`: this session owns the project
+  (`~/.foreman/owners/<projectKey>.json` = `{ session, at }`). The newest claim wins.
+- `snapshot.js disown <dir> <sessionId>`: drop the claim if it is this session's.
+- `snapshot.js answer <taskId> <qid> <text>`: answer as the user (`by: "USER"`).
+- `snapshot.js note <taskId> <text>`: a note to a running builder.
+- `snapshot.js stop <taskId>`: already exists.
+
+All print JSON `{ ok: true, ... }` or `{ ok: false, error }`.
+
+### Planner tool: `ask_user`
+
+`ask_user(task_id, question_id, context, choices?)` marks an open builder question
+as a product question for the user (`forUser: true`, with `context` and optional
+`choices`) in the question file. It succeeds only while a session owns the project
+(fresh owner file); otherwise it tells Opus to ask with its own question dialog and
+answer with `answer`. The plugin shows the card, sends the user's answer with
+`snapshot.js answer`, and tells Opus with a `[foreman]` message.
+
+### Wait mode
+
+With the plugin active, the plugin adds a system prompt section telling Opus: after
+delegating, end the turn and do not call `wait_any`; `[foreman]` messages carry the
+events, sometimes in the middle of a turn: handle them, then continue the user's
+request; pass product questions on with `ask_user`.

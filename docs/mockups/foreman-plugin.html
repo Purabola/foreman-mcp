@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Foreman plugin: mock-ups</title>
+<style>
+  /* Approximations of the Claude desktop app's theme. The real plugin names
+     theme keys (text, subtle, claude, warning, suggestion, success, error), so it
+     follows whatever theme the person runs. */
+  .light {
+    --ground: #faf9f5; --surface: #ffffff; --surface-2: #f3f1ea; --text: #141413;
+    --muted: #5e5d59; --faint: #8a8880; --border: #e6e3da; --border-strong: #cfcbbf;
+    --claude: #c6613f; --warning: #8a5a00; --suggestion: #3a55c8; --success: #2c7a39;
+    --error: #b42335; --warning-bg: #fbf1dc;
+  }
+  .dark {
+    --ground: #262624; --surface: #30302e; --surface-2: #2b2b29; --text: #f5f4ee;
+    --muted: #b7b5ab; --faint: #8f8d84; --border: #3e3e3a; --border-strong: #55544f;
+    --claude: #e08a68; --warning: #f0bf55; --suggestion: #8fa4ff; --success: #6cc47e;
+    --error: #ff7d8c; --warning-bg: #3a3120;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 ui-sans-serif, -apple-system, "SF Pro Text", system-ui, sans-serif; background: #1a1a19; color: #ece9df; }
+  header.top { padding: 28px 32px 8px; max-width: 1180px; }
+  header.top h1 { font-size: 22px; margin: 0 0 6px; font-weight: 600; }
+  header.top p { margin: 0; color: #b7b5ab; max-width: 70ch; }
+  .sample { display: inline-block; margin-top: 10px; font-size: 12px; color: #f0bf55; }
+  .themes { display: grid; grid-template-columns: 1fr 1fr; gap: 0; }
+  @media (max-width: 1100px) { .themes { grid-template-columns: 1fr; } }
+  .theme { background: var(--ground); color: var(--text); padding: 24px 24px 40px; }
+  .theme > h2 { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--faint); margin: 0 0 16px; font-weight: 600; }
+  .label { font-size: 12px; color: var(--faint); margin: 22px 0 8px; }
+  .app { display: grid; grid-template-columns: minmax(0, 1fr) 270px; gap: 14px; }
+  @media (max-width: 760px) { .app { grid-template-columns: 1fr; } }
+  .chat { min-width: 0; }
+  .msg-user { background: var(--surface-2); border-radius: 12px; padding: 10px 14px; margin: 0 0 12px auto; max-width: 80%; width: fit-content; }
+  .msg-claude { margin: 0 0 12px; color: var(--text); }
+  .tool { font-size: 13px; color: var(--muted); margin: 0 0 8px; }
+  .tool b { color: var(--text); font-weight: 600; }
+
+  /* The batch card: main runs down the left; each task hangs off it as a branch. */
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px 10px; margin: 0 0 12px; }
+  .card-head { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; color: var(--muted); margin-bottom: 8px; }
+  .card-head b { color: var(--text); font-weight: 600; }
+  .wave { position: relative; padding-left: 18px; }
+  .wave::before { content: ""; position: absolute; left: 5px; top: 0; bottom: 0; width: 2px; background: var(--border-strong); }
+  .wave-name { font-size: 11px; color: var(--faint); margin: 6px 0 2px; letter-spacing: .02em; }
+  .row { position: relative; display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; column-gap: 8px; align-items: baseline; padding: 5px 0; font-size: 13px; }
+  .row .t-step { grid-column: 2 / 4; }
+  .row::before { content: ""; position: absolute; left: -13px; top: 14px; width: 10px; height: 2px; background: var(--border-strong); }
+  .row.merged::before { background: var(--success); }
+  .mark { font-weight: 700; text-align: center; }
+  .t-title { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .t-step { display: block; color: var(--faint); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .t-meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .asking .mark, .asking .state { color: var(--warning); }
+  .building .mark, .building .state { color: var(--claude); }
+  .review .mark, .review .state { color: var(--suggestion); }
+  .merged .mark, .merged .state { color: var(--success); }
+  .failed .mark, .failed .state { color: var(--error); }
+  .merged .t-title { color: var(--muted); }
+  .state { font-size: 12px; font-weight: 600; }
+  .card-foot { display: flex; gap: 14px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 12px; }
+  .card-foot a { color: var(--muted); text-decoration: none; }
+
+  /* Product question for the person. */
+  .ask { background: var(--surface); border: 1px solid var(--warning); border-radius: 10px; padding: 12px 14px; margin: 0 0 12px; }
+  .ask-head { font-size: 12px; color: var(--warning); font-weight: 600; margin-bottom: 4px; }
+  .ask p { margin: 0 0 4px; }
+  .ask .ctx { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
+  .ask-row { display: flex; gap: 8px; }
+  .input { flex: 1; border: 1px solid var(--border-strong); border-radius: 6px; padding: 7px 10px; color: var(--faint); background: var(--ground); font-size: 13px; }
+  .btn { border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text); border-radius: 6px; padding: 6px 12px; font-size: 13px; font-weight: 500; cursor: pointer; }
+  .btn.primary { background: var(--text); color: var(--ground); border-color: var(--text); }
+  .choices { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+
+  .event { font-size: 13px; color: var(--muted); margin: 0 0 12px; padding-left: 10px; border-left: 2px solid var(--border-strong); }
+  .event b { color: var(--text); font-weight: 600; }
+  .warnline { font-size: 13px; color: var(--warning); margin: 0 0 12px; }
+  .summary { font-size: 13px; color: var(--muted); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; margin: 0 0 12px; display: flex; gap: 10px; align-items: baseline; }
+  .summary .mark { color: var(--success); }
+
+  .prompt { border: 1px solid var(--border-strong); border-radius: 14px; background: var(--surface); padding: 12px 14px 8px; margin-top: 14px; color: var(--faint); }
+  .status { font-size: 12px; color: var(--muted); margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .status .asking-n { color: var(--warning); font-weight: 600; }
+
+  /* The pane, docked beside the chat. */
+  .pane { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; align-self: start; }
+  .pane-title { display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; margin-bottom: 10px; }
+  .pane-title span { color: var(--faint); font-weight: 400; }
+  .plan li { list-style: none; display: grid; grid-template-columns: 16px 1fr; gap: 6px; font-size: 13px; padding: 2px 0; }
+  .plan { margin: 0 0 12px; padding: 0; }
+  .plan .done { color: var(--muted); }
+  .plan .done .mark { color: var(--success); }
+  .plan .doing .mark { color: var(--claude); }
+  .plan .todo { color: var(--faint); }
+  .group { font-size: 11px; color: var(--faint); text-transform: uppercase; letter-spacing: .05em; margin: 10px 0 4px; font-weight: 600; }
+  .prow { padding: 6px 0; border-top: 1px solid var(--border); font-size: 13px; }
+  .prow:first-of-type { border-top: 0; }
+  .prow .line1 { display: flex; gap: 6px; align-items: baseline; }
+  .prow .line1 .t-title { flex: 1; }
+  .prow .actions { display: flex; gap: 6px; margin-top: 6px; }
+  .prow .actions .btn { padding: 3px 8px; font-size: 12px; }
+  .q { font-size: 12px; color: var(--text); background: var(--warning-bg); border-radius: 6px; padding: 6px 8px; margin-top: 6px; }
+
+  /* Widget, the minimized pane. */
+  .widget { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; width: 230px; }
+  .widget .bar { height: 6px; border-radius: 3px; background: var(--surface-2); border: 1px solid var(--border); position: relative; overflow: hidden; margin-bottom: 8px; }
+  .widget .bar i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--success); }
+  .widget .ticks { position: absolute; inset: 0; background-image: repeating-linear-gradient(90deg, transparent 0 calc(20% - 1px), var(--surface) calc(20% - 1px) 20%); }
+  .widget .counts { font-size: 12px; color: var(--muted); display: flex; gap: 10px; font-variant-numeric: tabular-nums; }
+  .widget .counts b { font-weight: 600; }
+
+  /* Phone: compact card. */
+  .phone { width: 300px; background: var(--ground); border: 1px solid var(--border-strong); border-radius: 26px; padding: 18px 14px; }
+  .compact { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 13px; }
+  .compact .counts { display: flex; gap: 10px; font-size: 12px; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .minirow { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+
+  /* Palette strip. */
+  .swatches { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+  .sw { border: 1px solid var(--border); border-radius: 8px; padding: 8px; font-size: 12px; background: var(--surface); }
+  .sw .chip { height: 22px; border-radius: 4px; margin-bottom: 6px; display: flex; align-items: center; justify-content: center; font-weight: 700; color: var(--surface); }
+  .sw small { display: block; color: var(--faint); }
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>Foreman plugin in the Claude desktop app</h1>
+  <p>The same screens in the app's light and dark themes. The plugin uses the app's own colours. Only builder states get a hue, and each state also has its own mark. The batch card draws main as a line on the left, with each task as a branch off it, grouped by the wave it starts in.</p>
+  <span class="sample">Sample data from the Ballast run. Times and costs are illustrative.</span>
+</header>
+<div class="themes">
+  <section class="theme light" aria-label="Light theme"></section>
+  <section class="theme dark" aria-label="Dark theme"></section>
+</div>
+<template id="screen">
+  <h2>Theme</h2>
+  <div class="app">
+    <div class="chat">
+      <div class="msg-user">Build Ballast from SPEC.md with foreman.</div>
+      <div class="tool">Called <b>foreman · delegate_batch</b> (6 tasks)</div>
+
+      <div class="card" role="group" aria-label="Builder batch">
+        <div class="card-head"><span><b>Ballast</b> · 6 tasks · 2 waves</span><span>9 min · $0.21</span></div>
+        <div class="wave">
+          <div class="wave-name">Wave 1 · after the interface</div>
+          <div class="row merged"><span class="mark" aria-hidden="true">✓</span><span class="t-title">Shared types and stub modules</span><span class="t-meta"><span class="state">merged</span></span><span class="t-step">merged 70385f4 · 0.5 min</span></div>
+          <div class="row asking"><span class="mark" aria-hidden="true">?</span><span class="t-title">Client server, device client, CLI</span><span class="t-meta"><span class="state">asking you</span></span><span class="t-step">asks: may `ballast hold 101` clamp to 100? · 3.1 min</span></div>
+          <div class="row building"><span class="mark" aria-hidden="true">●</span><span class="t-title">Daemon core and entry point</span><span class="t-meta"><span class="state">building</span></span><span class="t-step">npm test · 41 of 58 passing · 6.4 min · $0.06</span></div>
+          <div class="row review"><span class="mark" aria-hidden="true">◆</span><span class="t-title">Schedule math and persistence</span><span class="t-meta"><span class="state">to review</span></span><span class="t-step">done · 37 tests pass · waiting for Opus · 1.6 min</span></div>
+          <div class="wave-name">Wave 2 · after the daemon merges</div>
+          <div class="row" style="color:var(--faint)"><span class="mark" aria-hidden="true">○</span><span class="t-title">E2E: policy, device errors, clock</span><span class="t-meta">queued</span><span class="t-step">queued</span></div>
+          <div class="row" style="color:var(--faint)"><span class="mark" aria-hidden="true">○</span><span class="t-title">E2E: schedule, persistence, CLI</span><span class="t-meta">queued</span><span class="t-step">queued</span></div>
+        </div>
+        <div class="card-foot"><a href="#">Open in foreman</a><a href="#">Show pane</a></div>
+      </div>
+
+      <div class="ask" role="group" aria-label="Product question">
+        <div class="ask-head">Product question for you · from the CLI builder, passed on by Opus</div>
+        <p>Should <code>ballast hold 101</code> clamp to 100, or refuse with E_BAD_ARGS?</p>
+        <div class="ctx">SPEC.md §6 says targets are 20 to 100 and is silent on what to do outside that range.</div>
+        <div class="choices"><button class="btn">Refuse with E_BAD_ARGS</button><button class="btn">Clamp to 100</button></div>
+        <div class="ask-row"><span class="input">Or type an answer…</span><button class="btn primary">Send to builder</button></div>
+      </div>
+
+      <div class="event"><b>Schedule math and persistence</b> is done. Opus is reviewing it.</div>
+      <div class="warnline">Opus edited src/daemon.ts directly. In foreman mode, builders write the code.</div>
+
+      <div class="label">When the plan finishes, the card collapses to:</div>
+      <div class="summary"><span class="mark" aria-hidden="true">✓</span><span><b style="color:var(--text)">Ballast</b> · 6 tasks merged · builders $0.28 · 19 min</span></div>
+
+      <div class="prompt">Reply to Claude…</div>
+      <div class="status"><span class="asking-n">1 asking</span> · 1 building · 1 to review · 1 merged · 2 queued · $0.21</div>
+    </div>
+
+    <aside class="pane" aria-label="Foreman pane">
+      <div class="pane-title">Foreman <span>Ballast</span></div>
+      <ul class="plan">
+        <li class="done"><span class="mark">✓</span>Shared types</li>
+        <li class="doing"><span class="mark">●</span>Daemon, client and CLI</li>
+        <li class="todo"><span class="mark">○</span>End-to-end checks</li>
+      </ul>
+      <div class="group">Asking</div>
+      <div class="prow asking"><div class="line1"><span class="mark">?</span><span class="t-title">Client server, device client, CLI</span></div>
+        <div class="q">Waiting for your answer in the chat.</div>
+        <div class="actions"><button class="btn">Stop</button><button class="btn">Note</button><button class="btn">Open</button></div></div>
+      <div class="group">Building</div>
+      <div class="prow building"><div class="line1"><span class="mark">●</span><span class="t-title">Daemon core and entry point</span></div>
+        <span class="t-step">6.4 min · $0.06 · npm test</span>
+        <div class="actions"><button class="btn">Stop</button><button class="btn">Note</button><button class="btn">Open</button></div></div>
+      <div class="group">To review</div>
+      <div class="prow review"><div class="line1"><span class="mark">◆</span><span class="t-title">Schedule math and persistence</span></div><span class="t-step">Opus is reviewing</span></div>
+      <div class="group">Merged</div>
+      <div class="prow merged"><div class="line1"><span class="mark">✓</span><span class="t-title">Shared types and stub modules</span></div></div>
+    </aside>
+  </div>
+
+  <div class="label">Widget (pane minimized) and phone (Remote Control)</div>
+  <div class="minirow">
+    <div class="widget" aria-label="Foreman widget">
+      <div class="bar" role="img" aria-label="1 of 6 tasks merged"><i style="width:16.7%"></i><span class="ticks"></span></div>
+      <div class="counts"><span class="asking"><b class="state">1</b> asking</span><span class="building"><b class="state">1</b> building</span><span class="review"><b class="state">1</b> review</span><span>1/6 merged</span></div>
+    </div>
+    <div class="phone">
+      <div class="compact"><b>Ballast</b> · 6 tasks · $0.21
+        <div class="counts"><span class="asking"><span class="mark">?</span> 1</span><span class="building"><span class="mark">●</span> 1</span><span class="review"><span class="mark">◆</span> 1</span><span class="merged"><span class="mark">✓</span> 1</span><span style="color:var(--faint)">○ 2</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="label">State hues (theme keys) with their marks</div>
+  <div class="swatches">
+    <div class="sw asking"><div class="chip" style="background:var(--warning)">?</div>asking<small>warning</small></div>
+    <div class="sw building"><div class="chip" style="background:var(--claude)">●</div>building<small>claude</small></div>
+    <div class="sw review"><div class="chip" style="background:var(--suggestion)">◆</div>to review<small>suggestion</small></div>
+    <div class="sw merged"><div class="chip" style="background:var(--success)">✓</div>merged<small>success</small></div>
+    <div class="sw failed"><div class="chip" style="background:var(--error)">✕</div>failed<small>error</small></div>
+  </div>
+</template>
+<script>
+  const tpl = document.getElementById("screen");
+  for (const sec of document.querySelectorAll(".theme")) {
+    sec.appendChild(tpl.content.cloneNode(true));
+    sec.querySelector("h2").textContent = sec.classList.contains("dark") ? "Dark theme" : "Light theme";
+  }
+</script>
+</body>
+</html>

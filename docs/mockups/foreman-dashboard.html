@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Foreman dashboard: project picker and grid</title>
+<style>
+  /* The dashboard's own tokens (web/app/tokens.css). Dark only. */
+  :root {
+    --bg: #141413; --panel: #1f1e1d; --panel-2: #262523; --border: #2e2d2a; --border-strong: #3a3935;
+    --text: #e8e6dc; --muted: #9c9a92; --faint: #6f6d66; --accent: #d97757; --accent-fg: #141413;
+    --ok: #7dbe7f; --warn: #e3b25a; --err: #f25a5a; --info: #79a8de;
+    --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+    --ui: ui-sans-serif, -apple-system, system-ui, sans-serif;
+    --title: "Bricolage Grotesque", ui-sans-serif, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0d0d0c; color: var(--text); font: 13px/1.45 var(--ui); }
+  .intro { padding: 24px 28px 6px; max-width: 1100px; }
+  .intro h1 { font: 600 20px/1.2 var(--title); margin: 0 0 6px; }
+  .intro p { margin: 0; color: var(--muted); max-width: 72ch; }
+  .sample { color: var(--warn); font-size: 12px; margin-top: 8px; display: inline-block; }
+  .cap { font-size: 12px; color: var(--faint); margin: 22px 28px 8px; }
+
+  .win { margin: 0 28px 10px; border: 1px solid var(--border-strong); border-radius: 10px; overflow: hidden; display: grid; grid-template-columns: 236px 1fr; height: 640px; background: var(--bg); }
+  .side { border-right: 1px solid var(--border); padding: 12px 10px; display: flex; flex-direction: column; gap: 4px; position: relative; }
+  .brand { font: 600 15px/1 var(--title); padding: 2px 6px 10px; display: flex; gap: 8px; align-items: baseline; }
+  .brand small { font: 500 10px/1 var(--mono); color: var(--faint); letter-spacing: .08em; }
+
+  /* The picker: one control for which project the sidebar acts on. */
+  .picker { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 6px; border: 1px solid var(--border-strong); background: var(--panel); border-radius: 8px; padding: 8px 10px; cursor: pointer; }
+  .picker .name { font-weight: 600; }
+  .picker .branch { font: 11px var(--mono); color: var(--faint); }
+  .picker .chev { color: var(--muted); }
+  .picker .live { display: block; font: 11px var(--mono); color: var(--muted); margin-top: 2px; }
+  .picker .live b { color: var(--accent); font-weight: 600; }
+
+  .nav { margin-top: 10px; display: flex; flex-direction: column; gap: 1px; }
+  .nav a { display: flex; justify-content: space-between; padding: 7px 8px; border-radius: 6px; color: var(--muted); text-decoration: none; }
+  .nav a.on { background: var(--panel-2); color: var(--text); box-shadow: inset 2px 0 0 var(--accent); }
+  .nav a .n { font: 11px var(--mono); color: var(--faint); }
+  .nav a .n.warn { color: var(--warn); }
+  .split { margin-top: auto; border-top: 1px solid var(--border); padding-top: 10px; }
+  .split .lbl { font: 600 10px/1 var(--mono); letter-spacing: .08em; color: var(--faint); margin: 0 6px 8px; text-transform: uppercase; }
+  .chip { display: flex; justify-content: space-between; align-items: center; padding: 5px 8px; border-radius: 6px; color: var(--muted); }
+  .chip.focus { color: var(--text); background: var(--panel); }
+  .chip .x { color: var(--faint); font: 12px var(--mono); }
+  .add { color: var(--faint); padding: 5px 8px; }
+
+  /* Open picker. */
+  .menu { position: absolute; left: 10px; top: 92px; width: 300px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: 10px; padding: 8px; box-shadow: 0 12px 30px rgba(0,0,0,.45); z-index: 2; }
+  .search { border: 1px solid var(--border-strong); border-radius: 6px; padding: 7px 9px; color: var(--faint); background: var(--bg); margin-bottom: 8px; }
+  .grp { font: 600 10px/1 var(--mono); letter-spacing: .08em; color: var(--faint); margin: 8px 6px 6px; text-transform: uppercase; display: flex; justify-content: space-between; }
+  .item { display: grid; grid-template-columns: 1fr auto auto; gap: 10px; align-items: center; padding: 7px 8px; border-radius: 6px; }
+  .item.cur { background: var(--panel-2); }
+  .item .meta { font: 11px var(--mono); color: var(--faint); }
+  .item .meta.run { color: var(--accent); }
+  .box { width: 16px; height: 16px; border: 1px solid var(--border-strong); border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; color: var(--accent-fg); }
+  .box.on { background: var(--accent); border-color: var(--accent); }
+  .hint { font-size: 11px; color: var(--faint); padding: 8px 8px 2px; border-top: 1px solid var(--border); margin-top: 6px; }
+
+  /* Main area: one project, or a grid of them. */
+  .main { padding: 12px; display: grid; gap: 10px; min-height: 0; }
+  .main.g2 { grid-template-columns: 1fr 1fr; }
+  .main.g4 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+  .cell { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); padding: 10px 12px; min-height: 0; overflow: hidden; display: flex; flex-direction: column; gap: 8px; }
+  .cell.focus { border-color: var(--accent); }
+  .ch { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .ch .t { font: 600 14px/1.2 var(--title); }
+  .ch .s { font: 11px var(--mono); color: var(--muted); white-space: nowrap; }
+  .plan { display: flex; gap: 3px; }
+  .plan i { flex: 1; height: 5px; border-radius: 2px; background: var(--border-strong); }
+  .plan i.d { background: var(--ok); }
+  .plan i.w { background: var(--accent); }
+  .b { display: grid; grid-template-columns: 14px 1fr auto; gap: 8px; align-items: baseline; padding: 4px 0; border-top: 1px solid var(--border); }
+  .b:first-of-type { border-top: 0; }
+  .b .m { font: 700 12px var(--mono); text-align: center; }
+  .b .tt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .b .r { font: 11px var(--mono); color: var(--muted); white-space: nowrap; }
+  .b .st { display: block; grid-column: 2 / 4; font: 11px var(--mono); color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .asking .m, .asking .w { color: var(--warn); }
+  .building .m, .building .w { color: var(--accent); }
+  .review .m, .review .w { color: var(--info); }
+  .merged .m, .merged .w { color: var(--ok); }
+  .idle { color: var(--faint); font-size: 12px; margin: auto 0; text-align: center; }
+  .foot { margin-top: auto; font: 11px var(--mono); color: var(--faint); display: flex; justify-content: space-between; }
+</style>
+</head>
+<body>
+<div class="intro">
+  <h1>Dashboard: one project picker, and a grid for several projects</h1>
+  <p>The picker at the top of the sidebar chooses the project. The sidebar keeps one set of pane buttons, and the Opus pane is gone from it. Ticking more projects in the picker splits the window: two side by side, three or four in a 2 x 2 grid. The sidebar acts on the focused project, marked by its clay outline.</p>
+  <span class="sample">Sample data. The project names are your real dashboard projects; tasks and costs are illustrative.</span>
+</div>
+
+<div class="cap">1 · One project. The picker is closed.</div>
+<div class="win">
+  <aside class="side">
+    <div class="brand">Foreman <small>MISSION CONTROL</small></div>
+    <div class="picker" role="button" aria-haspopup="listbox" aria-label="Project: Battery Monitor">
+      <div><span class="name">Battery Monitor</span> <span class="branch">main</span><span class="live"><b>2</b> building · 1 to review · $0.31</span></div><span class="chev" aria-hidden="true">▾</span>
+    </div>
+    <nav class="nav" aria-label="Panes">
+      <a class="on" href="#">Dashboard</a>
+      <a href="#">Builders <span class="n">3</span></a>
+      <a href="#">Talk</a>
+      <a href="#">Diffs <span class="n">1</span></a>
+      <a href="#">Usage</a>
+    </nav>
+  </aside>
+  <main class="main">
+    <section class="cell focus" aria-label="Battery Monitor">
+      <div class="ch"><span class="t">Battery Monitor</span><span class="s">game auto-off · 3 tasks · $0.31</span></div>
+      <div class="plan" role="img" aria-label="Plan: 2 of 5 steps done"><i class="d"></i><i class="d"></i><i class="w"></i><i></i><i></i></div>
+      <div class="b building"><span class="m">●</span><span class="tt">Game detector for fullscreen apps</span><span class="r"><span class="w">building</span> · 4.2 min</span><span class="st">swift test · 12 of 15 passing</span></div>
+      <div class="b building"><span class="m">●</span><span class="tt">Auto-off policy and resume rules</span><span class="r"><span class="w">building</span> · 2.8 min</span><span class="st">reading Sources/Policy.swift</span></div>
+      <div class="b review"><span class="m">◆</span><span class="tt">Menu bar toggle and status text</span><span class="r"><span class="w">to review</span> · 3.1 min</span><span class="st">done · 9 tests pass</span></div>
+      <div class="foot"><span>this view is today's Dashboard pane, unchanged</span><span>live</span></div>
+    </section>
+  </main>
+</div>
+
+<div class="cap">2 · The picker open. Bench runs are folded away.</div>
+<div class="win">
+  <aside class="side">
+    <div class="brand">Foreman <small>MISSION CONTROL</small></div>
+    <div class="picker"><div><span class="name">Battery Monitor</span> <span class="branch">main</span><span class="live"><b>2</b> building · 1 to review · $0.31</span></div><span class="chev">▴</span></div>
+    <div class="menu" role="listbox" aria-label="Projects">
+      <div class="search">Find a project…</div>
+      <div class="grp"><span>Projects</span><span>side by side</span></div>
+      <div class="item cur"><span>Battery Monitor</span><span class="meta run">2 building</span><span class="box on" aria-label="On screen">✓</span></div>
+      <div class="item"><span>Sail</span><span class="meta">idle</span><span class="box on" aria-label="On screen">✓</span></div>
+      <div class="item"><span>foreman-mcp</span><span class="meta run">1 building</span><span class="box" aria-label="Not on screen"></span></div>
+      <div class="item"><span>foreman-sample</span><span class="meta">idle</span><span class="box" aria-label="Not on screen"></span></div>
+      <div class="grp"><span>Bench runs · 24</span><span>▸</span></div>
+      <div class="hint">Click a name to switch. Tick the box to add it to the screen.</div>
+    </div>
+  </aside>
+  <main class="main g2">
+    <section class="cell focus"><div class="ch"><span class="t">Battery Monitor</span><span class="s">$0.31</span></div></section>
+    <section class="cell"><div class="ch"><span class="t">Sail</span><span class="s">idle</span></div></section>
+  </main>
+</div>
+
+<div class="cap">3 · Four projects in a 2 x 2 grid. The sidebar lists what is on screen.</div>
+<div class="win">
+  <aside class="side">
+    <div class="brand">Foreman <small>MISSION CONTROL</small></div>
+    <div class="picker"><div><span class="name">foreman-mcp</span> <span class="branch">feat/bench-ballast</span><span class="live"><b>1</b> building · 1 asking</span></div><span class="chev">▾</span></div>
+    <nav class="nav" aria-label="Panes">
+      <a class="on" href="#">Dashboard</a>
+      <a href="#">Builders <span class="n warn">1 asking</span></a>
+      <a href="#">Talk</a>
+      <a href="#">Diffs</a>
+      <a href="#">Usage</a>
+    </nav>
+    <div class="split">
+      <div class="lbl">On screen</div>
+      <div class="chip">Battery Monitor <span class="x" aria-label="Remove">×</span></div>
+      <div class="chip focus">foreman-mcp <span class="x" aria-label="Remove">×</span></div>
+      <div class="chip">Sail <span class="x" aria-label="Remove">×</span></div>
+      <div class="chip">foreman-sample <span class="x" aria-label="Remove">×</span></div>
+    </div>
+  </aside>
+  <main class="main g4">
+    <section class="cell" aria-label="Battery Monitor">
+      <div class="ch"><span class="t">Battery Monitor</span><span class="s">3 tasks · $0.31</span></div>
+      <div class="plan"><i class="d"></i><i class="d"></i><i class="w"></i><i></i><i></i></div>
+      <div class="b building"><span class="m">●</span><span class="tt">Game detector for fullscreen apps</span><span class="r">4.2 min</span></div>
+      <div class="b building"><span class="m">●</span><span class="tt">Auto-off policy and resume rules</span><span class="r">2.8 min</span></div>
+      <div class="b review"><span class="m">◆</span><span class="tt">Menu bar toggle and status text</span><span class="r">to review</span></div>
+    </section>
+    <section class="cell focus" aria-label="foreman-mcp">
+      <div class="ch"><span class="t">foreman-mcp</span><span class="s">2 tasks · $0.08</span></div>
+      <div class="plan"><i class="d"></i><i class="w"></i><i></i></div>
+      <div class="b asking"><span class="m">?</span><span class="tt">Project picker in the sidebar</span><span class="r"><span class="w">asking</span></span><span class="st">asks: fold bench runs by default?</span></div>
+      <div class="b building"><span class="m">●</span><span class="tt">Grid layout for several projects</span><span class="r">1.9 min</span></div>
+    </section>
+    <section class="cell" aria-label="Sail"><div class="ch"><span class="t">Sail</span><span class="s">idle</span></div><div class="idle">No builders running. Last plan finished yesterday.</div></section>
+    <section class="cell" aria-label="foreman-sample"><div class="ch"><span class="t">foreman-sample</span><span class="s">idle</span></div><div class="idle">No plan yet.</div></section>
+  </main>
+</div>
+</body>
+</html>
