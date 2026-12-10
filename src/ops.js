@@ -26,14 +26,49 @@ export function clearWaiting(task, label = "answered: continuing") {
   if (m && String(m.progress || "").startsWith(WAITING_LABEL)) C.setMeta(task, { progress: label, progressAt: C.now() });
 }
 
-export async function answer({ task, questionId, text, by }) {
+// A planner session that acts on a task takes over its events: a task started
+// by a session that has since ended would otherwise never be heard from again.
+// Only Opus adopts; the plugin and the dashboard act as USER.
+function adopt(task, by) {
+  if (by !== "OPUS") return;
+  const s = C.plannerSession();
+  if (!s) return;
+  const m = C.meta(task);
+  if (m && m.plannerSession !== s) C.setMeta(task, { plannerSession: s });
+}
+
+// Drop inbox events of `kind` for this task that match `pred`: they are stale.
+function dropInbox(task, kind, pred = () => true) {
+  let files = [];
+  try { files = fs.readdirSync(C.INBOX).filter((f) => f.endsWith(".json")); } catch { return; }
+  for (const f of files) {
+    const e = C.readJSON(path.join(C.INBOX, f));
+    if (e && e.task === task && e.kind === kind && pred(e)) fs.rmSync(path.join(C.INBOX, f), { force: true });
+  }
+}
+
+// notify: false skips the user_action event; the plugin tells Opus itself.
+export async function answer({ task, questionId, text, by, notify = true }) {
   need(task);
+  const qid = String(questionId ?? "");
+  if (!/^[\w-]+$/.test(qid) || !fs.existsSync(path.join(C.taskDir(task), "questions", `${qid}.json`))) {
+    throw new Error(`No question ${qid} on ${task}`);
+  }
+  adopt(task, by);
   const dir = path.join(C.taskDir(task), "answers");
   fs.mkdirSync(dir, { recursive: true });
-  C.writeJSON(path.join(dir, `${questionId}.json`), { text, t: C.now(), by });
+  // Write a temp file, then link it into place: the link fails when an answer
+  // is already there, and the builder never reads a half-written file.
+  const file = path.join(dir, `${qid}.json`);
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ text, t: C.now(), by }, null, 2));
+  try { fs.linkSync(tmp, file); }
+  catch (e) { if (e.code === "EEXIST") throw new Error(`Question ${qid} on ${task} is already answered.`); throw e; }
+  finally { fs.rmSync(tmp, { force: true }); }
+  dropInbox(task, "question", (e) => e.qid === qid);
   clearWaiting(task);
-  C.log(by, task, "answer", text, { qid: questionId });
-  userDid(task, by, `USER answered ${questionId}: ${text}`);
+  C.log(by, task, "answer", text, { qid });
+  if (notify !== false) userDid(task, by, `USER answered ${qid}: ${text}`);
   return "Answer sent.";
 }
 
@@ -41,30 +76,53 @@ export async function reply({ task, text, by }) {
   let m = need(task);
   if (m.state === "merged") throw new Error(`${task} is merged. Use reopen(task_id, message) to continue it on a fresh branch.`);
   if (["queued", "discarded"].includes(m.state)) throw new Error(`${task} is ${m.state}.`);
+  adopt(task, by);
+  // A task that failed to start, or a build that never got its worktree, has
+  // no checkout of its own: queue it again so foreman builds the worktree
+  // first. Restarting it here would run a builder in the user's checkout.
+  if (m.state === "failed" || (m.mode === "build" && !m.branch && !["running", "reviewing", "starting"].includes(m.state))) {
+    C.log(by, task, "reply", text);
+    userDid(task, by, `USER replied: ${text}`);
+    C.addNote(task, text, "note");
+    C.setMeta(task, { state: "queued", waiting: null, stopReason: null });
+    C.scheduleQueue();
+    return `Requeued ${task}; foreman will build its worktree and start it (your message goes with it).`;
+  }
   if (m.state === "running") {
     const hasDone = fs.existsSync(path.join(C.taskDir(task), "done.json"));
     for (let i = 0; hasDone && m.state === "running" && i < 20; i++) { await C.sleep(1000); C.sweepExits(); m = need(task); }
   }
+  C.log(by, task, "reply", text);
+  userDid(task, by, `USER replied: ${text}`);
+  // True once the text sits in the notes queue, so it is not sent twice.
+  let textQueued = false;
+  if (m.state === "running") {
+    C.addNote(task, text, "reply");
+    // The run may have settled between our read and addNote, and then
+    // settleExit never saw the note. Say "queued" only while it still runs.
+    m = need(task);
+    if (m.state === "running") {
+      return `${task} is still running, so the follow-up is queued and goes to it as soon as this run ends. For something it must know now, use note().`;
+    }
+    textQueued = true;
+  }
   // A reply during a visual review means the architect takes over: the
   // critic stops and the builder gets this message instead.
   if (m.state === "reviewing") { await RV.cancelReview(task, `${by} replied`); m = need(task); }
-  C.log(by, task, "reply", text);
-  userDid(task, by, `USER replied: ${text}`);
-  if (m.state === "running") {
-    C.addNote(task, text, "reply");
-    return `${task} is still running, so the follow-up is queued and goes to it as soon as this run ends. For something it must know now, use note().`;
-  }
   fs.rmSync(path.join(C.taskDir(task), "done.json"), { force: true });
   if (m.files?.length) { const c = C.claim(task, m.files); if (c.length) throw new Error(`File conflict: ${c.join(", ")}`); }
-  C.setMeta(task, { stopReason: null, stallReported: null });
+  // A new run starts with clean per-run flags.
+  C.setMeta(task, { stopReason: null, stallReported: null, budgetReported: null, autoRetries: 0, defaults: [] });
   const queued = C.takeNotes(task);
-  C.runBuilder(task, `FOREMAN TASK ${task} — follow-up from the architect:\n${text}${queued ? `\n\n${queued}` : ""}\n\nCall \`done\` again when finished.`);
+  const body = textQueued ? (queued || `ARCHITECT FOLLOW-UP: ${text}`) : `${text}${queued ? `\n\n${queued}` : ""}`;
+  C.runBuilder(task, `FOREMAN TASK ${task} — follow-up from the architect:\n${body}\n\nCall \`done\` again when finished.`);
   return `Sent to ${task}; it is running again. Call wait_any.`;
 }
 
 export async function note({ task, text, by }) {
   const m = need(task);
   if (m.state !== "running") throw new Error(`${task} is ${m.state}, not running. Use reply().`);
+  adopt(task, by);
   C.log(by, task, "note", text);
   userDid(task, by, `USER sent a note: ${text}`);
   const msg = `ARCHITECT NOTE for task ${task} (read it, adjust your work, then carry on): ${text}`;
@@ -100,24 +158,56 @@ function strayNote(m) {
   return stray.length ? `These task files are changed or untracked in the project checkout instead (the builder probably wrote them by absolute path): ${stray.join(", ")}. ` : "";
 }
 
+// True when the index of the checkout at `cwd` differs from HEAD.
+function hasStaged(cwd) {
+  try { C.git(cwd, "diff", "--cached", "--quiet"); return false; } catch (e) { return e.status === 1; }
+}
+// True while a merge is half done (a real merge, not a squash).
+function hasMergeHead(cwd) {
+  try { C.git(cwd, "rev-parse", "-q", "--verify", "MERGE_HEAD"); return true; } catch { return false; }
+}
+// Changed or untracked files left in the task's worktree. Foreman's own files
+// (opencode.json, .foreman/ screenshots, the node_modules link) do not count.
+// An empty list when the worktree is gone: only the branch is merged then.
+function dirtyWorktree(m) {
+  if (!m.cwd || m.cwd === m.project || !fs.existsSync(m.cwd)) return [];
+  let out = "";
+  try { out = C.git(m.cwd, "status", "--porcelain"); } catch { return []; }
+  const own = (f) => f === C.BUILDER_CONFIG || f.startsWith(".foreman/") || (m.linkedNodeModules && /^node_modules\/?$/.test(f));
+  return out.split("\n").map((l) => l.slice(3).trim().replace(/^"|"$/g, "")).filter((f) => f && !own(f));
+}
+
 async function mergeOne(task_id, squash, by) {
   let m = need(task_id);
   if (m.mode !== "build") throw new Error(`${task_id}: scout tasks have nothing to merge`);
   if (m.state === "merged") return `${task_id} already merged`;
+  adopt(task_id, by);
   // done() arrives a few seconds before the OpenCode process exits.
   const hasDone = fs.existsSync(path.join(C.taskDir(task_id), "done.json"));
   for (let i = 0; m.state === "running" && hasDone && i < 60; i++) { await C.sleep(1000); C.sweepExits(); m = need(task_id); }
   if (m.state === "reviewing") throw new Error(`${task_id} is in visual review (round ${m.review?.round || 1}/${RV.MAX_ROUNDS}); wait for its DONE, or reply() to take over`);
   if (["running", "queued", "starting"].includes(m.state)) throw new Error(`${task_id} is ${m.state}`);
+  if (m.state === "discarded") throw new Error(`${task_id} is discarded: nothing to merge`);
+  if (m.state === "failed" || !m.branch) throw new Error(`${task_id} never started: nothing to merge. reply() queues it again.`);
+  if (!["done", "stopped"].includes(m.state)) throw new Error(`${task_id} is ${m.state}: only done or stopped tasks merge`);
   // The merge goes into the branch checked out at the task's project path
   // (a linked worktree is its own project), never a guess.
   const problem = C.mergeTargetProblem(m);
   if (problem) throw new Error(`${task_id}: not merged: ${problem}`);
-  C.commitWorktree(task_id);
+  // Staged changes are the user's: a failed merge must never touch them, and
+  // a squash merge would mix them into the task's commit.
+  if (hasStaged(m.project)) throw new Error(`${task_id}: not merged: the project checkout has staged changes; commit or unstage them first`);
+  let commitError = "";
+  try { C.commitWorktree(task_id); } catch (e) { commitError = String(e.stderr || e.message).trim().slice(0, 600); }
+  // Work that did not reach the branch would be lost with the worktree.
+  if (dirtyWorktree(m).length) {
+    throw new Error(`${task_id}: not merged: its worktree still has uncommitted changes (commit failed: ${commitError || "unknown reason"}). The worktree is kept.`);
+  }
   // A branch with nothing the target lacks merges as a silent "Already up to
   // date": no commit, and the cleanup below would then delete the worktree as
   // if the work had landed. Refuse it and keep everything instead.
   if (aheadOfTarget(m) === 0) {
+    if (commitError) throw new Error(`${task_id}: not merged: foreman could not commit its worktree (${commitError}). The worktree and branch are kept.`);
     throw new Error(`${task_id}: not merged: its branch has no commits that the checked-out branch lacks, so there is nothing to merge. ${strayNote(m)}The worktree and branch are kept. Reply to the builder to write its files inside its worktree (${m.cwd}) with repo-relative paths, or discard the task if it needed no change.`);
   }
   try {
@@ -127,8 +217,26 @@ async function mergeOne(task_id, squash, by) {
     } else C.git(m.project, "merge", "--no-ff", "-q", "-m", `Merge foreman ${task_id}: ${m.title}`, m.branch);
   }
   catch (e) {
-    try { C.git(m.project, "merge", "--abort"); } catch { try { C.git(m.project, "reset", "-q", "--merge"); } catch {} }
-    throw new Error(`${task_id}: merge conflict, merge aborted. Reply to the builder to rebase on the current branch, or merge by hand.\n${String(e.stderr || e.message).slice(0, 1200)}`);
+    const err = String(e.stderr || e.message).trim();
+    let unmerged = "";
+    try { unmerged = C.git(m.project, "diff", "--name-only", "--diff-filter=U"); } catch {}
+    const conflict = Boolean(unmerged) || /CONFLICT/.test(err);
+    // Undo only what this merge started. A real merge leaves MERGE_HEAD. A
+    // squash leaves none, but the index was clean before (checked above), so
+    // staged changes now are the squash's own. Otherwise touch nothing.
+    let undo = "nothing was changed";
+    if (hasMergeHead(m.project)) {
+      try { C.git(m.project, "merge", "--abort"); undo = "merge aborted"; }
+      catch (e2) { undo = `merge --abort failed: ${String(e2.stderr || e2.message).trim().slice(0, 300)}`; }
+    } else if (squash && hasStaged(m.project)) {
+      try { C.git(m.project, "reset", "-q", "--merge"); undo = "squash undone"; }
+      catch (e2) { undo = `undoing the squash failed: ${String(e2.stderr || e2.message).trim().slice(0, 300)}`; }
+    }
+    if (conflict) {
+      const files = unmerged ? ` in ${unmerged.split("\n").join(", ")}` : "";
+      throw new Error(`${task_id}: merge conflict${files}, ${undo}. Reply to the builder to rebase on the current branch, or merge by hand.\n${err.slice(0, 1200)}`);
+    }
+    throw new Error(`${task_id}: not merged: git failed (${undo}).\n${err.slice(0, 1200)}`);
   }
   // The merge commit is the task's diff from now on: the branch and worktree
   // are removed below. A squash merge is still one commit, so ^1.. works for both.
@@ -138,7 +246,8 @@ async function mergeOne(task_id, squash, by) {
   C.setMeta(task_id, { state: "merged", ...(mergeCommit ? { mergeCommit } : {}) });
   C.log(by, task_id, "merged", m.title);
   const planNote = C.advancePlan(m.project, m.plan_step, "merged");
-  return `${task_id} merged (${m.title})${planNote ? ` — ${planNote}` : ""}`;
+  const partial = m.state === "stopped" ? `\nnote: ${task_id} was stopped without done; merged its partial work` : "";
+  return `${task_id} merged (${m.title})${planNote ? ` — ${planNote}` : ""}${partial}`;
 }
 
 export async function merge({ taskIds, squash = false, testCmd, by }) {
@@ -161,6 +270,7 @@ export async function merge({ taskIds, squash = false, testCmd, by }) {
 
 export async function discard({ task, by }) {
   const m = need(task);
+  adopt(task, by);
   if (m.state === "reviewing") await RV.cancelReview(task, "discarded", "stopped");
   if (m.state === "running") await C.stopTask(task, "discarded");
   else C.killTaskOrphans(m);
@@ -174,6 +284,7 @@ export async function discard({ task, by }) {
 
 export async function stop({ task, by }) {
   const m = need(task);
+  adopt(task, by);
   if (m.state === "reviewing") {
     await RV.cancelReview(task, `${by} stopped it`, "stopped");
     userDid(task, by, `USER stopped ${task}`);

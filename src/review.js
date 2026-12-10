@@ -92,7 +92,8 @@ const reviewOf = (m) => ({
   activeCritic: null, critics: [], history: [], lastVerdict: null, lastIssues: "", shots: [],
   ...(m.review || {}),
 });
-const setReview = (id, review, extra = {}) => C.setMeta(id, { review, ...extra });
+// updatedAt lets recoverReviews tell a stuck review from one mid-step.
+const setReview = (id, review, extra = {}) => { review.updatedAt = C.now(); return C.setMeta(id, { review, ...extra }); };
 const logReview = (id, text, extra = {}) => C.log("FOREMAN", id, "review", text, extra);
 
 // The screenshot for each review state: an artifact whose file name matches the
@@ -363,6 +364,22 @@ function surface(id, headline, extraNote = "") {
 // The architect took over (reply, stop or discard while the review runs):
 // stop the critic and leave the task in `state`. Later dones skip the review.
 export async function cancelReview(id, why, state = "done") {
+  // Under the review lock, so a critic that settles at the same moment cannot
+  // start a new round or surface after the architect took over. The lock is
+  // held briefly by other processes; wait up to 5 s for it.
+  let res = withLock(id, () => cancelLocked(id, why, state));
+  for (let i = 0; res.busy && i < 50; i++) { await C.sleep(100); res = withLock(id, () => cancelLocked(id, why, state)); }
+  if (res.busy) throw new Error(`${id}: its visual review is busy right now; try again in a moment`);
+  const cid = res.value;
+  if (cid === false) return false;
+  // Stop the critic outside the lock: its settle step takes the lock itself.
+  if (cid && C.meta(cid)?.state === "running") await C.stopTask(cid, `review cancelled: ${why}`, 1000);
+  return true;
+}
+
+// The locked half of cancelReview: false when there is no review to cancel,
+// else the critic that was active (or null).
+function cancelLocked(id, why, state) {
   const m = C.meta(id);
   if (!m || m.state !== "reviewing") return false;
   const review = reviewOf(m);
@@ -372,15 +389,37 @@ export async function cancelReview(id, why, state = "done") {
   review.cancelled = why;
   setReview(id, review, { state });
   logReview(id, `review cancelled: ${why}`);
-  if (cid && C.meta(cid)?.state === "running") await C.stopTask(cid, `review cancelled: ${why}`, 1000);
-  return true;
+  return cid || null;
+}
+
+// How long a review may sit with no live critic before a sweep restarts it.
+export const STUCK_REVIEW_MS = 30_000;
+// When the review last changed: its updatedAt, else its last history entry,
+// else the meta file's time.
+function reviewTouched(m) {
+  const at = Date.parse(m.review?.updatedAt || "") || Date.parse(m.review?.history?.at(-1)?.at || "");
+  if (at) return at;
+  try { return fs.statSync(path.join(C.taskDir(m.id), "meta.json")).mtimeMs; } catch { return Date.now(); }
+}
+// A "reviewing" task with no critic that can still settle it: none active,
+// or the active one already ended and was settled (a crash in between).
+function noLiveCritic(m) {
+  const cid = m.review?.activeCritic;
+  if (!cid) return true;
+  const c = C.meta(cid);
+  return Boolean(c && c.exitReported && c.state !== "running");
 }
 
 // Repair a review a crashed process left halfway: a task "reviewing" whose
-// critic never started, or whose critic files are gone. Called by sweepExits.
+// critic never started, whose critic files are gone, or that has no live
+// critic at all. Called by sweepExits.
 export function recoverReviews() {
   for (const m of C.allTasks()) {
-    if (m.state !== "reviewing" || !m.review?.activeCritic) continue;
+    if (m.state !== "reviewing") continue;
+    if (noLiveCritic(m)) {
+      if (Date.now() - reviewTouched(m) > STUCK_REVIEW_MS) withLock(m.id, () => restartStuck(m.id));
+      continue;
+    }
     const cid = m.review.activeCritic;
     const c = C.meta(cid);
     if (c && !(c.state === "starting" && Date.now() - Date.parse(c.created) > 60_000)) continue;
@@ -391,6 +430,30 @@ export function recoverReviews() {
       if (!cc) return criticFailed(b.id, { id: cid }, "its files are missing");
       if (cc.state === "starting") { logReview(b.id, `critic ${cid} never started; starting it now`); launchCritic(cid); }
     });
+  }
+}
+
+// Called under the lock: re-check, then pick the review up where it stopped.
+// A review stuck on "fixing" sends the builder its issues again; anything
+// else restarts the critic for the current round and attempt.
+function restartStuck(id) {
+  const b = C.meta(id);
+  if (!b || b.state !== "reviewing" || !noLiveCritic(b) || Date.now() - reviewTouched(b) <= STUCK_REVIEW_MS) return;
+  const review = reviewOf(b);
+  review.activeCritic = null;
+  try {
+    if (review.status === "fixing") {
+      logReview(id, "review stuck with no critic while fixing; sending the issues to the builder again");
+      setReview(id, review);
+      return sendBack(id, `Visual review round ${review.round}/${MAX_ROUNDS} — the reviewer found:\n${review.lastIssues || "(no details given)"}\nFix them, retake the screenshots, and call done again.`);
+    }
+    review.round = Math.max(1, Number(review.round) || 0);
+    review.attempt = Math.max(1, Number(review.attempt) || 0);
+    logReview(id, `review stuck with no live critic (round ${review.round}/${MAX_ROUNDS}); restarting the critic`);
+    startCritic(id, review);
+  } catch (e) {
+    logReview(id, `could not restart the stuck review: ${String(e.message).slice(0, 300)}`);
+    surface(id, "VISUAL REVIEW (interrupted: foreman could not restart the critic)", String(e.message).slice(0, 600));
   }
 }
 

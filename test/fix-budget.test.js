@@ -52,13 +52,21 @@ function writeEvents(id, lines) {
   fs.writeFileSync(path.join(C.taskDir(id), "events.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
 }
 
+// A builder question on task id, as ask_architect writes it (answer() needs one).
+function ask(id, qid) {
+  fs.mkdirSync(path.join(C.taskDir(id), "questions"), { recursive: true });
+  C.writeJSON(path.join(C.taskDir(id), "questions", `${qid}.json`), { question: "?", options: [], my_default: "a", t: C.now() });
+}
+
 test("answer() replaces the 'waiting for architect' label", async () => {
   const id = task();
   C.setMeta(id, { progress: `${ops.WAITING_LABEL}which colour?` });
+  ask(id, "q1");
   await ops.answer({ task: id, questionId: "q1", text: "green", by: "OPUS" });
   assert.equal(C.meta(id).progress, "answered: continuing");
 
   C.setMeta(id, { progress: "writing tests" });
+  ask(id, "q2");
   await ops.answer({ task: id, questionId: "q2", text: "ok", by: "OPUS" });
   assert.equal(C.meta(id).progress, "writing tests", "other progress text is left alone");
 });

@@ -142,7 +142,9 @@ test("ask_user refuses unknown, answered and other-project questions", async () 
   assert.equal(q("tother", "qb").forUser, undefined);
 });
 
-test("answer as the user: logged, Opus told, and the builder gets it like any answer", async () => {
+test("answer as the user: logged, no second wake for Opus, and the builder gets it like any answer", async () => {
+  // A pending inbox question for q1: answering it makes the event stale.
+  C.inbox("tu", "question", { qid: "q1", question: "Which name for the app?" });
   const r = snap("answer", "tu", "q1", "Ballast");
   assert.equal(r.code, 0);
   assert.equal(r.out.ok, true, JSON.stringify(r.out));
@@ -150,7 +152,9 @@ test("answer as the user: logged, Opus told, and the builder gets it like any an
   assert.equal(ans.text, "Ballast");
   assert.equal(ans.by, "USER");
   assert.ok(logLines().some((l) => l.from === "USER" && l.to === "tu" && l.kind === "answer" && l.text === "Ballast" && l.qid === "q1"));
-  assert.ok(inboxEvents().some((e) => e.task === "tu" && e.kind === "user_action" && /USER answered q1: Ballast/.test(e.text)));
+  // The plugin sends Opus its own [foreman] line, so no user_action event.
+  assert.ok(!inboxEvents().some((e) => e.task === "tu" && e.kind === "user_action" && /USER answered q1/.test(e.text)));
+  assert.ok(!inboxEvents().some((e) => e.task === "tu" && e.kind === "question" && e.qid === "q1"), "the stale question event is gone");
 
   const got = await call(builder, "wait_answer", { task_id: "tu", question_id: "q1" });
   assert.match(got.text, /^ARCHITECT ANSWER: Ballast/);
@@ -184,4 +188,73 @@ test("stop prints ok:false for an unknown task, exit code 0", () => {
   const r = snap("stop", "nosuch");
   assert.equal(r.code, 0);
   assert.equal(r.out.ok, false);
+});
+
+test("stop goes through ops.stop: ok:false for a task that is not running", () => {
+  const r = snap("stop", "tdone");
+  assert.equal(r.code, 0);
+  assert.equal(r.out.ok, false);
+  assert.equal(r.out.error, "tdone is done, not running");
+});
+
+test("stop of a visual review goes through ops.stop and cancels the review", () => {
+  task("trev", { project: a, state: "reviewing", cwd: a, mode: "build", visual_review: true,
+    review: { status: "critic", round: 1, attempt: 1, activeCritic: null, critics: [], history: [], shots: [] } });
+  const r = snap("stop", "trev");
+  assert.equal(r.out.ok, true, JSON.stringify(r.out));
+  assert.match(r.out.msg, /Stopped the visual review of trev/);
+  const m = C.meta("trev");
+  assert.equal(m.state, "stopped");
+  assert.equal(m.review.status, "cancelled");
+});
+
+test("board and detail survive a corrupt question file, a missing created and a missing spec", () => {
+  task("tbad", { project: a, state: "done", cwd: a }, { qa: { question: "fine?", t: "2026-12-09T10:00:00.000Z" }, qnot: { question: "no time" } });
+  fs.writeFileSync(path.join(home, "tasks", "tbad", "questions", "qbroken.json"), "{ not json");
+  // A question with no t at all.
+  fs.writeFileSync(path.join(home, "tasks", "tbad", "questions", "qnot.json"), JSON.stringify({ question: "no time" }));
+  task("tnocreated", { project: a, state: "done", cwd: a, created: undefined });
+  const board = spawnSync(process.execPath, [path.join(SRC, "snapshot.js"), "board", a], { env, encoding: "utf8" });
+  assert.equal(board.status, 0, board.stderr);
+  const out = JSON.parse(board.stdout);
+  assert.ok(out.tasks.some((t) => t.id === "tbad" && t.questions === 2), "the broken question is skipped");
+  assert.ok(out.tasks.some((t) => t.id === "tnocreated"));
+
+  const detail = spawnSync(process.execPath, [path.join(SRC, "snapshot.js"), "detail", "tbad"], { env, encoding: "utf8" });
+  assert.equal(detail.status, 0, detail.stderr);
+  const d = JSON.parse(detail.stdout);
+  assert.equal(d.spec, "", "no spec.md is an empty spec, not a crash");
+  assert.equal(d.questions.length, 2);
+});
+
+test("diff: a merged task shows its merge commit; a task with no branch says why", () => {
+  // A merge commit on a fresh repo: the branch adds b.txt, then merges with --no-ff.
+  const r = repo("merged");
+  execFileSync("git", ["checkout", "-q", "-b", "foreman/tm"], { cwd: r });
+  fs.writeFileSync(path.join(r, "b.txt"), "from the task\n");
+  execFileSync("git", ["add", "-A"], { cwd: r });
+  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "task"], { cwd: r });
+  execFileSync("git", ["checkout", "-q", "main"], { cwd: r });
+  const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: r, encoding: "utf8" }).trim();
+  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "merge", "--no-ff", "-q", "-m", "merge", "foreman/tm"], { cwd: r });
+  const mergeCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: r, encoding: "utf8" }).trim();
+  execFileSync("git", ["branch", "-D", "foreman/tm"], { cwd: r });
+  // Later work on main must not show up in the merged task's diff.
+  fs.writeFileSync(path.join(r, "c.txt"), "later work\n");
+  execFileSync("git", ["add", "-A"], { cwd: r });
+  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "later"], { cwd: r });
+  task("tmerged", { project: r, state: "merged", cwd: path.join(r, ".foreman", "wt", "tmerged"), branch: "foreman/tm", base, mergeCommit });
+  fs.writeFileSync(path.join(home, "tasks", "tmerged", "spec.md"), "spec\n");
+
+  const d = snap("diff", "tmerged").out;
+  assert.match(d.diff, /b\.txt/);
+  assert.doesNotMatch(d.diff, /c\.txt/);
+  assert.match(snap("detail", "tmerged").out.diffstat, /b\.txt/);
+
+  task("tnobranch", { project: a, state: "failed", cwd: a, branch: null });
+  const nb = snap("diff", "tnobranch").out;
+  assert.equal(nb.diff, "");
+  assert.match(nb.note, /not started yet/);
+  task("tscout", { project: a, state: "done", cwd: a, mode: "scout", branch: null });
+  assert.match(snap("diff", "tscout").out.note, /scout tasks have no diff/);
 });

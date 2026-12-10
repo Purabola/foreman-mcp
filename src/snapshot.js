@@ -38,9 +38,21 @@ function questions(id) {
   if (!fs.existsSync(qd)) return [];
   return fs.readdirSync(qd).filter((f) => f.endsWith(".json")).map((f) => {
     const q = C.readJSON(path.join(qd, f)); const a = C.readJSON(path.join(ad, f));
+    // A corrupt or half-written question file is skipped, not a crash.
+    if (!q || typeof q !== "object") return null;
     return { id: f.replace(".json", ""), ...q, answer: a?.text ?? null, answeredAt: a?.t ?? null };
-  }).sort((a, b) => a.t.localeCompare(b.t));
+  }).filter(Boolean).sort((a, b) => String(a.t || "").localeCompare(String(b.t || "")));
 }
+// The range of the task's diff: the merge commit once merged (its branch is
+// gone), else base..branch. Null for a task with no branch.
+function diffRange(m) {
+  if (m.state === "merged" && m.mergeCommit) return `${m.mergeCommit}^1..${m.mergeCommit}`;
+  if (m.branch && m.base) return `${m.base}..${m.branch}`;
+  return null;
+}
+const noDiffNote = (m) => (m.mode === "build" ? "not started yet: no diff" : "scout tasks have no diff");
+// Commit what the builder left, unless the task is merged (nothing to commit).
+function commitFirst(m) { if (m.state !== "merged") { try { C.commitWorktree(m.id); } catch {} } }
 const addTok = (a, b) => { for (const k of Object.keys(b)) a[k] = (a[k] || 0) + b[k]; return a; };
 const zero = () => ({ input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0 });
 
@@ -63,7 +75,7 @@ if (cmd === "board") {
       openQuestion: qs.find((q) => !q.answer)?.question || null, questions: qs.length, session: m.session,
       stalled: m.state === "running" && !!m.stallReported && (!ev.lastAt || Date.parse(ev.lastAt) <= Date.parse(m.stallReported)), worktree: m.branch ? m.cwd : null });
   }
-  tasks.sort((a, b) => b.created.localeCompare(a.created));
+  tasks.sort((a, b) => String(b.created || "").localeCompare(String(a.created || "")));
   const ids = new Set(tasks.map((t) => t.id));
   let talk = [];
   if (fs.existsSync(C.LOG)) {
@@ -75,21 +87,29 @@ if (cmd === "board") {
 } else if (cmd === "detail") {
   const m = C.meta(arg); if (!m) { print({ error: "unknown task" }); process.exit(0); }
   const ev = C.events(arg); let diffstat = "";
-  if (m.branch && m.base) { try { C.commitWorktree(arg); diffstat = C.git(m.project, "diff", "--stat", `${m.base}..${m.branch}`); } catch {} }
-  print({ meta: m, spec: fs.readFileSync(path.join(C.taskDir(arg), "spec.md"), "utf8"), steps: ev.steps.slice(-200),
+  const range = diffRange(m);
+  if (range) { commitFirst(m); try { diffstat = C.git(m.project, "diff", "--stat", range); } catch {} }
+  else diffstat = noDiffNote(m);
+  let spec = "";
+  try { spec = fs.readFileSync(path.join(C.taskDir(arg), "spec.md"), "utf8"); } catch {}
+  print({ meta: m, spec, steps: ev.steps.slice(-200),
     usage: { ...ev.tokens, cost: ev.cost }, questions: questions(arg), done: C.readJSON(path.join(C.taskDir(arg), "done.json")), diffstat });
 } else if (cmd === "diff") {
-  const m = C.meta(arg); let diff = "";
-  if (m?.branch && m.base) {
-    try { C.commitWorktree(arg); diff = C.git(m.project, "diff", `${m.base}..${m.branch}`); }
-    catch { try { diff = C.git(m.project, "diff", `${m.base}...HEAD`); } catch {} }
+  const m = C.meta(arg);
+  const range = m ? diffRange(m) : null;
+  if (!m) print({ diff: "", cut: false, error: "unknown task" });
+  else if (!range) print({ diff: "", cut: false, note: noDiffNote(m) });
+  else {
+    let diff = "";
+    commitFirst(m);
+    try { diff = C.git(m.project, "diff", range); } catch {}
+    print({ diff: diff.slice(0, 90000), cut: diff.length > 90000 });
   }
-  print({ diff: diff.slice(0, 90000), cut: diff.length > 90000 });
 } else if (cmd === "stop") {
   if (hasArgs(1, "stop <taskId>")) await action(async () => {
-    ops.need(arg);
-    const msg = await C.stopTask(arg, "stopped from dashboard");
-    C.sweepExits();
+    const msg = await ops.stop({ task: arg, by: "USER" });
+    // ops.stop says "<id> is <state>, not running" when there was nothing to stop.
+    if (msg.startsWith(`${arg} is `) && msg.endsWith(", not running")) throw new Error(msg);
     return { msg };
   });
 } else if (cmd === "own") {
@@ -106,12 +126,9 @@ if (cmd === "board") {
 } else if (cmd === "answer") {
   if (hasArgs(3, "answer <taskId> <qid> <text>")) await action(async () => {
     const [qid, ...words] = rest;
-    if (!/^[\w-]+$/.test(qid)) throw new Error(`bad question id ${qid}`);
-    ops.need(arg);
-    const q = path.join(C.taskDir(arg), "questions", `${qid}.json`);
-    if (!fs.existsSync(q)) throw new Error(`no question ${qid} on task ${arg}`);
-    if (fs.existsSync(path.join(C.taskDir(arg), "answers", `${qid}.json`))) throw new Error(`question ${qid} is already answered`);
-    return { msg: await ops.answer({ task: arg, questionId: qid, text: words.join(" "), by: "USER" }) };
+    // ops.answer checks the question and refuses a second answer. notify:
+    // false, because the plugin tells Opus with its own [foreman] message.
+    return { msg: await ops.answer({ task: arg, questionId: qid, text: words.join(" "), by: "USER", notify: false }) };
   });
 } else if (cmd === "note") {
   if (hasArgs(2, "note <taskId> <text>")) await action(async () => ({ msg: await ops.note({ task: arg, text: rest.join(" "), by: "USER" }) }));
