@@ -122,15 +122,16 @@ test("a squash conflict is undone and reported as a conflict", async () => {
 test("merge refuses when the worktree could not be committed, and keeps the worktree", async () => {
   const proj = repo();
   const id = builtTask(proj, { write: { "b.txt": "uncommitted\n" }, commitWork: false });
-  // A pre-commit hook that fails makes foreman's commit of the worktree fail.
-  const hook = path.join(proj, ".git", "hooks", "pre-commit");
-  fs.writeFileSync(hook, "#!/bin/sh\necho 'hook says no' >&2\nexit 1\n");
-  fs.chmodSync(hook, 0o755);
+  // commitWorktree skips hooks (--no-verify), so a stale index.lock in the
+  // worktree's git dir is what makes foreman's commit of the worktree fail.
+  const wt = C.meta(id).cwd;
+  const lock = path.resolve(wt, git(wt, "rev-parse", "--git-path", "index.lock"));
+  fs.writeFileSync(lock, "");
   try {
     const out = await ops.merge({ taskIds: [id], by: "OPUS" });
-    assert.match(out, new RegExp(`STOPPED: ${id}: not merged: its worktree still has uncommitted changes \\(commit failed: .*\\)\\. The worktree is kept\\.`));
+    assert.match(out, new RegExp(`STOPPED: ${id}: not merged: its worktree still has uncommitted changes \\(commit failed: [\\s\\S]*\\)\\. The worktree is kept\\.`));
     assert.doesNotMatch(out, /no commits that the checked-out branch lacks/);
-  } finally { fs.rmSync(hook); }
+  } finally { fs.rmSync(lock, { force: true }); }
   const m = C.meta(id);
   assert.equal(m.state, "done");
   assert.ok(fs.existsSync(path.join(m.cwd, "b.txt")), "the worktree and its work are kept");

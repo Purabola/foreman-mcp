@@ -152,8 +152,13 @@ test("plan_step refuses a plan file with no steps list instead of crashing", asy
 
 test("wait_any does not wait on tasks blocked by a dead dependency", async () => {
   const c = repo("c");
-  task("tblk", { project: c, state: "queued", depBlocked: true, depends_on: ["tgone"], waiting: "dependency tgone was discarded" });
+  task("tblk", { project: c, state: "queued", depends_on: ["tgone"], waiting: "waiting" });
   const callC = await face(c);
+  // The queue marks the task depBlocked and tells the planner once.
+  const told = await callC("wait_any", { timeout_s: 20 });
+  assert.match(told.text, /STOPPED tblk \(task tblk\): Cannot start: dependency tgone is discarded\./);
+  assert.equal(C.meta("tblk").depBlocked, true);
+  // After that, wait_any does not wait on it.
   const t0 = Date.now();
   const r = await callC("wait_any", { timeout_s: 20 });
   assert.ok(Date.now() - t0 < 10_000, "returns at once");
