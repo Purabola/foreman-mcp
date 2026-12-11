@@ -132,6 +132,7 @@ function planner() {
     plan_step: z.string().optional().describe("Id of the plan step this task belongs to"),
     effort: z.enum(C.BUILDER_EFFORTS).optional().describe(`Builder reasoning effort (default ${C.BUILDER_VARIANT || "the provider's own"}): low for wiring, glue and small fixes; high for everything else.${C.EFFORT_CAP !== "max" ? ` max runs as ${C.EFFORT_CAP} (FOREMAN_EFFORT_CAP): on hard tasks it took about 1.7x as long for a small quality gain. When precision matters, say how in the spec (integer milliseconds, exact boundary rules, strict input checks).` : " max only for hard algorithmic work."}`),
     max_minutes: z.number().positive().optional().describe(`Time budget in minutes. Scout tasks default to ${C.SCOUT_MAX_MINUTES} and are stopped at the limit, their last text kept as partial findings. Build tasks have no default and are never killed; past the budget you get one STALLED-style event.`),
+    command_max_s: z.number().int().min(C.COMMAND_MAX_S_MIN).max(C.COMMAND_MAX_S_MAX).optional().describe("Longest a single builder shell command may run before foreman kills it (default 150). Raise it for projects whose full build or test run takes longer (Swift/Xcode, big monorepos)."),
     kind: z.enum(C.TASK_KINDS).default("other").describe("Set it on every task. interface = a quick first task that writes the shared types, interfaces and signatures the others build against (effort defaults to low); ui = screens, menus, HUD, layout; render = canvas/WebGL/drawing components; logic = rules, state, maths; wiring = glue, config, plumbing, the entry point that assembles the app; other. The builder gets the kind's definition-of-done checklist. render tasks attach screenshots of their review_states for you to look at in result (no critic). A task with visual_review (default for ui) goes through the visual review loop: the builder screenshots every review_states entry, an adversarial critic (the builder model) checks them (up to 3 rounds), and you get one DONE marked VISUAL REVIEW with the screenshot paths. A wiring or ui task (or any visual_review task) may not depend on logic, render or ui build tasks unless needs_merged is true: build it in parallel against an interface task."),
     skills: z.array(z.string()).default([]).describe('Builder skills to load first, e.g. "ui-guidance", "canvas-rendering", "robustness", "verify-math". kind ui adds ui-guidance and kind render adds canvas-rendering automatically.'),
     review_states: z.array(z.string()).default([]).describe('For visual_review tasks and render tasks: the states the builder must screenshot, e.g. ["menu", "rally", "point scored", "game over", "paused"]. Default ["main screen"].'),
@@ -224,14 +225,17 @@ function planner() {
     "Hand several tasks to builders in one call. Give each task a short `key`; `after` lists keys (from this batch) or task ids that must be merged first. Foreman starts every task it can now (no limit on parallel builders; tasks whose files overlap a running builder wait) and starts the rest automatically as their dependencies are merged and files free up.",
     { tasks: z.array(z.object({ ...taskShape, key: z.string(), after: z.array(z.string()).default([]).describe("Keys from this batch or task ids that must be merged first. Same rule as depends_on: a wiring/ui/visual_review task may wait on interface or other tasks, on logic, render or ui tasks only with needs_merged: true") })).min(1),
       common_spec: z.string().optional().describe("Text shared by every task in this batch (rules, context, style). Put before each task's own spec."),
+      command_max_s: z.number().int().min(C.COMMAND_MAX_S_MIN).max(C.COMMAND_MAX_S_MAX).optional().describe("Longest a single builder shell command may run before foreman kills it (default 150). Raise it for projects whose full build or test run takes longer (Swift/Xcode, big monorepos). Default for every task in this batch that does not set its own command_max_s."),
       project: z.string().optional() },
-    wrap(async ({ tasks, common_spec, project }) => {
+    wrap(async ({ tasks, common_spec, project, command_max_s }) => {
       const proj = root(project); const keyToId = {}; const ids = [];
       const warns = warnText([
         ...(common_spec ? [placeholderWarning("common_spec", common_spec)] : []),
         ...tasks.map((t) => placeholderWarning(`task ${t.key} spec`, t.spec)),
       ]);
       if (common_spec) tasks = tasks.map((t) => ({ ...t, spec: `${common_spec.trim()}\n\n--- THIS TASK ---\n${t.spec}` }));
+      // The batch-level command_max_s is the default for tasks without their own.
+      if (command_max_s !== undefined) tasks = tasks.map((t) => ({ ...t, command_max_s: t.command_max_s ?? command_max_s }));
       // Every check runs on the whole batch before anything is created, so a
       // refused batch leaves no half-created tasks behind.
       const order = batchOrder(tasks);
