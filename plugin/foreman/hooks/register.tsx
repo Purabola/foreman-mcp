@@ -47,6 +47,8 @@ const drafts = atom({ plugin: 'foreman', key: 'drafts' } as const, {} as Record<
  * was started with and stamps it on new tasks, so every claim and watcher covers these too.
  */
 const pastIds = atom({ plugin: 'foreman', key: 'pastIds' } as const, [] as string[], { shape: 'past-ids-1' })
+/** The repo-setup text Opus must follow until a claim succeeds (core.js repoSetupHint, via snapshot.js own). */
+const repoSetup = atom({ plugin: 'foreman', key: 'repoSetup' } as const, null as { cwd: string; text: string } | null, { shape: 'repo-setup-1' })
 const MAX_PAST_IDS = 10
 
 const START_TOOLS = new Set(['mcp__foreman__plan', 'mcp__foreman__delegate', 'mcp__foreman__delegate_batch'])
@@ -82,6 +84,8 @@ let finishTimer: Timer | null = null
 let rebindTimer: Timer | null = null
 let lastClaim = 0
 let failedClaim: { cwd: string; at: number } | null = null
+/** The repo-setup failure already toasted: one toast per folder and text per failure period. */
+let repoSetupToasted = ''
 /** The 'turn foreman back on' question while a call waits for it: later calls share the answer. */
 let asking: Promise<boolean> | null = null
 /** The dialog is still up (its call stopped waiting): no second dialog meanwhile. */
@@ -91,13 +95,19 @@ let sending: string[] = []
 
 type SnapResult = { ok: boolean; error?: string; [k: string]: unknown }
 
+/** The repo-setup texts from core.js repoSetupHint: Opus follows them itself, so they must reach it whole. */
+const REPO_SETUP_MARKERS = ['not a git repository', 'has no commits yet', 'is not a project folder', 'does not exist']
+const isRepoSetupError = (s?: string) => !!s && REPO_SETUP_MARKERS.some(m => s.includes(m))
+/** Snapshot errors are cut to 300 chars, except a repo-setup text, which Opus needs in full. */
+const snapError = (s: string) => s.slice(0, isRepoSetupError(s) ? 2000 : 300)
+
 async function snap($: $, args: string[]): Promise<SnapResult> {
   try {
     const r = await $.process.run([NODE, SNAP, ...args], { timeoutMs: 30000 })
     const out = JSON.parse(r.stdout || '{}') as SnapResult
-    return typeof out.ok === 'boolean' ? out : { ok: false, error: (r.stderr || r.stdout || 'no answer').slice(0, 300) }
+    return typeof out.ok === 'boolean' ? out : { ok: false, error: snapError(r.stderr || r.stdout || 'no answer') }
   } catch (err) {
-    return { ok: false, error: String((err as Error)?.message ?? err).slice(0, 300) }
+    return { ok: false, error: snapError(String((err as Error)?.message ?? err)) }
   }
 }
 
@@ -303,6 +313,7 @@ async function claimAgain($: $, m: Mode, now: number) {
   lastClaim = now
   const r = await snap($, ['own', m.cwd, m.session, ...(m.aliases ?? [])])
   if (!r.ok) await update($, error, () => `Could not claim this project again: ${r.error ?? 'unknown error'}`)
+  else { repoSetupToasted = ''; await update($, repoSetup, () => null) }
 }
 
 /**
@@ -339,6 +350,8 @@ async function reclaim($: $, m: Mode) {
     return
   }
   lastClaim = await $.clock.now()
+  repoSetupToasted = ''
+  await update($, repoSetup, () => null)
   stopWatcher($)
   const owner: Mode = { ...m, role: 'owner', displaced: false, since: Date.now() }
   await update($, mode, () => owner)
@@ -511,11 +524,27 @@ function activate($: $, project?: string): Promise<boolean> {
     const aliases = (await read($, pastIds)).filter(x => x && x !== session)
     const r = await snap($, ['own', cwd, session, ...aliases])
     if (!r.ok) {
+      const errText = r.error ?? 'unknown error'
+      if (isRepoSetupError(errText)) {
+        // No repo (or no commits yet): tell Opus to set one up (the foreman:repo-setup
+        // section), and do not throttle the retry: once Claude has run git init and a
+        // first commit, the next plan/delegate must claim at once. One toast per folder
+        // and text until a claim succeeds.
+        const key = `${cwd}\n${errText}`
+        if (repoSetupToasted !== key) {
+          repoSetupToasted = key
+          $.ui.toast(`foreman: could not claim this project: ${errText}`)
+        }
+        await update($, repoSetup, () => ({ cwd, text: errText }))
+        return false
+      }
       failedClaim = { cwd, at: now }
-      $.ui.toast(`foreman: could not claim this project: ${r.error ?? 'unknown error'}`)
+      $.ui.toast(`foreman: could not claim this project: ${errText}`)
       return false
     }
     failedClaim = null
+    repoSetupToasted = ''
+    await update($, repoSetup, () => null)
     lastClaim = now
     stopWatcher($)
     const m: Mode = { role: 'owner', cwd, session, since: Date.now(), ...(aliases.length ? { aliases } : {}) }
@@ -742,8 +771,13 @@ export const register: Register = on => {
 
   on('prompt.compose', async ($, e, next) => {
     const r = await next(e)
-    if ((await read($, mode)).role !== 'owner') return r
-    return { sections: [...r.sections.filter(s => s.id !== 'foreman:wait-mode'), { id: 'foreman:wait-mode', text: WAIT_MODE, scope: 'session' as const }] }
+    const owner = (await read($, mode)).role === 'owner'
+    const setup = await read($, repoSetup)
+    if (!owner && !setup) return r
+    const sections = [...r.sections.filter(s => s.id !== 'foreman:wait-mode' && s.id !== 'foreman:repo-setup')]
+    if (owner) sections.push({ id: 'foreman:wait-mode', text: WAIT_MODE, scope: 'session' as const })
+    if (setup) sections.push({ id: 'foreman:repo-setup', text: setup.text, scope: 'session' as const })
+    return { sections }
   })
 
   on('tool.call', async ($, e, next) => {

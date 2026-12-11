@@ -484,6 +484,66 @@ test('a failed claim is not tried or toasted again for 10 s', async ($, on) => {
   expect(rec.toasts.length).toBe(2)
 })
 
+test('a not-a-repo claim failure tells Opus to set the repo up; the next plan retries at once and clears it', async ($, on) => {
+  const { rec, ctl } = engine(on)
+  const SETUP = '/repo is not a git repository, and foreman needs one (builders work in git worktrees). Set it up now, then call this tool again: run `git init` in /repo; add a .gitignore for this project (dependencies, build output, caches, .env and other secrets, .foreman/); `git add -A` and `git commit -m "Initial commit"`. Check `git status` first: do not commit secrets or large binaries. Tell the user in one line that you created the repository.'
+  let claims = 0
+  ctl.snap = argv => {
+    if (!argv.includes('own')) return { ok: true }
+    claims += 1
+    return claims < 3 ? { ok: false, error: SETUP } : { ok: true }
+  }
+  on('tool.call', () => ({ result: {}, text: 'Plan set.' }))
+  const plan = () => $.tool.call({ tool: 'mcp__foreman__plan', goal: 'x', steps: [] } as never)
+  await plan()
+  expect(rec.toasts.some(t => t.includes('could not claim this project'))).toBe(true)
+  let compose = await $.prompt.compose(COMPOSE as never)
+  const section = compose.sections.find(s => s.id === 'foreman:repo-setup')
+  expect(section?.text).toBe(SETUP)
+  expect(section?.text).toContain('git init')
+  // Still no repo, no clock advance: a repo-setup failure does not throttle the retry,
+  // and the section is still one, not a pile.
+  await plan()
+  expect(claims).toBe(2)
+  compose = await $.prompt.compose(COMPOSE as never)
+  expect(compose.sections.filter(s => s.id === 'foreman:repo-setup').length).toBe(1)
+  // Claude set the repo up and calls plan again: claim at once, section gone.
+  await plan()
+  expect(claims).toBe(3)
+  expect(rec.watchers.length).toBe(1)
+  compose = await $.prompt.compose(COMPOSE as never)
+  expect(compose.sections.some(s => s.id === 'foreman:repo-setup')).toBe(false)
+  expect(compose.sections.some(s => s.id === 'foreman:wait-mode')).toBe(true)
+})
+
+test('a no-commits claim failure also tells Opus, in the repo-setup section', async ($, on) => {
+  const { ctl } = engine(on)
+  const SETUP = 'The repository at /repo has no commits yet, and foreman needs one. Set it up now: add a .gitignore; `git add -A` and `git commit -m "Initial commit"`.'
+  ctl.snap = argv => (argv.includes('own') ? { ok: false, error: SETUP } : { ok: true })
+  on('tool.call', () => ({ result: {}, text: 'Plan set.' }))
+  await $.tool.call({ tool: 'mcp__foreman__plan', goal: 'x', steps: [] } as never)
+  const compose = await $.prompt.compose(COMPOSE as never)
+  expect(compose.sections.find(s => s.id === 'foreman:repo-setup')?.text).toBe(SETUP)
+})
+
+test('another claim error (owner busy) stays toast-only and throttled', async ($, on) => {
+  const { rec, clock, ctl } = engine(on)
+  ctl.snap = argv => (argv.includes('own') ? { ok: false, error: 'owner busy' } : { ok: true })
+  on('tool.call', () => ({ result: {}, text: 'Plan set.' }))
+  const plan = () => $.tool.call({ tool: 'mcp__foreman__plan', goal: 'x', steps: [] } as never)
+  await plan()
+  await plan()
+  expect(rec.runs.filter(r => r.includes('own')).length).toBe(1)
+  expect(rec.toasts.length).toBe(1)
+  expect(rec.submitted.length).toBe(0)
+  const compose = await $.prompt.compose(COMPOSE as never)
+  expect(compose.sections.some(s => s.id === 'foreman:repo-setup')).toBe(false)
+  await clock.advance(11_000)
+  await plan()
+  expect(rec.runs.filter(r => r.includes('own')).length).toBe(2)
+  expect(rec.toasts.length).toBe(2)
+})
+
 test('no edit warning for a failed edit or a file outside the project', async ($, on) => {
   const { rec } = engine(on)
   on('tool.call', (_, e) => ((e as unknown as { file_path?: string }).file_path === '/repo/src/bad.ts' ? { result: {}, isError: true, text: 'no match' } : { result: {} }))

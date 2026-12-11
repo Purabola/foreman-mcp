@@ -89,10 +89,11 @@ test("own and disown: the newest claim wins, only the holder can drop it", () =>
   assert.equal(r.out.dropped, true);
   assert.equal(O.readOwner(a), null);
 
+  fs.mkdirSync(path.join(base, "not-a-repo"));
   r = snap("own", path.join(base, "not-a-repo"), "ses_1");
   assert.equal(r.code, 0);
   assert.equal(r.out.ok, false);
-  assert.match(r.out.error, /Not a git repository/);
+  assert.match(r.out.error, /is not a git repository/);
 
   r = snap("own", a);
   assert.equal(r.code, 1, "missing argument");
