@@ -261,7 +261,7 @@ function planner() {
         status: z.enum(["todo", "doing", "done", "blocked", "dropped"]).default("todo"), note: z.string().optional() })),
       project: z.string().optional() },
     wrap(async ({ goal, steps, project }) => {
-      const proj = root(project); C.writePlan(proj, { goal, steps });
+      const proj = root(project); RT.savePlan(proj, { goal, steps });
       C.log("OPUS", "PLAN", "plan", `${goal}\n${steps.map((s) => `[${s.status}] ${s.id}: ${s.title}`).join("\n")}`, { project: proj });
       return ok(`Plan saved (${steps.length} steps).`);
     }));

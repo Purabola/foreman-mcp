@@ -11,19 +11,48 @@ import { buildBoard } from "./board.js";
 export const REVIEWS = path.join(C.HOME, "reviews");
 const OPEN = new Set(["queued", "starting", "running", "reviewing", "done"]);
 
-// The plan's build tasks: those tagged with one of its step ids.
+// When this plan started, as a time; NaN for a plan saved before startedAt
+// existed (those keep counting every matching task, as before).
+const sinceMs = (plan) => Date.parse(plan?.startedAt || "");
+
+// The plan's build tasks: those tagged with one of its step ids and created
+// at or after the plan started. Step ids like s1 are reused by every plan of
+// a project, so the start time is what keeps an older plan's tasks out.
 function planTasks(project, plan) {
   const ids = new Set((plan?.steps || []).map((s) => s.id));
-  return C.allTasks().filter((t) => t.project === project && t.mode !== "scout" && t.plan_step && ids.has(t.plan_step));
+  const since = sinceMs(plan);
+  return C.allTasks().filter((t) => t.project === project && t.mode !== "scout" && t.plan_step && ids.has(t.plan_step)
+    && (!Number.isFinite(since) || Date.parse(t.created) >= since));
 }
 
-// Every step done or dropped, at least one task merged, and no task of the
-// project still open (queued, running, in review, or done but not merged).
+// Save a plan from the plan tool. A new goal is a new plan: it gets a fresh
+// startedAt and no retro fields from the plan it replaces. The same goal is
+// an update of one plan: it keeps startedAt (a legacy plan without one stays
+// without one, so its existing tasks still count) and its retro fields.
+export function savePlan(project, { goal, steps }) {
+  const old = C.readPlan(project);
+  const same = Boolean(old) && old.goal === goal;
+  const plan = { goal, steps,
+    ...(same ? { ...(old.startedAt ? { startedAt: old.startedAt } : {}),
+      ...(old.retroAsked ? { retroAsked: old.retroAsked } : {}),
+      ...(old.retroSaved ? { retroSaved: old.retroSaved } : {}) }
+      : { startedAt: C.now() }) };
+  C.writePlan(project, plan);
+  return C.readPlan(project);
+}
+
+// Every step done or dropped, at least one of this plan's tasks merged, and
+// no task of this plan's time still open (queued, running, in review, or
+// done but not merged). Without startedAt, every open task of the project
+// blocks, as before.
 export function planComplete(project) {
   const plan = C.readPlan(project);
   if (!Array.isArray(plan?.steps) || !plan.steps.length) return false;
   if (!plan.steps.every((s) => s.status === "done" || s.status === "dropped")) return false;
-  if (C.allTasks().some((t) => t.project === project && t.mode !== "scout" && OPEN.has(t.state))) return false;
+  const since = sinceMs(plan);
+  const open = C.allTasks().some((t) => t.project === project && t.mode !== "scout" && OPEN.has(t.state)
+    && (!Number.isFinite(since) || Date.parse(t.created) >= since));
+  if (open) return false;
   return planTasks(project, plan).some((t) => t.state === "merged");
 }
 
@@ -43,11 +72,27 @@ export function retroPrompt(project) {
   } catch { return ""; }
 }
 
+// When a task ended: an explicit finish time in its meta first (mergeOne
+// records none today, so this is for metas that carry one), else its newest
+// updated/t, else when its meta.json last changed — merging rewrites that
+// file, so its mtime is the merge time. Null when none of these exists.
+function taskEnd(t) {
+  const fields = [t.mergedAt, t.discardedAt, t.finishedAt, t.endedAt];
+  let ends = fields.map((v) => Date.parse(v || "")).filter(Number.isFinite);
+  if (!ends.length) ends = [t.updated, t.t].map((v) => Date.parse(v || "")).filter(Number.isFinite);
+  if (!ends.length) {
+    try { ends = [fs.statSync(path.join(C.taskDir(t.id), "meta.json")).mtimeMs]; } catch { ends = []; }
+  }
+  return ends.length ? Math.max(...ends) : null;
+}
+
 // Facts for the review's header, from the plan's tasks.
 function stats(project, plan) {
   const tasks = planTasks(project, plan);
   const starts = tasks.map((t) => Date.parse(t.created)).filter(Number.isFinite);
-  const minutes = starts.length ? Math.round((Date.now() - Math.min(...starts)) / 60000) : null;
+  const ends = tasks.map(taskEnd).filter(Number.isFinite);
+  const end = ends.length ? Math.max(...ends) : Date.now();
+  const minutes = starts.length ? Math.max(0, Math.round((end - Math.min(...starts)) / 60000)) : null;
   // The board's per-task cost: builder and critic runs, each priced at its own route.
   let cost = 0;
   try { const ids = new Set(tasks.map((t) => t.id)); for (const t of buildBoard(project).tasks) if (ids.has(t.id)) cost += t.cost || 0; } catch {}
