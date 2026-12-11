@@ -812,7 +812,40 @@ export function etimeSeconds(text) {
 // running in a build worktree after SHELL_MAX_S is killed, and the builder is
 // told why, so a hung test costs minutes instead of a quarter hour. Checked
 // from sweepExits at most every 20 s. FOREMAN_SHELL_MAX_S=0 turns it off.
+// A task may raise its own limit (delegate's `command_max_s`, stored as
+// `commandMaxS` in meta) for projects whose full build or test run takes
+// longer than the default (Swift/Xcode, big monorepos).
 export const SHELL_MAX_S = Number(process.env.FOREMAN_SHELL_MAX_S ?? 150);
+export const COMMAND_MAX_S_MIN = 30;
+export const COMMAND_MAX_S_MAX = 900;
+
+// The validated per-task command limit, or null when unset or not a valid
+// integer in range. createTask rejects invalid values; this also guards a
+// hand-edited meta.json.
+export function validCommandMaxS(m) {
+  const n = m?.commandMaxS;
+  return Number.isInteger(n) && n >= COMMAND_MAX_S_MIN && n <= COMMAND_MAX_S_MAX ? n : null;
+}
+// The limit the watchdog applies to a task: its own `commandMaxS` when set,
+// else SHELL_MAX_S. 0 means the watchdog is off entirely (FOREMAN_SHELL_MAX_S=0).
+export function commandLimitS(m) {
+  if (!(SHELL_MAX_S > 0)) return 0;
+  return validCommandMaxS(m) ?? SHELL_MAX_S;
+}
+// The line a task with its own limit gets in its first prompt, replacing the
+// usual 120 s rule. "" when the task has no limit of its own.
+export function commandLimitLine(m) {
+  const n = validCommandMaxS(m);
+  if (!n) return "";
+  return `Command limit for this task: ${n} s per shell command (this replaces the 120 s rule in your instructions). Pass a matching timeout to your shell tool (${n * 1000} ms) and wrap test runs in timeout ${n - 30}.`;
+}
+function checkedCommandMaxS(v) {
+  if (v === undefined || v === null) return null;
+  if (!Number.isInteger(v) || v < COMMAND_MAX_S_MIN || v > COMMAND_MAX_S_MAX) {
+    throw new Error(`command_max_s must be an integer between ${COMMAND_MAX_S_MIN} and ${COMMAND_MAX_S_MAX}`);
+  }
+  return v;
+}
 let lastLongCheck = 0;
 export function killLongCommands(tasks, { force = false } = {}) {
   if (!(SHELL_MAX_S > 0)) return [];
@@ -827,12 +860,14 @@ export function killLongCommands(tasks, { force = false } = {}) {
     // Only commands a shell started: OpenCode also starts long-lived MCP
     // servers in the worktree (seen: filmcraft-cli mcp), which must live as
     // long as the session.
-    const old = processesIn(rows, m.cwd).filter((p) => p.seconds > SHELL_MAX_S && startedByShell(p.pid, tree));
+    const limit = commandLimitS(m);
+    const old = processesIn(rows, m.cwd).filter((p) => p.seconds > limit && startedByShell(p.pid, tree));
     if (!old.length) continue;
     for (const p of old) { try { process.kill(p.pid, "SIGKILL"); killed.push({ task: m.id, ...p }); } catch {} }
     const list = old.map((p) => `${p.pid} (${Math.round(p.seconds)} s): ${p.args.slice(0, 160)}`).join("; ");
-    log("FOREMAN", m.id, "killed", `commands over ${SHELL_MAX_S} s: ${list}`);
-    const text = `Foreman stopped commands that ran over ${SHELL_MAX_S} s in your worktree: ${list}. No shell command may run longer than 120 s. If it was a test run, a test hangs: write the output to a file, read its tail, and run tests one at a time (-g) to find it.`;
+    log("FOREMAN", m.id, "killed", `commands over ${limit} s: ${list}. The planner can raise this task's limit with command_max_s.`);
+    const cap = validCommandMaxS(m) ?? 120;
+    const text = `Foreman stopped commands that ran over ${limit} s in your worktree: ${list}. No shell command may run longer than ${cap} s. If it was a test run, a test hangs: write the output to a file, read its tail, and run tests one at a time (-g) to find it. The planner can raise this task's limit with command_max_s.`;
     if (!steer(m.session, `ARCHITECT NOTE for task ${m.id} (read it, adjust your work, then carry on): ${text}`)) addNote(m.id, text, "note");
   }
   return killed;
@@ -1035,6 +1070,8 @@ export const runningBuilds = (project = null) => allTasks().filter((t) =>
 // `effort` (low|high|max) picks the builder's reasoning variant; null means
 // BUILDER_VARIANT. `max_minutes` is the time budget: scouts get 10 by default
 // and are stopped at it, build tasks have none unless given (never killed).
+// `command_max_s` is this task's own shell-command limit in seconds (integer
+// 30..900), stored as `commandMaxS`; null means the SHELL_MAX_S default.
 // Task kinds. ui build tasks get the visual review loop (src/review.js) by
 // default and any build task can ask for it with visual_review: true; render
 // tasks attach screenshots only. ui and render get a default skill; every kind
@@ -1090,14 +1127,15 @@ function newTaskDir() {
 }
 
 export function createTask({ title, spec, files = [], test_cmd, mode = "build", project, depends_on = [], plan_step, effort = null, max_minutes = null,
-  kind = "other", skills = [], review_states = [], visual_review, model = null }) {
+  kind = "other", skills = [], review_states = [], visual_review, model = null, command_max_s = null, commandMaxS = null }) {
   if (effort && !BUILDER_EFFORTS.includes(effort)) throw new Error(`effort must be one of ${BUILDER_EFFORTS.join(", ")}`);
+  const commandLimit = checkedCommandMaxS(command_max_s ?? commandMaxS);
   const kinds = kindFields({ kind, skills, review_states, visual_review, mode });
   const { id, dir } = newTaskDir();
   fs.writeFileSync(path.join(dir, "spec.md"), spec);
   const budget = Number(max_minutes) > 0 ? Number(max_minutes) : mode === "scout" ? SCOUT_MAX_MINUTES : null;
   writeJSON(path.join(dir, "meta.json"), { id, title, mode, files, test_cmd, project, depends_on, plan_step: plan_step || null,
-    effort: effort || KIND_EFFORT[kinds.kind] || null, max_minutes: budget, ...kinds, review: null,
+    effort: effort || KIND_EFFORT[kinds.kind] || null, max_minutes: budget, commandMaxS: commandLimit, ...kinds, review: null,
     session: "ses_foreman" + crypto.randomBytes(6).toString("hex"), agent: mode === "scout" ? "scout" : "builder",
     created: now(), state: "queued", cwd: project, branch: null, base: null, ...(model ? { pinnedModel: model } : {}),
     plannerSession: plannerSession() });
@@ -1264,6 +1302,7 @@ function launch(m) {
     m.mode === "build" ? `Files you own: ${m.files.join(", ") || "(none listed; ask before big changes)"}` : "This is a READ-ONLY scout task. Do not edit anything.",
     m.mode === "build" ? `Your worktree is ${cwd}. Write files only inside it, with repo-relative paths. The project checkout at ${proj} is read-only for you, even where the spec names absolute paths in it: only your worktree's commits are merged.` : "",
     m.test_cmd ? `Acceptance test command: ${m.test_cmd}` : "",
+    ...(commandLimitLine(m) ? [commandLimitLine(m)] : []),
     rulesBlock(m.project),
     ...kindBlocks(m),
     "", "SPEC:", fs.readFileSync(path.join(taskDir(id), "spec.md"), "utf8"), "",
