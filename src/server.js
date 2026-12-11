@@ -487,6 +487,14 @@ function planner() {
     { task_id: z.string(), text: z.string() },
     wrap(async ({ task_id, text }) => { ownOnly(task_id); return ok(await ops.note({ task: task_id, text, by: "OPUS" })); }));
 
+  server.tool("move_files", "Move ownership of files from one open build task to another (scope changed mid-flight). Updates both file lists and claims and tells both builders.",
+    { files: z.array(z.string()).min(1), from_task: z.string(), to_task: z.string(), note: z.string().optional().describe("Extra text for both builders, appended to the move notice") },
+    wrap(async ({ files, from_task, to_task, note }) => {
+      ownOnly(from_task);
+      ownOnly(to_task);
+      return ok(await ops.moveFiles({ files, fromTask: from_task, toTask: to_task, note, by: "OPUS" }));
+    }));
+
   server.tool("reopen", "Continue a MERGED task in its same builder session (it keeps its context) on a fresh branch from the current HEAD. Use for follow-up rounds instead of a new task with the spec re-sent.",
     { task_id: z.string(), message: z.string().describe("What to do in this round") },
     wrap(async ({ task_id, message }) => {

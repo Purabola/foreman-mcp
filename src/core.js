@@ -1640,6 +1640,13 @@ export function releaseClaims(id) {
   for (const k of Object.keys(map)) if (map[k] === id) delete map[k];
   writeJSON(f, map);
 }
+// Hand the claims on `paths` in one project to task `to` (move_files).
+export function moveClaims(project, paths, to) {
+  const f = claimFile(project); const map = readJSON(f, {});
+  for (const p of paths) map[p] = to;
+  writeJSON(f, map);
+  return map;
+}
 
 // Move a plan step: "start" sets todo → doing, and done → doing again when a
 // new task starts in a finished step (a scout may finish before its step's

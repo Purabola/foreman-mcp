@@ -194,6 +194,65 @@ export async function message({ task, text, by }) {
   catch (e) { if (need(task).state !== "running") return reply({ task, text, by }); throw e; }
 }
 
+// Tell a builder like note() does: steer it while it runs, otherwise queue
+// the text so it goes with the next reply or the first prompt.
+async function tellBuilder(task, text) {
+  const m = C.meta(task);
+  if (!m) return;
+  if (m.state !== "running") { C.addNote(task, text, "note"); return; }
+  if (C.steer(m.session, text)) return;
+  // Queue it under the settle lock, as note() does: a run that settled
+  // meanwhile would never read it.
+  const state = await underSettleLock(task, () => {
+    const cur = need(task);
+    if (cur.state !== "running") return cur.state;
+    C.addNote(task, text, "note");
+    return "running";
+  });
+  if (state !== "running") C.addNote(task, text, "note");
+}
+
+// Hand files from one open build task to another: scope changed mid-flight,
+// so both file lists, the claims and both builders move together. Accepts
+// fromTask/toTask or the MCP tool's from_task/to_task names.
+export async function moveFiles({ files, fromTask, from_task, toTask, to_task, note: plannerNote, by = "OPUS" }) {
+  const from = fromTask ?? from_task;
+  const to = toTask ?? to_task;
+  const wanted = [...new Set((files || []).map((f) => String(f).trim()).filter(Boolean))];
+  if (!wanted.length) throw new Error("move_files needs at least one file");
+  if (String(from) === String(to)) throw new Error(`move_files needs two different tasks, got ${from} twice`);
+  const fm = need(from);
+  const tm = need(to);
+  for (const [id, m] of [[from, fm], [to, tm]]) {
+    if (m.mode !== "build") throw new Error(`${id} is a ${m.mode} task; move_files works only between build tasks`);
+    if (["merged", "discarded", "failed"].includes(m.state)) throw new Error(`${id} is ${m.state}; move_files needs an open build task`);
+  }
+  if (fm.project !== tm.project) throw new Error(`${from} and ${to} are in different projects (${fm.project} vs ${tm.project}); move_files works only within one project`);
+  const notOwned = wanted.filter((f) => !(fm.files || []).includes(f));
+  if (notOwned.length) throw new Error(`${from} does not own ${notOwned.join(", ")}`);
+  adopt(from, by);
+  adopt(to, by);
+
+  const list = wanted.join(", ");
+  const extra = plannerNote && String(plannerNote).trim() ? ` ${String(plannerNote).trim()}` : "";
+  const fromText = `ARCHITECT: you no longer own ${list}; ${to} does now. Stop editing them. If you already changed them, revert your changes to those files (git checkout -- ${list} in your worktree) unless the note says otherwise.${extra}`;
+  const toText = `ARCHITECT: you now own ${list} (moved from ${from}). ${from} may have started on them; do not expect its changes.${extra}`;
+
+  C.setMeta(from, { files: (fm.files || []).filter((f) => !wanted.includes(f)) });
+  C.setMeta(to, { files: [...new Set([...(tm.files || []), ...wanted])] });
+  C.moveClaims(fm.project, wanted, to);
+
+  const summary = `Moved ${list} from ${from} to ${to}: updated both file lists and claims and told both builders.`;
+  C.log(by, from, "move_files", summary);
+  C.log(by, to, "move_files", summary);
+  await tellBuilder(from, fromText);
+  await tellBuilder(to, toText);
+  // A task queued on these files may be free now.
+  C.scheduleQueue();
+  return summary;
+}
+export const move_files = moveFiles;
+
 function cleanup(m) {
   try { C.git(m.project, "worktree", "remove", "--force", m.cwd); } catch {}
   try { C.git(m.project, "branch", "-D", m.branch); } catch {}
@@ -299,7 +358,7 @@ async function mergeOne(task_id, squash, by) {
   let mergeCommit = "";
   try { mergeCommit = C.git(m.project, "rev-parse", "HEAD"); } catch {}
   cleanup(m);
-  C.setMeta(task_id, { state: "merged", ...(mergeCommit ? { mergeCommit } : {}) });
+  C.setMeta(task_id, { state: "merged", mergedAt: C.now(), ...(mergeCommit ? { mergeCommit } : {}) });
   C.log(by, task_id, "merged", m.title);
   // No plan advance here: merge() calls it after this task's tests pass
   // (or right away when it runs no test_cmd), so a step never closes
@@ -346,7 +405,7 @@ export async function discard({ task, by }) {
   if (m.state === "running") await C.stopTask(task, "discarded");
   else C.killTaskOrphans(m);
   if (m.mode === "build" && m.branch) cleanup(m);
-  C.releaseClaims(task); C.setMeta(task, { state: "discarded" }); C.log(by, task, "discarded", m.title);
+  C.releaseClaims(task); C.setMeta(task, { state: "discarded", discardedAt: C.now() }); C.log(by, task, "discarded", m.title);
   userDid(task, by, `USER discarded ${task}`);
   const waiting = C.allTasks().filter((t) => t.state === "queued" && (t.depends_on || []).includes(task));
   C.scheduleQueue();
