@@ -313,7 +313,7 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
     const parts = [...stepParts.values()];
 
     // Old logs (no reasoning/text part times): the step window minus the short
-    // tool windows, with the latest non-exec part end counting as model time.
+    // tool windows.
     const fallback = (): number => {
       let start = stepStart;
       for (const part of parts) if (start === null || part.start < start) start = part.start;
@@ -329,10 +329,10 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
           covered = span.end;
         }
       }
-      let end = Math.max(start, finish - exec);
-      // A text part that ends after the tool time was taken off is still model
-      // time (it never overlaps execution in practice).
-      for (const part of parts) if (part.kind !== "short" && part.end > end) end = part.end;
+      // Cap the end at `finish - exec`: extending it to the latest text/long
+      // part end would pull a short tool's run time back in when such a part
+      // ends after the tool, so short-tool time is never counted here.
+      const end = Math.max(start, finish - exec);
       return Math.max(0, Math.min(end, finish) - start);
     };
 
@@ -404,7 +404,6 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
     if (type === "step_finish") {
       let stepGenMs = generationMs(at);
       const stepWindowMs = generationMs(at, true); // before the step's parts are reset below
-      const stepRawMs = stepStart === null ? 0 : Math.max(0, at - stepStart);
       stepStart = null;
       stepParts = new Map();
       const stepCost = num(part.cost);
@@ -426,13 +425,13 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
       const generated = stepTokens.output + stepTokens.reasoning;
       // A provider that sends reasoning or text in one block leaves part windows
       // of a few ms, so the part-based time gives rates like 500,000 tok/s. Then
-      // use the step's window minus tool time, else the whole step window; if
-      // even that is implausible, leave the step out of the speed figures (its
-      // tokens still count).
+      // use the step's window minus tool time; if even that is implausible,
+      // leave the step out of the speed figures (its tokens still count). Never
+      // fall back to the whole step window: that counts tool run time (e.g. a
+      // long shell command) as generation.
       if (stepGenMs > 0 && generated > 0 && generated / (stepGenMs / 1000) > MAX_GEN_TOK_PER_SEC) {
         const plausible = (ms: number) => ms > 0 && generated / (ms / 1000) <= MAX_GEN_TOK_PER_SEC;
-        // The step window minus tool time, else the whole step window (a lower bound on speed).
-        stepGenMs = plausible(stepWindowMs) ? stepWindowMs : plausible(stepRawMs) ? stepRawMs : 0;
+        stepGenMs = plausible(stepWindowMs) ? stepWindowMs : 0;
       }
       if (stepGenMs > 0 && generated > 0) {
         genMs += stepGenMs;
@@ -561,7 +560,8 @@ export function parseOpencode(raw: string, ctx: { task: string; project: Project
 //   short tool ran; windows that overlap count once.
 // - Without those part times (old logs, or a step that emitted no text), the
 //   fallback is the step window (step_start to step_finish) minus the short
-//   tool windows, with the latest non-exec part end counting as model time.
+//   tool windows. The whole step window on its own is never generation time:
+//   it would count a long tool run as model time.
 //
 // A step left with no generation time (a long command and a handful of tokens)
 // is not part of the speed at all, so its tokens cannot inflate the ratio

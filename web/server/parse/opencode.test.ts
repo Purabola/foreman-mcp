@@ -458,7 +458,15 @@ test("the recorded fixture parses into every tool kind we found", () => {
   assert.notEqual(parsed.lastAt, null);
 
   const stepFinishes = FIXTURE.split("\n").filter((l) => l.includes('"step_finish"')).length;
-  assert.equal(parsed.outputSamples.length, stepFinishes);
+  assert.equal(parsed.steps.length, stepFinishes);
+  // Steps 1 and 3 have no text parts and a window-minus-tools of only about
+  // 30 ms for 134 and 93 tokens, so they used to take the whole raw step
+  // window as a fallback. That fallback is gone: they are left out of the
+  // speed figures (their tokens still count in the totals), so only the
+  // other five steps have a sample.
+  assert.equal(parsed.steps[1].genMs, 0);
+  assert.equal(parsed.steps[3].genMs, 0);
+  assert.equal(parsed.outputSamples.length, 5);
 
   for (const a of parsed.actions) {
     assert.equal(a.project, CTX.project);
@@ -492,4 +500,70 @@ test("a step whose text arrived in one block uses the step window, or is left ou
   assert.equal(bad.outputSamples.length, 0);
   assert.equal(bad.tokens.output, 5000);
   assert.deepEqual(speedOf(bad, 2500), { avgTokPerSec: null, recentTokPerSec: null });
+});
+
+test("a one-block step before a long shell run is left out of the speed, not the raw window", () => {
+  // 140 tokens arrive in one 2 ms block, then a shell command with a short
+  // input runs for 110 s. The part window is implausibly fast and the window
+  // minus the tool is only 20 ms, so the step has no generation time: the
+  // 110 s of tool running must never count as generation.
+  const oneBlock = jsonl(
+    { type: "step_start", timestamp: 1000, part: { id: "s1" } },
+    { type: "text", timestamp: 1012, part: { id: "p1", text: "all at once", time: { start: 1010, end: 1012 } } },
+    tool(111_020, "c1", "shell", {
+      status: "completed",
+      input: { command: "npm test" },
+      time: { start: 1020, end: 111_020 },
+    }),
+    {
+      type: "step_finish",
+      timestamp: 111_020,
+      part: { cost: 0, tokens: { input: 10, output: 140, reasoning: 0 } },
+    },
+  );
+  // A normal streamed step: 2000 tokens over 8 s.
+  const streamed = jsonl(
+    { type: "step_start", timestamp: 112_000, part: { id: "s2" } },
+    { type: "text", timestamp: 120_000, part: { id: "p2", text: "streamed slowly", time: { start: 112_000, end: 120_000 } } },
+    {
+      type: "step_finish",
+      timestamp: 120_000,
+      part: { cost: 0, tokens: { input: 10, output: 2000, reasoning: 0 } },
+    },
+  );
+
+  const parsed = parseOpencode(oneBlock + streamed, CTX);
+  assert.equal(parsed.steps[0].genMs, 0, "the one-block step is left out of the speed figures");
+  assert.equal(parsed.steps[1].genMs, 8000);
+  assert.equal(parsed.tokens.output, 140 + 2000, "its tokens still count in the totals");
+  assert.equal(parsed.genMs, 8000);
+  assert.equal(parsed.genOutput, 2000);
+  assert.deepEqual(parsed.outputSamples, [{ at: 120_000, output: 2000, genMs: 8000 }]);
+  assert.equal(speedOf(parsed, 121_000).avgTokPerSec, 250);
+});
+
+test("a text part ending after a short tool does not pull the tool run into the fallback", () => {
+  // Same one-block step, but the text part ends after the 110 s shell run.
+  // The fallback window minus short tools is 12 ms, still implausibly fast
+  // for 140 tokens, so the step is left out rather than counting the run.
+  const raw = jsonl(
+    { type: "step_start", timestamp: 1000, part: { id: "s1" } },
+    tool(111_010, "c1", "shell", {
+      status: "completed",
+      input: { command: "npm test" },
+      time: { start: 1010, end: 111_010 },
+    }),
+    { type: "text", timestamp: 111_012, part: { id: "p1", text: "all at once", time: { start: 111_010, end: 111_012 } } },
+    {
+      type: "step_finish",
+      timestamp: 111_012,
+      part: { cost: 0, tokens: { input: 10, output: 140, reasoning: 0 } },
+    },
+  );
+
+  const parsed = parseOpencode(raw, CTX);
+  assert.equal(parsed.steps[0].genMs, 0);
+  assert.equal(parsed.genMs, 0);
+  assert.equal(parsed.outputSamples.length, 0);
+  assert.equal(parsed.tokens.output, 140);
 });
