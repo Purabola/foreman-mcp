@@ -71,24 +71,76 @@ test('the widget is a plan progress bar with counts; the phone gets the compact 
   await m.unmount()
 })
 
-test('events within 2 s go to Opus as one prompt.submit with wait: false', async ($, on) => {
+test('events within 3 s go to Opus as one short prompt.submit with wait: false', async ($, on) => {
   const { rec, clock, push } = engine(on)
   await $.skill.prompt(SKILL as never)
   await push(BOARD_LINE)
   await push(EVENTS_DONE.slice(0, 30))
   await push(EVENTS_DONE.slice(30))
-  await clock.advance(800)
+  await clock.advance(2500)
   await push(EVENTS_QUESTION)
   expect(rec.submitted.length).toBe(0)
-  await clock.advance(2000)
+  await clock.advance(1000)
   expect(rec.submitted.length).toBe(1)
   const sent = rec.submitted[0]!
-  expect(sent.text.startsWith('[foreman]')).toBe(true)
-  expect(sent.text).toContain('return to what the user asked')
-  expect(sent.text).toContain('DONE tsched001')
-  expect(sent.text).toContain('QUESTION from tcli00001')
+  expect(sent.text.startsWith('[foreman] DONE tsched001 (Schedule math and persistence)')).toBe(true)
+  expect(sent.text).toContain('QUESTION tcli00001 q1')
+  expect(sent.text).not.toContain('return to what the user asked')
+  expect(sent.text).not.toContain('Summary:')
+  expect(sent.text).not.toContain('Should `ballast hold 101`')
+  expect(sent.origin).toEqual({ kind: 'plugin', name: 'foreman' })
   await clock.advance(5000)
   expect(rec.submitted.length).toBe(1)
+})
+
+test('the prompt.submit hook attaches the full wake text as hidden context for this plugin only', async ($, on) => {
+  const { rec, clock, push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  await push(EVENTS_DONE)
+  await clock.advance(3000)
+  expect(rec.submitted.length).toBe(1)
+  const text = rec.submitted[0]!.text
+  expect(text).toMatch(/#w\d+$/)
+  // The test engine does not run the plugin's hook for the plugin's own submits,
+  // so drive the hook the way the real engine does, with a plugin-origin submit.
+  await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } } as never)
+  expect(rec.submitted.at(-1)?.context).toBeUndefined()
+  await $.prompt.submit({ text, wait: false, origin: { kind: 'plugin', name: 'other' } } as never)
+  expect(rec.submitted.at(-1)?.context).toBeUndefined()
+  await $.prompt.submit({ text, wait: false, origin: { kind: 'plugin', name: 'foreman' } } as never)
+  const full = rec.submitted.at(-1)?.context?.join('\n') ?? ''
+  expect(full).toContain('Details of the [foreman] message above:')
+  expect(full).toContain('return to what the user asked')
+  expect(full).toContain('DONE tsched001')
+  expect(full).toContain('schedule math done')
+  // Consumed: a second submit of the same line gets no context again.
+  await $.prompt.submit({ text, wait: false, origin: { kind: 'plugin', name: 'foreman' } } as never)
+  expect(rec.submitted.at(-1)?.context).toBeUndefined()
+})
+
+test('the short line clips long titles and shows at most 6 events, then +N more', async ($, on) => {
+  const { rec, clock, push } = engine(on)
+  await $.skill.prompt(SKILL as never)
+  await push(BOARD_LINE)
+  const longTitle = 'A very long builder title that keeps going and going past fifty characters surely'
+  const events = Array.from({ length: 8 }, (_, i) => ({
+    e: { id: `e${i}`, task: `t000000${i}`, kind: 'done' },
+    text: `DONE t000000${i} (${i === 0 ? longTitle : `Task ${i}`})\nSummary: secret summary ${i}`,
+  }))
+  await push(line({ type: 'events', events: events.map(x => x.e), text: events.map(x => x.text).join('\n\n---\n\n') }))
+  await clock.advance(3000)
+  expect(rec.submitted.length).toBe(1)
+  const text = rec.submitted[0]!.text
+  expect(text).not.toContain(longTitle)
+  expect(text).not.toContain('secret summary')
+  expect(text).toContain('+2 more')
+  const title = text.match(/\((.*?)\)/)?.[1] ?? ''
+  expect(title.length).toBe(50)
+  expect(title.endsWith('…')).toBe(true)
+  // 6 shown items + "+2 more", with the #wN token on the last segment.
+  expect(text.slice('[foreman] '.length).split(' · ').length).toBe(7)
+  expect(text).toMatch(/#w\d+$/)
 })
 
 test('a [foreman] message shows as event lines in the chat', async ($, on) => {
@@ -249,7 +301,7 @@ test('a refused wake keeps its events on show and tries again after 5 s and 15 s
   let tries = 0
   ctl.submit = () => { tries += 1; return { drop: 'a Stop hook blocked it' } }
   await push(EVENTS_DONE)
-  await clock.advance(2000)
+  await clock.advance(3000)
   expect(tries).toBe(1)
   expect(rec.submitted.length).toBe(0)
   await push(line({ ...BOARD, projectName: 'Ballast 2' })) // a new board does not hide the error while the events wait
@@ -264,6 +316,9 @@ test('a refused wake keeps its events on show and tries again after 5 s and 15 s
   await clock.advance(1000)
   expect(rec.submitted.length).toBe(1)
   expect(rec.submitted[0]?.text).toContain('DONE tsched001')
+  // The retry stored the hidden text again: the hook still attaches it.
+  await $.prompt.submit({ text: rec.submitted[0]!.text, wait: false, origin: { kind: 'plugin', name: 'foreman' } } as never)
+  expect(rec.submitted.at(-1)?.context?.join('\n')).toContain('schedule math done')
   const after = await $.ui.mount({ ...PANE, surface: 'desktop', props: PANE_PROPS('dock') })
   expect(await after.find({ type: 'Text', text: /Could not wake Opus/ })).toBeUndefined()
   await after.unmount()
@@ -275,7 +330,7 @@ test('a turn end sends events that still wait, without waiting for the retry', a
   await push(BOARD_LINE)
   ctl.submit = () => ({ drop: 'busy' })
   await push(EVENTS_DONE)
-  await clock.advance(2000)
+  await clock.advance(3000)
   expect(rec.submitted.length).toBe(0)
   ctl.submit = text => ({ text })
   await $.turn.complete(TURN('t1'))
@@ -368,6 +423,11 @@ test('a displaced owner that cannot take the project back tells Opus that wakes 
   ctl.snap = argv => (argv.includes('own') ? { ok: false, error: 'not a git repository' } : { ok: true, msg: 'ok' })
   await push(line({ ...BOARD, owner: { session: 'ses-other', at: '2026-12-09T11:50:00.000Z' } }))
   expect(rec.submitted.some(s => s.text.includes('wake mode ended'))).toBe(true)
+  expect(rec.submitted.find(s => s.text.includes('wake mode ended'))?.text).toContain('(details attached)')
+  const ended = rec.submitted.find(s => s.text.includes('wake mode ended'))!
+  await $.prompt.submit({ text: ended.text, wait: false, origin: { kind: 'plugin', name: 'foreman' } } as never)
+  expect(rec.submitted.at(-1)?.context?.join('\n')).toContain('wake mode ended')
+  expect(rec.submitted.at(-1)?.context?.join('\n')).toContain('wait_any')
   expect(rec.status.at(-1)).toBeUndefined()
 })
 
@@ -721,7 +781,7 @@ test('a replay line sends only events Opus has not had, with the text of just th
   await $.skill.prompt(SKILL as never)
   await push(BOARD_LINE)
   await push(EVENTS_DONE)
-  await clock.advance(2000)
+  await clock.advance(3000)
   expect(rec.submitted.length).toBe(1)
   // Every id known: nothing goes out.
   await push(REPLAY(['e1']))
@@ -729,9 +789,9 @@ test('a replay line sends only events Opus has not had, with the text of just th
   expect(rec.submitted.length).toBe(1)
   // One new id: one wake, with only that event.
   await push(REPLAY(['e1', 'e2']))
-  await clock.advance(2000)
+  await clock.advance(3000)
   expect(rec.submitted.length).toBe(2)
-  expect(rec.submitted[1]?.text).toContain('QUESTION from tcli00001')
+  expect(rec.submitted[1]?.text).toContain('QUESTION tcli00001 q1')
   expect(rec.submitted[1]?.text).not.toContain('DONE tsched001')
   await push(REPLAY(['e1', 'e2']))
   await clock.advance(5000)
@@ -744,7 +804,7 @@ test('a replay of events that still wait to go is not sent twice', async ($, on)
   await push(BOARD_LINE)
   await push(EVENTS_DONE)
   await push(REPLAY(['e1']))
-  await clock.advance(2000)
+  await clock.advance(3000)
   expect(rec.submitted.length).toBe(1)
   expect(rec.submitted[0]?.text.split('DONE tsched001').length).toBe(2)
 })
@@ -755,7 +815,7 @@ test('a refused wake does not mark its events sent: a replay meanwhile skips the
   await push(BOARD_LINE)
   ctl.submit = () => ({ drop: 'busy' })
   await push(EVENTS_DONE)
-  await clock.advance(2000)
+  await clock.advance(3000)
   await push(REPLAY(['e1']))
   ctl.submit = text => ({ text })
   await clock.advance(5000)
@@ -775,9 +835,9 @@ test('sent ids survive a reload: the restarted watcher\'s replay sends only the 
   await clock.advance(5000)
   expect(rec.submitted.length).toBe(0)
   await push(REPLAY(['e1', 'e2']))
-  await clock.advance(2000)
+  await clock.advance(3000)
   expect(rec.submitted.length).toBe(1)
-  expect(rec.submitted[0]?.text).toContain('QUESTION from tcli00001')
+  expect(rec.submitted[0]?.text).toContain('QUESTION tcli00001 q1')
   expect(rec.submitted[0]?.text).not.toContain('DONE tsched001')
 })
 
@@ -789,7 +849,7 @@ test('ids older than 15 minutes are pruned, and at most 300 are kept', async ($,
   await clock.settle()
   // e1 is too old to count: its replay goes out again.
   await push(REPLAY(['e1']))
-  await clock.advance(2000)
+  await clock.advance(3000)
   expect(rec.submitted.length).toBe(1)
   const kept = (writes.sent?.at(-1) as { value: { id: string }[] } | { id: string }[] | undefined)
   const list = Array.isArray(kept) ? kept : kept?.value ?? []
