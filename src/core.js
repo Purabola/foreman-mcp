@@ -416,13 +416,49 @@ export function statusPaths(cwd, ...pathspec) {
 export function repoRoot(dir) {
   let root;
   try { root = git(dir, "rev-parse", "--show-toplevel"); }
-  catch { throw new Error(`Not a git repository: ${dir}. Run \`git init\` and make a first commit, then try again.`); }
+  catch { throw new Error(repoSetupHint(dir)); }
   const marker = `${path.sep}.foreman${path.sep}wt${path.sep}`;
   const at = root.indexOf(marker);
   if (at > 0) root = root.slice(0, at);
   try { git(root, "rev-parse", "--verify", "-q", "HEAD"); }
-  catch { throw new Error(`The repository at ${root} has no commits yet. Make a first commit (for example .gitignore), then try again.`); }
+  catch { throw new Error(repoSetupHint(root, "no-commits")); }
   return root;
+}
+
+// The message Claude (the planner) follows when a folder has no usable repo:
+// set one up itself, then retry. `kind` is "not-a-repo", "no-commits",
+// "missing" or "not-project"; without one it is detected from `dir` ("" when
+// `dir` is a repo with a commit). A missing folder and the home/top-level
+// folders (~/Downloads and the like, exactly those paths) never get git advice.
+export function repoSetupHint(dir, kind) {
+  const shown = String(dir ?? "").replace(/\/+$/, "") || (dir ? "/" : "");
+  const notProject = (d) => {
+    if (!d) return false;
+    const r = path.resolve(d);
+    const home = os.homedir();
+    return [home, ...["Downloads", "Desktop", "Documents"].map((n) => path.join(home, n))].some((p) => path.resolve(p) === r);
+  };
+  const projectText = `${shown} is not a project folder. Create or pick a project folder (for example ${shown}/<name>), set up git there, and pass it as project.`;
+  const k = String(kind ?? "").toLowerCase();
+  const wanted = k.includes("commit") || k.includes("empty") || k.includes("unborn") ? "no-commits"
+    : k.includes("missing") || k.includes("exist") || k.includes("no-dir") ? "missing"
+    : k.includes("project") || k.includes("home") || k.includes("top") ? "not-project"
+    : k.includes("repo") || k.includes("git") ? "not-a-repo" : null;
+  if (wanted === "not-project" || (wanted && notProject(shown))) return projectText;
+  if (wanted === "missing") return `${shown} does not exist. Create or pick an existing project folder, then try again.`;
+  if (wanted === "no-commits") return `The repository at ${shown} has no commits yet, and foreman needs one (builders work in git worktrees). Set it up now, then call this tool again: add a .gitignore for this project (dependencies, build output, caches, .env and other secrets, .foreman/); \`git add -A\` and \`git commit -m "Initial commit"\`. Check \`git status\` first: do not commit secrets or large binaries. Tell the user in one line that you made the first commit.`;
+  if (wanted === "not-a-repo") return `${shown} is not a git repository, and foreman needs one (builders work in git worktrees). Set it up now, then call this tool again: run \`git init\` in ${shown}; add a .gitignore for this project (dependencies, build output, caches, .env and other secrets, .foreman/); \`git add -A\` and \`git commit -m "Initial commit"\`. Check \`git status\` first: do not commit secrets or large binaries. Tell the user in one line that you created the repository.`;
+  // No kind given: detect from the folder.
+  if (notProject(shown)) return projectText;
+  if (!shown || !fs.existsSync(shown)) return `${shown} does not exist. Create or pick an existing project folder, then try again.`;
+  let root;
+  try { root = git(shown, "rev-parse", "--show-toplevel"); }
+  catch { return repoSetupHint(shown, "not-a-repo"); }
+  const marker = `${path.sep}.foreman${path.sep}wt${path.sep}`;
+  const at = root.indexOf(marker);
+  if (at > 0) root = root.slice(0, at);
+  try { git(root, "rev-parse", "--verify", "-q", "HEAD"); } catch { return repoSetupHint(root, "no-commits"); }
+  return "";
 }
 
 // The branch checked out at `cwd`, or null on a detached HEAD.
