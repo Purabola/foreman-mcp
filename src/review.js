@@ -245,6 +245,47 @@ function launchCritic(cid) {
 
 export const SCREENSHOTS_ONLY = "Judge the screenshots only: no running tests or the app, no reading source code. Open each screenshot, check the rubric, write the verdict.";
 
+const DECISION_ITEM_MAX = 600;
+const DECISIONS_MAX = 4000;
+
+// What the planner already decided for task `id`: every note/reply sent to
+// the builder (readNotes in core.js, delivered or not) and every answered
+// question (questions/<qid>.json with its answers/<qid>.json). Oldest
+// first; the section is "" when there is nothing to show. Read-only.
+function plannerDecisionsBlock(id) {
+  const items = [];
+  let seq = 0;
+  const notes = C.readNotes(id);
+  if (Array.isArray(notes)) {
+    for (const n of notes) {
+      if (!n || !["note", "reply"].includes(n.kind) || !String(n.text || "").trim()) continue;
+      const label = n.kind === "reply" ? "follow-up" : "note";
+      items.push({ t: Date.parse(n.t || "") || 0, seq: seq++, line: `- ${label}: ${C.clip(String(n.text), DECISION_ITEM_MAX)}` });
+    }
+  }
+  let qfiles = [];
+  try { qfiles = fs.readdirSync(path.join(C.taskDir(id), "questions")).filter((f) => f.endsWith(".json")).sort(); } catch { qfiles = []; }
+  for (const f of qfiles) {
+    const q = C.readJSON(path.join(C.taskDir(id), "questions", f));
+    const a = C.readJSON(path.join(C.taskDir(id), "answers", f));
+    if (!q || typeof q !== "object" || !String(q.question || "").trim() || !a || !String(a.text || "").trim()) continue;
+    const text = `Q: ${q.question}\nA: ${a.text}`;
+    items.push({ t: Date.parse(a.t || q.t || "") || 0, seq: seq++, line: `- ${C.clip(text, DECISION_ITEM_MAX)}` });
+  }
+  if (!items.length) return "";
+  items.sort((x, y) => x.t - y.t || x.seq - y.seq);
+  const lines = items.map((i) => i.line);
+  let clipped = false;
+  const render = () => [
+    "## Decisions the planner already made (do not flag these as defects; judge the screenshots against them)",
+    ...(clipped ? ["(older decisions clipped)"] : []),
+    ...lines,
+  ].join("\n");
+  // Over budget: drop the oldest items, keep the newest.
+  while (lines.length && render().length > DECISIONS_MAX) { lines.shift(); clipped = true; }
+  return lines.length ? render() : "";
+}
+
 export function criticMessage(m, review, cid) {
   const spec = fs.readFileSync(path.join(C.taskDir(m.id), "spec.md"), "utf8");
   const done = C.readJSON(path.join(C.taskDir(m.id), "done.json"), {});
@@ -260,6 +301,7 @@ export function criticMessage(m, review, cid) {
     "", "## Screenshots (open EVERY one with your read tool before you judge)",
     ...review.shots.map((s) => `- ${s.state}: ${s.path}`), "",
     "## Task spec (judge only what shows on screen)", spec.trim(), "",
+    plannerDecisionsBlock(m.id),
     checklistBlock(m.project, criticKind(m)),
     "## Known weak spots of this builder (check these first)",
     ...WEAK_SPOTS.map((w) => `- ${w}`), "",
@@ -271,6 +313,7 @@ export function criticMessage(m, review, cid) {
     "  first line exactly `VERDICT: PASS` or `VERDICT: REVISE`",
     "  then a numbered list of concrete issues, most important first: what is wrong, where (state, screen area), what to do.",
     "With REVISE, list only issues the builder can fix. With PASS, say in one line per state why it holds up.",
+    "Do not REVISE for anything the planner decided above.",
   ].filter((l) => l !== "").join("\n");
 }
 
