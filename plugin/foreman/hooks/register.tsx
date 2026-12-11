@@ -12,7 +12,7 @@ import {
 } from './draw'
 import {
   AFTER_DELEGATE, ASK_MS, ASK_ON, FINISH_QUIET_MS, KEEP_OFF, MAX_SENT, NODE, ORPHAN_MS, PANE, SENT_MS, SNAP, TURN_ON,
-  WAIT_MODE, WAKE_MS, WAKE_RETRY_MS, WATCH, WEB,
+  WAIT_MODE, WAKE_RETRY_MS, WATCH, WEB,
   answerText, batchDone, batchOrphan, eventIds, eventLines, eventsSubset, hasPlan, isFinished, ownerFresh, parseLine,
   relPath, rowId, runTasks, splitLines, statusText, summaryText, taskIdsFromResult, totalsOf, wakeText,
 } from './model'
@@ -92,6 +92,16 @@ let asking: Promise<boolean> | null = null
 let dialogOpen = false
 /** Event ids of the wake that prompt.submit is sending now: a replay meanwhile skips them. */
 let sending: string[] = []
+/**
+ * Full text hidden behind each short wake line, by the token at its end (`#w12`):
+ * the user sees the one short line, the model reads the full text as context.
+ */
+const hidden = new Map<string, string>()
+let wakeSeq = 0
+/** Events arriving within this time go to Opus in one wake. */
+const WAKE_BATCH_MS = 3000
+const MAX_HIDDEN = 50
+const HIDDEN_HEAD = 'Details of the [foreman] message above:'
 
 type SnapResult = { ok: boolean; error?: string; [k: string]: unknown }
 
@@ -345,7 +355,7 @@ async function reclaim($: $, m: Mode) {
     await leavePeer($)
     $.ui.toast(`foreman: could not take this project back: ${r.error ?? 'unknown error'}`)
     const text = [WAKE_MODE_ENDED, ...(left.length ? [wakeText(left.map(c => c.text))] : [])].join('\n\n')
-    void $.prompt.submit({ text, wait: false })
+    void wake($, '[foreman] wake mode ended (details attached)', text)
       .then(async r => { if (r.drop === undefined) await markSent($, left) }).catch(() => undefined)
     return
   }
@@ -424,9 +434,66 @@ async function syncQuestions($: $, b: Board) {
 
 // ── wakes ──
 
+const clipTitle = (s: string, n: number) => {
+  const t = s.replace(/\s+/g, ' ').trim()
+  return t.length > n ? `${t.slice(0, n - 1).trimEnd()}…` : t
+}
+
+/** One short item per event in the full text: kind, task id, title (questions: the question id). */
+function shortItems(fullTexts: string[]): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const text of fullTexts) {
+    for (const m of text.matchAll(/^(DONE|QUESTION from|USER ACTION on|[A-Z_]+) (t[a-z0-9]+)(?: \((.*?)\))?(?: — question_id (\S+))?(?::|$| —)/gm)) {
+      const kind = (m[1] ?? '').split(' ')[0] ?? ''
+      const task = m[2] ?? ''
+      const title = m[3] ?? ''
+      const qid = m[4] ?? ''
+      const item = kind === 'QUESTION'
+        ? `QUESTION ${task}${qid ? ` ${qid}` : ''}`
+        : `${kind} ${task}${title ? ` (${clipTitle(title, 50)})` : ''}`
+      if (!item.trim() || seen.has(item)) continue
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  return out
+}
+
+/** The one short line the user sees for these events: at most 6 items, then `+N more`. */
+function shortForEvents(fullTexts: string[]): string {
+  const items = shortItems(fullTexts)
+  if (!items.length) return '[foreman] builder events arrived (details attached)'
+  const shown = items.slice(0, 6)
+  if (items.length > 6) shown.push(`+${items.length - 6} more`)
+  return `[foreman] ${shown.join(' · ')}`
+}
+
+/**
+ * Submits one short line; the full text rides as hidden context, attached by the
+ * prompt.submit hook below. A retry calls wake() again, storing the text afresh.
+ */
+function wake($: $, short: string, full: string) {
+  wakeSeq += 1
+  const key = `#w${wakeSeq}`
+  hidden.set(key, `${HIDDEN_HEAD}\n\n${full}`)
+  while (hidden.size > MAX_HIDDEN) {
+    const first = hidden.keys().next().value
+    if (first === undefined) break
+    hidden.delete(first)
+  }
+  return $.prompt.submit({ text: `${short} ${key}`, wait: false })
+}
+
+/** The hidden-context key a submitted text carries, if any (the last `#wN` in it). */
+function hiddenKey(text: string): string | null {
+  const hits = [...text.matchAll(/#w\d+/g)]
+  return hits.length ? (hits.at(-1)?.[0] ?? null) : null
+}
+
 async function queueWake($: $, chunk: PendingWake) {
   await update($, pending, list => [...list, chunk])
-  if (!wakeTimer) wakeTimer = $.clock.after(WAKE_MS, () => { wakeTimer = null; void flushWakes($) })
+  if (!wakeTimer) wakeTimer = $.clock.after(WAKE_BATCH_MS, () => { wakeTimer = null; void flushWakes($) })
 }
 
 /**
@@ -474,7 +541,7 @@ async function flushWakes($: $): Promise<boolean> {
   const ids = taken.flatMap(c => c.ids)
   sending = [...sending, ...ids]
   try {
-    const r = await $.prompt.submit({ text: wakeText(taken.map(c => c.text)), wait: false })
+    const r = await wake($, shortForEvents(taken.map(c => c.text)), wakeText(taken.map(c => c.text)))
     if (r.drop !== undefined) failure = r.drop || 'the prompt was dropped'
   } catch (err) {
     failure = String((err as Error)?.message ?? err) || 'unknown error'
@@ -766,6 +833,19 @@ export const register: Register = on => {
 
   on('prompt.submit', async ($, e, next) => {
     if (e.command?.name === 'foreman') void activate($)
+    // This plugin's own wake: attach its full text as hidden context. Anything
+    // else (the user's prompts, other plugins) passes through untouched, and a
+    // wake whose key is gone still shows its short line naming the events.
+    const origin = (e as unknown as { origin?: { kind?: string; name?: string } }).origin
+    if (origin?.kind === 'plugin' && origin.name === 'foreman') {
+      const ev = e as unknown as { text?: string; context?: string[] }
+      const key = typeof ev.text === 'string' ? hiddenKey(ev.text) : null
+      const full = key ? hidden.get(key) : undefined
+      if (key && full !== undefined) {
+        hidden.delete(key)
+        return next({ ...e, context: [...(ev.context ?? []), full] } as typeof e)
+      }
+    }
     return next(e)
   })
 
@@ -1001,5 +1081,5 @@ async function sendAnswer($: $, cardId: string, raw: string) {
   if (!r.ok) return
   await update($, drafts, d => { const { [cardId]: _gone, ...rest } = d; return rest })
   cancelNotices($, cardId)
-  void $.prompt.submit({ text: answerText(card.task, card.title, card.qid, text), wait: false }).catch(() => undefined)
+  void wake($, `[foreman] answer to ${card.task} ${card.qid} sent (details attached)`, answerText(card.task, card.title, card.qid, text)).catch(() => undefined)
 }

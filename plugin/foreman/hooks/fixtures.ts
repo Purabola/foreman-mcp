@@ -78,7 +78,7 @@ export type Record = {
   opened: string[]
   closed: string[]
   notified: { text: string; title?: string }[]
-  submitted: { text: string; wait: boolean }[]
+  submitted: { text: string; wait: boolean; context?: string[]; origin?: unknown }[]
   runs: string[][]
   watchers: string[][]
   ended: number
@@ -140,7 +140,11 @@ export function engine(on: On) {
   on('ui.cancelNotify', (_, e) => { rec.cancelled.push(e.key); return { value: { isSent: true } } })
   on('prompt.submit', (_, e) => {
     const r = ctl.submit(e.text)
-    if (!('drop' in r)) rec.submitted.push({ text: e.text, wait: e.wait })
+    if (!('drop' in r)) rec.submitted.push({
+      text: e.text, wait: e.wait,
+      context: e.context ? [...e.context] : undefined,
+      origin: e.origin,
+    })
     return r
   })
   on('skill.prompt', (_, e) => ({ text: e.text }))
